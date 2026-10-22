@@ -37,12 +37,37 @@ def to_model_pixels(img: np.ndarray) -> np.ndarray:
     return resize_with_pad(img).astype(np.float32) / 127.5 - 1.0
 
 
+def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
+    """Inference-only: merge q/k/v and gate/up projections into single matmuls (fewer kernels,
+    better shapes for the 50-row expert matmuls). Call before quantize()."""
+
+    def cat(*lins):
+        w = mx.concatenate([l.weight for l in lins], axis=0)
+        out = nn.Linear(w.shape[1], w.shape[0], bias=False)
+        out.weight = w
+        return out
+
+    for p in parts:
+        for layer in getattr(model, p).layers:
+            a, m = layer.self_attn, layer.mlp
+            a.qkv_proj = cat(a.q_proj, a.k_proj, a.v_proj)
+            for n in ("q_proj", "k_proj", "v_proj"):
+                delattr(a, n)
+            m.gate_up_proj = cat(m.gate_proj, m.up_proj)
+            for n in ("gate_proj", "up_proj"):
+                delattr(m, n)
+    mx.eval(model.parameters())
+
+
 def quantize(model: Pi0, bits: int = 8, group_size: int = 64, scope: str = "vlm") -> None:
-    """Quantize Linear layers. scope: 'vlm' (PaliGemma LM), 'vlm+vision', or 'all' (incl. expert).
+    """Quantize Linear layers. scope: 'vlm' (PaliGemma LM), 'vlm+vision', 'expert', or 'all'.
+
+    The prefill is compute-bound (quantized matmuls are slower there); the 50-row expert
+    decode is bandwidth/launch-bound, so 'expert' is the scope that buys latency.
 
     Small heads and adaRMS modulation layers stay in float.
     """
-    parts = {"vlm": ["vlm"], "vlm+vision": ["vlm", "vision"], "all": ["vlm", "vision", "expert"]}[scope]
+    parts = {"vlm": ["vlm"], "vlm+vision": ["vlm", "vision"], "expert": ["expert"], "all": ["vlm", "vision", "expert"]}[scope]
 
     def pred(path: str, m: nn.Module) -> bool:
         if not isinstance(m, nn.Linear) or "layernorm" in path or path.endswith("norm.dense"):
@@ -75,6 +100,9 @@ class Policy:
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
         n, w = self.cfg.num_steps, model.cfg.expert.width
         self._temb = [sinusoidal_time_embedding_np(np.array([1.0 - i / n]), w) for i in range(n)]
+        # pi0.5: the adaRMS modulations depend only on t, which is a fixed grid -> precompute.
+        self._mods = [model.time_modulations(t) for t in self._temb] if model.cfg.pi05 else [None] * n
+        mx.eval(self._mods)
         self._prefill = mx.compile(self._prefill_impl) if self.cfg.compile else self._prefill_impl
         self._denoise = mx.compile(self._denoise_impl) if self.cfg.compile else self._denoise_impl
         self.last_timing: dict[str, float] = {}
@@ -96,15 +124,17 @@ class Policy:
         dt = -1.0 / self.cfg.num_steps
         x_t = noise
         for i in range(self.cfg.num_steps):
-            x_t = x_t + dt * m.velocity(cache, state, x_t, self._temb[i])
+            x_t = x_t + dt * m.velocity(cache, state, x_t, self._temb[i], self._mods[i])
         return x_t
 
     def prepare(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray):
         keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
         pix = mx.array(np.stack([to_model_pixels(images[k]) for k in keys]))
+        state = np.asarray(state, dtype=np.float32)
         padded = np.zeros(self.model.cfg.action_dim, dtype=np.float32)
         padded[: len(state)] = state
-        tokens, mask = self.tok.tokenize(prompt, padded if self.model.cfg.pi05 else None)
+        # openpi tokenizes the *unpadded* state (TokenizePrompt runs before PadStatesAndActions).
+        tokens, mask = self.tok.tokenize(prompt, state if self.model.cfg.pi05 else None)
         tokens = tokens[mask.astype(bool)].astype(np.int32)
         n_tok = len(tokens)
         b = self.cfg.token_bucket

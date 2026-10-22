@@ -1,0 +1,129 @@
+"""Benchmarks. Every run records a system snapshot, git commit and versions (bench/harness.py).
+
+  uv run python bench/run.py mlx --steps 10 --cams 3
+  uv run python bench/run.py mlx --fuse --quant expert:8
+  uv run python bench/run.py mps --dtype bfloat16 --attn sdpa
+  uv run python bench/run.py train-mlx --lora      (see openpi_mac.mlx_pi.train)
+  <other venv>/bin/python bench/pi0mlx_bench.py   (tokimoa/pi0-mlx baseline)
+
+Add --idle-before 120 for the cold (post-idle) thermal check.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+
+from openpi_mac.sample import PROMPT  # noqa: E402
+from openpi_mac.sample import fixed_inputs  # noqa: E402
+
+MLX_CKPT = Path("~/.cache/openpi-mac/pi05_base_mlx_bf16").expanduser()
+
+
+def bench_mlx(args) -> tuple[str, dict]:
+    import mlx.core as mx
+
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.mlx_pi.runtime import fuse_projections
+    from openpi_mac.mlx_pi.runtime import quantize
+
+    src = MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
+    model = load_pretrained(src, dtype=args.dtype)
+    if args.fuse:
+        fuse_projections(model)
+    if args.quant:
+        scope, bits = args.quant.split(":")
+        quantize(model, bits=int(bits), scope=scope)
+    pol = Policy(model, cfg=PolicyConfig(num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket))
+    images, state, noise = fixed_inputs(cams=args.cams)
+    splits: dict[str, list[float]] = {"prefill_ms": [], "denoise_ms": [], "prep_ms": []}
+
+    def run():
+        pol(images, PROMPT, state, noise)
+        for k in splits:
+            splits[k].append(pol.last_timing[k])
+
+    mx.reset_peak_memory()
+    res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
+    timed = slice(args.warmup, None)
+    import statistics
+
+    for k, v in splits.items():
+        res[k.replace("_ms", "_median_ms")] = round(statistics.median(v[timed]), 2)
+    res["peak_mem_gb"] = round(mx.get_peak_memory() / 1e9, 2)
+    res["active_mem_gb"] = round(mx.get_active_memory() / 1e9, 2)
+    res.update(
+        {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
+         "quant": args.quant, "compile": not args.no_compile, "token_bucket": args.bucket}
+    )
+    name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + ("_fuse" if args.fuse else "") + (
+        f"_q{args.quant.replace(':', '')}" if args.quant else ""
+    )
+    return name, res
+
+
+def bench_mps(args) -> tuple[str, dict]:
+    import torch
+
+    from openpi_mac.config import Pi0Config
+    from openpi_mac.tokenizer import PaligemmaTokenizer
+    from openpi_mac.torch_policy import load_model
+    from openpi_mac.torch_policy import make_observation
+    from openpi_mac.torch_policy import sync
+
+    dev = torch.device("mps")
+    cfg = Pi0Config(dtype=args.dtype, attn_impl=args.attn)
+    model = load_model(cfg, device=dev)
+    tok = PaligemmaTokenizer(cfg.max_token_len)
+    images, state, noise = fixed_inputs(cams=args.cams)
+    obs = make_observation(images, PROMPT, state, tok, dev)
+    nz = torch.from_numpy(noise).to(dev)
+
+    def run():
+        model.sample_actions(dev, obs, noise=nz, num_steps=args.steps)
+        sync(dev)
+
+    torch.mps.reset_peak_memory_stats() if hasattr(torch.mps, "reset_peak_memory_stats") else None
+    res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
+    res["mps_current_gb"] = round(torch.mps.current_allocated_memory() / 1e9, 2)
+    res["mps_driver_gb"] = round(torch.mps.driver_allocated_memory() / 1e9, 2)
+    res.update({"framework": "torch-mps", "dtype": args.dtype, "attn": args.attn, "steps": args.steps,
+                "cams": args.cams, "torch": torch.__version__})
+    return f"mps_pi05_{args.dtype}_{args.attn}_s{args.steps}_c{args.cams}", res
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("target", choices=["mlx", "mps"])
+    ap.add_argument("--dtype", default="bfloat16")
+    ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--cams", type=int, default=3)
+    ap.add_argument("--attn", default="sdpa")
+    ap.add_argument("--fuse", action="store_true")
+    ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
+    ap.add_argument("--bucket", type=int, default=32)
+    ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--idle-before", type=int, default=0, help="seconds to stay idle first (cold run)")
+    ap.add_argument("--tag", default="")
+    args = ap.parse_args()
+    if args.idle_before:
+        time.sleep(args.idle_before)
+    before = harness.system_snapshot()
+    name, res = {"mlx": bench_mlx, "mps": bench_mps}[args.target](args)
+    if args.idle_before:
+        res["cold_after_idle_s"] = args.idle_before
+    after = harness.system_snapshot()
+    harness.record(name + (f"_{args.tag}" if args.tag else ""), res, before, after)
+
+
+if __name__ == "__main__":
+    main()

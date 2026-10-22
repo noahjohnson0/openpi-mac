@@ -32,7 +32,20 @@ class GemmaAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.width, cfg.num_kv_heads * cfg.head_dim, bias=False)
         self.o_proj = nn.Linear(cfg.num_heads * cfg.head_dim, cfg.width, bias=False)
 
+    def qkv(self, x: mx.array, positions) -> tuple[mx.array, mx.array, mx.array]:
+        if "qkv_proj" not in self:
+            return self.q(x, positions), *self.kv(x, positions)
+        b, n, _ = x.shape
+        hq, hk = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
+        qkv = self.qkv_proj(x)
+        q = qkv[..., :hq].reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+        k = qkv[..., hq : hq + hk].reshape(b, n, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        v = qkv[..., hq + hk :].reshape(b, n, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        return apply_rope(q, positions, self.rope_base), apply_rope(k, positions, self.rope_base), v
+
     def kv(self, x: mx.array, positions) -> KV:
+        if "qkv_proj" in self:
+            return self.qkv(x, positions)[1:]
         b, n, _ = x.shape
         k = self.k_proj(x).reshape(b, n, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
         v = self.v_proj(x).reshape(b, n, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -57,6 +70,9 @@ class GemmaMLP(nn.Module):
         self.down_proj = nn.Linear(cfg.mlp_dim, cfg.width, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        if "gate_up_proj" in self:
+            g, u = mx.split(self.gate_up_proj(x), 2, axis=-1)
+            return self.down_proj(nn.gelu_approx(g) * u)
         return self.down_proj(nn.gelu_approx(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -77,19 +93,23 @@ class GemmaLayer(nn.Module):
         cond: mx.array | None = None,
         past: KV | None = None,
         kv_only: bool = False,
+        mods: tuple[mx.array, mx.array] | None = None,
     ) -> tuple[mx.array | None, KV]:
-        """Returns (new hidden, this layer's own K/V). With `past`, queries also attend to it."""
-        h, gate = self.input_layernorm(x, cond)
-        k, v = self.self_attn.kv(h, positions)
+        """Returns (new hidden, this layer's own K/V). With `past`, queries also attend to it.
+        `mods`: precomputed adaRMS modulations (input, post-attention) replacing `cond`."""
+        h, gate = self.input_layernorm.apply(x, mods[0]) if mods is not None else self.input_layernorm(x, cond)
         if kv_only:
-            return None, (k, v)
-        q = self.self_attn.q(h, positions)
+            return None, self.self_attn.kv(h, positions)
+        q, k, v = self.self_attn.qkv(h, positions)
         if past is not None:
             kk, vv = mx.concatenate([past[0], k], axis=2), mx.concatenate([past[1], v], axis=2)
         else:
             kk, vv = k, v
         x = gated_residual(x, self.self_attn.attend(q, kk, vv, mask), gate)
-        h, gate = self.post_attention_layernorm(x, cond)
+        if mods is not None:
+            h, gate = self.post_attention_layernorm.apply(x, mods[1])
+        else:
+            h, gate = self.post_attention_layernorm(x, cond)
         x = gated_residual(x, self.mlp(h), gate)
         return x, (k, v)
 
@@ -125,8 +145,19 @@ class GemmaStack(nn.Module):
             cache.append(kv)
         return cache
 
-    def decode(self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], cond: mx.array | None) -> mx.array:
+    def modulations(self, cond: mx.array) -> list:
+        """All adaRMS modulations for one flow time: [(in, post) per layer] + [final]."""
+        mods = [(l.input_layernorm.modulation(cond), l.post_attention_layernorm.modulation(cond)) for l in self.layers]
+        return mods + [self.norm.modulation(cond)]
+
+    def decode(
+        self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], cond: mx.array | None, mods: list | None = None
+    ) -> mx.array:
         """Run suffix tokens through all layers, attending to the cached prefix K/V."""
+        if mods is not None:
+            for i, layer in enumerate(self.layers):
+                x, _ = layer(x, positions, mask, None, cache[i], mods=mods[i])
+            return self.norm.apply(x, mods[-1])[0]
         for i, layer in enumerate(self.layers):
             if self.checkpoint:
                 x = mx.checkpoint(lambda x_, k_, v_, c_, l_=layer: l_(x_, positions, mask, c_, (k_, v_))[0])(

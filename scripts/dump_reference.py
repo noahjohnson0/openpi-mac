@@ -21,21 +21,8 @@ from openpi_mac.torch_model import pi0_pytorch as P
 from openpi_mac.torch_policy import load_model
 from openpi_mac.torch_policy import make_observation
 
-PROMPT = "balance on one leg and hop to the red marker"
-
-
-def fixed_inputs(seed: int = 0, action_horizon: int = 50, action_dim: int = 32, cams: int = 3):
-    rng = np.random.default_rng(seed)
-    # Smooth synthetic images (random noise is out-of-distribution and amplifies diffs).
-    yy, xx = np.mgrid[0:224, 0:224] / 223.0
-    images = {}
-    for i, k in enumerate(["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"][:cams]):
-        f = rng.uniform(1, 4, 3)
-        img = np.stack([0.5 + 0.5 * np.sin(2 * np.pi * (f[c] * xx + (c + i) * yy)) for c in range(3)], -1)
-        images[k] = (img * 255).astype(np.uint8)
-    state = rng.uniform(-1, 1, 8).astype(np.float32)
-    noise = rng.standard_normal((1, action_horizon, action_dim)).astype(np.float32)
-    return images, state, noise
+from openpi_mac.sample import PROMPT  # noqa: E402
+from openpi_mac.sample import fixed_inputs  # noqa: E402
 
 
 def main():

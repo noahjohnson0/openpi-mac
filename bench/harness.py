@@ -22,7 +22,7 @@ import subprocess
 import time
 from typing import Callable
 
-RESULTS = Path(__file__).resolve().parent / "results"
+RESULTS = Path(__file__).resolve().parent.parent / "results"
 
 
 def _sh(cmd: str) -> str:

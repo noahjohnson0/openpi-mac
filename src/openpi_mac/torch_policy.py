@@ -103,7 +103,8 @@ def make_observation(
             masks[key] = torch.zeros(1, dtype=torch.bool, device=device)
     padded = np.zeros(action_dim, dtype=np.float32)
     padded[: len(state)] = state
-    tokens, mask = tokenizer.tokenize(prompt, padded if pi05 else None)
+    # openpi tokenizes the unpadded state (TokenizePrompt runs before PadStatesAndActions).
+    tokens, mask = tokenizer.tokenize(prompt, np.asarray(state, dtype=np.float32) if pi05 else None)
     return Observation(
         images=imgs,
         image_masks=masks,

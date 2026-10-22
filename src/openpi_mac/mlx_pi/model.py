@@ -165,7 +165,22 @@ class Pi0(nn.Module):
         )
         return mx.concatenate([pre, mx.broadcast_to(suffix_blk[None], (b, s, s))], axis=2)[:, None]
 
-    def velocity(self, cache: PrefixCache, state: mx.array, x_t: mx.array, time_emb: mx.array) -> mx.array:
+    def time_modulations(self, time_emb: mx.array) -> list | None:
+        """pi0.5: precompute every adaRMS modulation for one flow time (inference fast path)."""
+        if not self.cfg.pi05:
+            return None
+        cond = nn.silu(self.time_mlp_out(nn.silu(self.time_mlp_in(time_emb))))
+        return self.expert.modulations(cond)
+
+    def velocity(
+        self, cache: PrefixCache, state: mx.array, x_t: mx.array, time_emb: mx.array, mods: list | None = None
+    ) -> mx.array:
+        if mods is not None:
+            embs = self.action_in_proj(x_t.astype(mx.float32)).astype(self.dtype)
+            b, s, _ = embs.shape
+            positions = cache.length if cache.contiguous else cache.length[:, None] + mx.arange(s)[None, :]
+            out = self.expert.decode(embs, positions, self._suffix_mask(cache, b, s), cache.kv, None, mods)
+            return self.action_out_proj(out[:, -self.cfg.action_horizon :].astype(mx.float32))
         embs, cond = self.embed_suffix(state, x_t, time_emb)
         b, s, _ = embs.shape
         if cache.contiguous:

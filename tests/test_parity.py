@@ -22,8 +22,6 @@ pytestmark = pytest.mark.skipif(not (CKPT.exists() and REF_FP32.exists()), reaso
 
 # (metric, tolerance) per activation group. fp32 vs fp32 CPU reference.
 FP32_TOL = {"vision": 2e-4, "prefix": 2e-4, "expert": 2e-4, "velocity": 2e-4, "actions": 2e-4}
-# bf16 MLX vs bf16 PyTorch-MPS: rounding differs (fused kernels), so compare direction.
-BF16_MIN_COS = {"vision": 0.999, "prefix": 0.999, "expert": 0.995, "velocity": 0.995, "actions": 0.995}
 
 
 def _group(name):
@@ -49,12 +47,21 @@ def test_fp32_layerwise(model_fp32, dense):
 
 
 @pytest.mark.skipif(not REF_BF16.exists(), reason="needs bf16 reference dump")
-def test_bf16_against_bf16_reference():
+def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16():
+    """bf16 MLX and bf16 PyTorch-MPS round differently (e.g. openpi applies RoPE in bf16, we
+    in fp32), so instead of matching each other both are scored against the fp32 truth."""
     from openpi_mac.mlx_pi.convert import load_pretrained
     from openpi_mac.mlx_pi.parity import compare
+    from openpi_mac.mlx_pi.parity import metrics
 
+    f32, b16 = np.load(REF_FP32), np.load(REF_BF16)
     model = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
-    res = compare(model, np.load(REF_BF16), dense=True)
-    print(json.dumps({k: round(v["cos"], 6) for k, v in res.items()}, indent=0))
-    bad = {k: v for k, v in res.items() if v["cos"] < BF16_MIN_COS[_group(k)]}
-    assert not bad, bad
+    ours = compare(model, f32, dense=True)
+    torch_err = {
+        "velocity_step0": metrics(b16["v_t0"], f32["v_t0"]),
+        "actions": metrics(b16["actions"], f32["actions"]),
+    }
+    for k, t in torch_err.items():
+        print(k, "mlx-bf16", ours[k], "torch-bf16", t)
+        assert ours[k]["rel_rms"] <= 1.25 * t["rel_rms"] + 1e-4
+        assert ours[k]["cos"] > 0.9995

@@ -34,8 +34,15 @@ class AdaRMSNorm(nn.Module):
         self.dense = nn.Linear(cond_dim, 3 * dim)
         self.eps = eps
 
+    def modulation(self, cond: mx.array) -> mx.array:
+        """[B, cond_dim] -> [B, 3*dim] float32. Depends only on the flow time, so inference
+        precomputes it once per step of the fixed time grid."""
+        return self.dense(cond.astype(self.dense.weight.dtype)).astype(mx.float32)
+
     def __call__(self, x: mx.array, cond: mx.array) -> tuple[mx.array, mx.array]:
-        mod = self.dense(cond.astype(self.dense.weight.dtype)).astype(mx.float32)
+        return self.apply(x, self.modulation(cond))
+
+    def apply(self, x: mx.array, mod: mx.array) -> tuple[mx.array, mx.array]:
         if x.ndim == 3:
             mod = mod[:, None, :]
         scale, shift, gate = mx.split(mod, 3, axis=-1)
