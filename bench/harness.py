@@ -32,7 +32,13 @@ def _sh(cmd: str) -> str:
         return f"<error {e}>"
 
 
+MAC = platform.system() == "Darwin"
+
+
 def gpu_utilization() -> int | None:
+    if not MAC:
+        out = _sh("nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits").strip()
+        return int(out.splitlines()[0]) if out[:1].isdigit() else None
     out = _sh("ioreg -r -d 1 -c IOAccelerator")
     m = re.search(r'"Device Utilization %"=(\d+)', out)
     return int(m.group(1)) if m else None
@@ -40,7 +46,7 @@ def gpu_utilization() -> int | None:
 
 def system_snapshot() -> dict:
     me = os.getpid()
-    ps = _sh("ps -Ao pid,ppid,pcpu,pmem,comm -r")
+    ps = _sh("ps -Ao pid,ppid,pcpu,pmem,comm -r" if MAC else "ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu")
     rows = []
     for line in ps.splitlines()[1:]:
         parts = line.split(None, 4)
@@ -48,19 +54,30 @@ def system_snapshot() -> dict:
             continue
         pid, ppid, cpu, mem, comm = int(parts[0]), int(parts[1]), float(parts[2]), float(parts[3]), parts[4]
         rows.append({"pid": pid, "ppid": ppid, "cpu": cpu, "mem": mem, "comm": comm})
-    others = [r for r in rows if r["pid"] != me and r["ppid"] != me and "ps -Ao" not in r["comm"]]
+    others = [r for r in rows if r["pid"] != me and r["ppid"] != me and r["comm"] not in ("ps", "sh")]
     other_cpu = sum(r["cpu"] for r in others)
-    pmset = _sh("pmset -g")
     snap = {
         "time": dt.datetime.now().isoformat(timespec="seconds"),
         "top": others[:15],
         "other_cpu_pct": round(other_cpu, 1),
         "gpu_util_pct": gpu_utilization(),
-        "memory_pressure": _sh("memory_pressure | tail -1").strip(),
-        "thermal": _sh("pmset -g therm").strip(),
-        "power": _sh("pmset -g batt | head -1").strip(),
-        "low_power_mode": bool(re.search(r"lowpowermode\s+1", pmset)),
     }
+    if MAC:
+        pmset = _sh("pmset -g")
+        snap.update({
+            "memory_pressure": _sh("memory_pressure | tail -1").strip(),
+            "thermal": _sh("pmset -g therm").strip(),
+            "power": _sh("pmset -g batt | head -1").strip(),
+            "low_power_mode": bool(re.search(r"lowpowermode\s+1", pmset)),
+        })
+    else:
+        # Linux/WSL: ps only sees this distro, so the GPU gate also covers Windows-side load.
+        snap.update({
+            "power": "AC Power",
+            "low_power_mode": False,
+            "gpu_state": _sh("nvidia-smi --query-gpu=temperature.gpu,clocks.sm,power.draw,pstate,memory.used "
+                             "--format=csv,noheader").strip(),
+        })
     reasons = []
     if other_cpu >= 10:
         reasons.append(f"other processes use {other_cpu:.0f}% CPU")
@@ -79,9 +96,12 @@ def environment() -> dict:
     env = {
         "git_commit": _sh(f"git -C {Path(__file__).resolve().parent} rev-parse --short HEAD").strip(),
         "git_dirty": bool(_sh(f"git -C {Path(__file__).resolve().parent} status --porcelain -uno").strip()),
-        "machine": _sh("sysctl -n machdep.cpu.brand_string").strip(),
-        "mem_gb": round(int(_sh("sysctl -n hw.memsize").strip() or 0) / 2**30),
-        "macos": platform.mac_ver()[0],
+        "machine": _sh("sysctl -n machdep.cpu.brand_string").strip() if MAC
+        else _sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip(),
+        "gpu": None if MAC else _sh("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader").strip(),
+        "mem_gb": round(int(_sh("sysctl -n hw.memsize").strip() or 0) / 2**30) if MAC
+        else round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30),
+        "os": platform.mac_ver()[0] if MAC else platform.platform(),
         "python": platform.python_version(),
     }
     for mod in ("mlx", "torch", "transformers"):

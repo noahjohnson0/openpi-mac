@@ -3,6 +3,7 @@
   uv run python bench/run.py mlx --steps 10 --cams 3
   uv run python bench/run.py mlx --fuse --quant expert:8
   uv run python bench/run.py mps --dtype bfloat16 --attn sdpa
+  uv run python bench/run.py cuda --attn sdpa [--torch-compile max-autotune]   (Linux/WSL + NVIDIA)
   uv run python bench/run.py train-mlx --lora      (see openpi_mac.mlx_pi.train)
   <other venv>/bin/python bench/pi0mlx_bench.py   (tokimoa/pi0-mlx baseline)
 
@@ -69,7 +70,8 @@ def bench_mlx(args) -> tuple[str, dict]:
     return name, res
 
 
-def bench_mps(args) -> tuple[str, dict]:
+def bench_torch(args) -> tuple[str, dict]:
+    """openpi's own PyTorch pi0.5 (vendored) on MPS or CUDA: same weights, inputs and steps as MLX."""
     import torch
 
     from openpi_mac.config import Pi0Config
@@ -78,8 +80,8 @@ def bench_mps(args) -> tuple[str, dict]:
     from openpi_mac.torch_policy import make_observation
     from openpi_mac.torch_policy import sync
 
-    dev = torch.device("mps")
-    cfg = Pi0Config(dtype=args.dtype, attn_impl=args.attn)
+    dev = torch.device(args.target)
+    cfg = Pi0Config(dtype=args.dtype, attn_impl=args.attn, pytorch_compile_mode=args.torch_compile)
     model = load_model(cfg, device=dev)
     tok = PaligemmaTokenizer(cfg.max_token_len)
     images, state, noise = fixed_inputs(cams=args.cams)
@@ -90,18 +92,24 @@ def bench_mps(args) -> tuple[str, dict]:
         model.sample_actions(dev, obs, noise=nz, num_steps=args.steps)
         sync(dev)
 
-    torch.mps.reset_peak_memory_stats() if hasattr(torch.mps, "reset_peak_memory_stats") else None
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
-    res["mps_current_gb"] = round(torch.mps.current_allocated_memory() / 1e9, 2)
-    res["mps_driver_gb"] = round(torch.mps.driver_allocated_memory() / 1e9, 2)
-    res.update({"framework": "torch-mps", "dtype": args.dtype, "attn": args.attn, "steps": args.steps,
-                "cams": args.cams, "torch": torch.__version__})
-    return f"mps_pi05_{args.dtype}_{args.attn}_s{args.steps}_c{args.cams}", res
+    if dev.type == "mps":
+        res["mps_current_gb"] = round(torch.mps.current_allocated_memory() / 1e9, 2)
+        res["mps_driver_gb"] = round(torch.mps.driver_allocated_memory() / 1e9, 2)
+    else:
+        res["cuda_peak_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
+        res["gpu"] = torch.cuda.get_device_name()
+    res.update({"framework": f"torch-{dev.type}", "dtype": args.dtype, "attn": args.attn, "steps": args.steps,
+                "cams": args.cams, "compile": args.torch_compile, "torch": torch.__version__})
+    name = f"{dev.type}_pi05_{args.dtype}_{args.attn}_s{args.steps}_c{args.cams}"
+    return name + (f"_{args.torch_compile}" if args.torch_compile else ""), res
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", choices=["mlx", "mps"])
+    ap.add_argument("target", choices=["mlx", "mps", "cuda"])
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--cams", type=int, default=3)
@@ -110,6 +118,7 @@ def main():
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--torch-compile", default=None, help="torch.compile mode, e.g. max-autotune (openpi's default)")
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--idle-before", type=int, default=0, help="seconds to stay idle first (cold run)")
@@ -118,7 +127,7 @@ def main():
     if args.idle_before:
         time.sleep(args.idle_before)
     before = harness.system_snapshot()
-    name, res = {"mlx": bench_mlx, "mps": bench_mps}[args.target](args)
+    name, res = {"mlx": bench_mlx, "mps": bench_torch, "cuda": bench_torch}[args.target](args)
     if args.idle_before:
         res["cold_after_idle_s"] = args.idle_before
     after = harness.system_snapshot()
