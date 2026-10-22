@@ -24,3 +24,8 @@ packages = ["src/openpi_mac"]
 
 [tool.uv]
 link-mode = "copy"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]

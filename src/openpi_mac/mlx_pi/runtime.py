@@ -1,0 +1,138 @@
+"""Inference runtime: preprocessing, prefix trimming, compiled denoising, optional quantization."""
+
+from __future__ import annotations
+
+import dataclasses
+import time
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+from PIL import Image
+
+from openpi_mac.mlx_pi.model import Pi0
+from openpi_mac.mlx_pi.model import Prefix
+from openpi_mac.mlx_pi.model import PrefixCache
+from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
+from openpi_mac.tokenizer import PaligemmaTokenizer
+
+
+def resize_with_pad(img: np.ndarray, size: int = 224) -> np.ndarray:
+    """openpi image_tools.resize_with_pad: keep aspect, bilinear, center-pad with black. uint8 HWC."""
+    h, w = img.shape[:2]
+    if (h, w) == (size, size):
+        return img
+    ratio = max(w / size, h / size)
+    rh, rw = int(h / ratio), int(w / ratio)
+    small = np.asarray(Image.fromarray(img).resize((rw, rh), Image.BILINEAR))
+    out = np.zeros((size, size, 3), dtype=np.uint8)
+    top, left = (size - rh) // 2, (size - rw) // 2
+    out[top : top + rh, left : left + rw] = small
+    return out
+
+
+def to_model_pixels(img: np.ndarray) -> np.ndarray:
+    if img.dtype != np.uint8:
+        img = (np.clip(img, 0, 1) * 255).astype(np.uint8)
+    return resize_with_pad(img).astype(np.float32) / 127.5 - 1.0
+
+
+def quantize(model: Pi0, bits: int = 8, group_size: int = 64, scope: str = "vlm") -> None:
+    """Quantize Linear layers. scope: 'vlm' (PaliGemma LM), 'vlm+vision', or 'all' (incl. expert).
+
+    Small heads and adaRMS modulation layers stay in float.
+    """
+    parts = {"vlm": ["vlm"], "vlm+vision": ["vlm", "vision"], "all": ["vlm", "vision", "expert"]}[scope]
+
+    def pred(path: str, m: nn.Module) -> bool:
+        if not isinstance(m, nn.Linear) or "layernorm" in path or path.endswith("norm.dense"):
+            return False
+        return m.weight.shape[-1] % group_size == 0
+
+    for p in parts:
+        nn.quantize(getattr(model, p), group_size=group_size, bits=bits, class_predicate=pred)
+    mx.eval(model.parameters())
+
+
+@dataclasses.dataclass
+class PolicyConfig:
+    num_steps: int = 10
+    compile: bool = True
+    # Pad prompt tokens up to a multiple of this (masked) so compiled graphs see few shapes;
+    # pi0.5 prompts change length with the discretized state. 0 = trim exactly (no mask).
+    token_bucket: int = 32
+
+
+class Policy:
+    """Batch-1 robot policy: images + prompt + normalized state -> action chunk [H, action_dim].
+
+    Missing cameras are dropped (openpi masks them; identical result, less compute).
+    """
+
+    def __init__(self, model: Pi0, tokenizer: PaligemmaTokenizer | None = None, cfg: PolicyConfig | None = None):
+        self.model = model
+        self.cfg = cfg or PolicyConfig()
+        self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
+        n, w = self.cfg.num_steps, model.cfg.expert.width
+        self._temb = [sinusoidal_time_embedding_np(np.array([1.0 - i / n]), w) for i in range(n)]
+        self._prefill = mx.compile(self._prefill_impl) if self.cfg.compile else self._prefill_impl
+        self._denoise = mx.compile(self._denoise_impl) if self.cfg.compile else self._denoise_impl
+        self.last_timing: dict[str, float] = {}
+
+    # Pure functions of arrays so mx.compile can trace them.
+    def _prefill_impl(self, images: mx.array, tokens: mx.array, key_mask: mx.array | None) -> list[mx.array]:
+        m = self.model
+        feats = m.vision(images).astype(m.dtype)  # [n_cam, 256, W], cameras batched
+        img = feats.reshape(1, -1, feats.shape[-1])
+        lang = m.vlm.embed_tokens(tokens).astype(m.dtype) * mx.array(m.cfg.vlm.width**0.5, dtype=m.dtype)
+        x = mx.concatenate([img, lang], axis=1)
+        mask = None if key_mask is None else key_mask[:, None, None, :]
+        return [t for kv in m.vlm.prefill(x, 0, mask) for t in kv]
+
+    def _denoise_impl(self, kv_flat, key_mask, length, state, noise):
+        m = self.model
+        kv = [(kv_flat[2 * i], kv_flat[2 * i + 1]) for i in range(len(kv_flat) // 2)]
+        cache = PrefixCache(kv=kv, key_mask=key_mask, length=length, contiguous=True)
+        dt = -1.0 / self.cfg.num_steps
+        x_t = noise
+        for i in range(self.cfg.num_steps):
+            x_t = x_t + dt * m.velocity(cache, state, x_t, self._temb[i])
+        return x_t
+
+    def prepare(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray):
+        keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
+        pix = mx.array(np.stack([to_model_pixels(images[k]) for k in keys]))
+        padded = np.zeros(self.model.cfg.action_dim, dtype=np.float32)
+        padded[: len(state)] = state
+        tokens, mask = self.tok.tokenize(prompt, padded if self.model.cfg.pi05 else None)
+        tokens = tokens[mask.astype(bool)].astype(np.int32)
+        n_tok = len(tokens)
+        b = self.cfg.token_bucket
+        if b:
+            total = -(-n_tok // b) * b
+            tokens = np.pad(tokens, (0, total - n_tok))
+            n_img = len(keys) * self.model.cfg.vision.num_patches
+            key_mask = np.zeros(n_img + total, dtype=bool)
+            key_mask[: n_img + n_tok] = True
+            key_mask = mx.array(key_mask[None])
+            length = mx.array([n_img + n_tok], dtype=mx.int32)
+        else:
+            key_mask, length = None, len(keys) * self.model.cfg.vision.num_patches + n_tok
+        return pix, mx.array(tokens[None]), key_mask, length, mx.array(padded[None])
+
+    def __call__(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray, noise: np.ndarray | None = None,
+                 action_dim: int | None = None) -> np.ndarray:
+        t0 = time.perf_counter()
+        pix, tokens, key_mask, length, st = self.prepare(images, prompt, state)
+        h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
+        nz = mx.array(noise) if noise is not None else mx.random.normal((1, h, d))
+        t1 = time.perf_counter()
+        kv = self._prefill(pix, tokens, key_mask)
+        mx.eval(kv)
+        t2 = time.perf_counter()
+        actions = self._denoise(kv, key_mask, length, st, nz)
+        mx.eval(actions)
+        t3 = time.perf_counter()
+        self.last_timing = {"prep_ms": (t1 - t0) * 1e3, "prefill_ms": (t2 - t1) * 1e3, "denoise_ms": (t3 - t2) * 1e3}
+        out = np.array(actions[0])
+        return out[:, :action_dim] if action_dim else out

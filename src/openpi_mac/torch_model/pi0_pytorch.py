@@ -1,3 +1,6 @@
+# Modified from openpi/src/openpi/models_pytorch/pi0_pytorch.py (Apache-2.0, Physical Intelligence).
+# Mac changes: MPS-safe dtypes (no float64 / Beta sampling on MPS), torch.compile only when
+# requested, SDPA attention option, fp16 option, fixed-count denoise loop (no host sync).
 import logging
 import math
 
@@ -6,13 +9,17 @@ from torch import Tensor
 from torch import nn
 import torch.nn.functional as F  # noqa: N812
 
-import openpi.models.gemma as _gemma
-from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
-import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
+import openpi_mac.config as _gemma
+from openpi_mac.torch_model.gemma_pytorch import PaliGemmaWithExpertModel
+import openpi_mac.torch_model.preprocessing_pytorch as _preprocessing
 
 
 def get_safe_dtype(target_dtype, device_type):
     """Get a safe dtype for the given device type."""
+    if device_type == "mps":
+        # MPS has no float64.
+        if target_dtype == torch.float64:
+            return torch.float32
     if device_type == "cpu":
         # CPU doesn't support bfloat16, use float32 instead
         if target_dtype == torch.bfloat16:
@@ -45,8 +52,9 @@ def create_sinusoidal_pos_embedding(
 def sample_beta(alpha, beta, bsize, device):
     alpha_t = torch.as_tensor(alpha, dtype=torch.float32, device=device)
     beta_t = torch.as_tensor(beta, dtype=torch.float32, device=device)
-    dist = torch.distributions.Beta(alpha_t, beta_t)
-    return dist.sample((bsize,))
+    # Beta sampling (via _sample_dirichlet) is not implemented on MPS; sample on CPU.
+    dist = torch.distributions.Beta(alpha_t.cpu(), beta_t.cpu())
+    return dist.sample((bsize,)).to(device)
 
 
 def make_att_2d_masks(pad_masks, att_masks):
@@ -87,14 +95,15 @@ class PI0Pytorch(nn.Module):
         self.config = config
         self.pi05 = config.pi05
 
-        paligemma_config = _gemma.get_config(config.paligemma_variant)
-        action_expert_config = _gemma.get_config(config.action_expert_variant)
+        paligemma_config = _gemma.get_gemma_config(config.paligemma_variant)
+        action_expert_config = _gemma.get_gemma_config(config.action_expert_variant)
 
         self.paligemma_with_expert = PaliGemmaWithExpertModel(
             paligemma_config,
             action_expert_config,
             use_adarms=[False, True] if self.pi05 else [False, False],
             precision=config.dtype,
+            attn_impl=getattr(config, "attn_impl", "eager"),
         )
 
         self.action_in_proj = nn.Linear(config.action_dim, action_expert_config.width)
@@ -109,7 +118,7 @@ class PI0Pytorch(nn.Module):
             self.action_time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
 
         torch.set_float32_matmul_precision("high")
-        if config.pytorch_compile_mode is not None:
+        if getattr(config, "pytorch_compile_mode", None) is not None:
             self.sample_actions = torch.compile(self.sample_actions, mode=config.pytorch_compile_mode)
 
         # Initialize gradient checkpointing flag
@@ -157,7 +166,18 @@ class PI0Pytorch(nn.Module):
     def _prepare_attention_masks_4d(self, att_2d_masks):
         """Helper method to prepare 4D attention masks for transformer."""
         att_2d_masks_4d = att_2d_masks[:, None, :, :]
-        return torch.where(att_2d_masks_4d, 0.0, -2.3819763e38)
+        # Build the additive mask in the compute dtype so SDPA (which requires mask dtype ==
+        # query dtype) and fp16 (where -2.38e38 overflows) both work.
+        dtype = self.compute_dtype
+        return torch.where(
+            att_2d_masks_4d,
+            torch.zeros((), dtype=dtype, device=att_2d_masks.device),
+            torch.tensor(torch.finfo(dtype).min, dtype=dtype, device=att_2d_masks.device),
+        )
+
+    @property
+    def compute_dtype(self):
+        return self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
 
     def _preprocess_observation(self, observation, *, train=True):
         """Helper method to preprocess observation."""
@@ -330,12 +350,9 @@ class PI0Pytorch(nn.Module):
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
-        if (
-            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
-            == torch.bfloat16
-        ):
-            suffix_embs = suffix_embs.to(dtype=torch.bfloat16)
-            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
+        if self.compute_dtype != torch.float32:
+            suffix_embs = suffix_embs.to(dtype=self.compute_dtype)
+            prefix_embs = prefix_embs.to(dtype=self.compute_dtype)
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
@@ -389,7 +406,9 @@ class PI0Pytorch(nn.Module):
 
         # Compute image and language key value cache
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
-        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = self.paligemma_with_expert.attn_impl  # noqa: SLF001
+        if self.compute_dtype != torch.float32:
+            prefix_embs = prefix_embs.to(self.compute_dtype)
 
         _, past_key_values = self.paligemma_with_expert.forward(
             attention_mask=prefix_att_2d_masks_4d,
@@ -403,8 +422,9 @@ class PI0Pytorch(nn.Module):
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
 
         x_t = noise
-        time = torch.tensor(1.0, dtype=torch.float32, device=device)
-        while time >= -dt / 2:
+        # Fixed-count loop: the upstream `while time >= -dt / 2` forces a GPU->CPU sync per step.
+        for step in range(num_steps):
+            time = torch.tensor(1.0 - step / num_steps, dtype=torch.float32, device=device)
             expanded_time = time.expand(bsize)
             v_t = self.denoise_step(
                 state,
@@ -416,7 +436,6 @@ class PI0Pytorch(nn.Module):
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t
-            time += dt
         return x_t
 
     def denoise_step(
@@ -445,7 +464,9 @@ class PI0Pytorch(nn.Module):
 
         # Prepare attention masks
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
-        self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
+        self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = self.paligemma_with_expert.attn_impl  # noqa: SLF001
+        if self.compute_dtype != torch.float32:
+            suffix_embs = suffix_embs.to(self.compute_dtype)
 
         outputs_embeds, _ = self.paligemma_with_expert.forward(
             attention_mask=full_att_2d_masks_4d,

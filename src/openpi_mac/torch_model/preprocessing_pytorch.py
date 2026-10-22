@@ -1,9 +1,10 @@
+# Copied from openpi/src/openpi/models_pytorch/preprocessing_pytorch.py (Apache-2.0); import path changed.
 from collections.abc import Sequence
 import logging
 
 import torch
 
-from openpi.shared import image_tools
+from openpi_mac import image_tools
 
 logger = logging.getLogger("openpi")
 

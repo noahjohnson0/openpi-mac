@@ -1,7 +1,11 @@
+# Modified from openpi/src/openpi/models_pytorch/gemma_pytorch.py (Apache-2.0, Physical Intelligence).
+# Mac changes: float16 precision option, SDPA attention option for the joint prefix+suffix pass,
+# dtype casts generalized from bfloat16-only.
 from typing import Literal
 
 import torch
 from torch import nn
+import torch.nn.functional as F  # noqa: N812
 from transformers import GemmaForCausalLM
 from transformers import PaliGemmaForConditionalGeneration
 from transformers.models.auto import CONFIG_MAPPING
@@ -14,11 +18,13 @@ class PaliGemmaWithExpertModel(nn.Module):
         vlm_config,
         action_expert_config,
         use_adarms=None,
-        precision: Literal["bfloat16", "float32"] = "bfloat16",
+        precision: Literal["bfloat16", "float16", "float32"] = "bfloat16",
+        attn_impl: Literal["eager", "sdpa"] = "eager",
     ):
         if use_adarms is None:
             use_adarms = [False, False]
         super().__init__()
+        self.attn_impl = attn_impl
 
         vlm_config_hf = CONFIG_MAPPING["paligemma"]()
         vlm_config_hf._vocab_size = 257152  # noqa: SLF001
@@ -59,9 +65,9 @@ class PaliGemmaWithExpertModel(nn.Module):
 
         self.to_bfloat16_for_selected_params(precision)
 
-    def to_bfloat16_for_selected_params(self, precision: Literal["bfloat16", "float32"] = "bfloat16"):
-        if precision == "bfloat16":
-            self.to(dtype=torch.bfloat16)
+    def to_bfloat16_for_selected_params(self, precision: Literal["bfloat16", "float16", "float32"] = "bfloat16"):
+        if precision in ("bfloat16", "float16"):
+            self.to(dtype=getattr(torch, precision))
         elif precision == "float32":
             self.to(dtype=torch.float32)
             return
@@ -136,7 +142,6 @@ class PaliGemmaWithExpertModel(nn.Module):
             # Force enable gradient checkpointing if we're in training mode and the model supports it
             if self.training and hasattr(self.gemma_expert.model, "gradient_checkpointing"):
                 if not self.gemma_expert.model.gradient_checkpointing:
-                    print("Forcing gradient checkpointing to be enabled for Gemma expert model")
                     self.gemma_expert.model.gradient_checkpointing = True
                 use_gradient_checkpointing = True
 
@@ -197,14 +202,24 @@ class PaliGemmaWithExpertModel(nn.Module):
                 scaling = self.paligemma.language_model.layers[layer_idx].self_attn.scaling
 
                 # Attention computation
-                att_output, _ = modeling_gemma.eager_attention_forward(
-                    self.paligemma.language_model.layers[layer_idx].self_attn,
-                    query_states,
-                    key_states,
-                    value_states,
-                    attention_mask,
-                    scaling,
-                )
+                if self.attn_impl == "sdpa":
+                    att_output = F.scaled_dot_product_attention(
+                        query_states,
+                        key_states,
+                        value_states,
+                        attn_mask=attention_mask.to(query_states.dtype),
+                        scale=scaling,
+                        enable_gqa=True,
+                    ).transpose(1, 2)
+                else:
+                    att_output, _ = modeling_gemma.eager_attention_forward(
+                        self.paligemma.language_model.layers[layer_idx].self_attn,
+                        query_states,
+                        key_states,
+                        value_states,
+                        attention_mask,
+                        scaling,
+                    )
                 # Get head_dim from the current layer, not from the model
                 head_dim = self.paligemma.language_model.layers[layer_idx].self_attn.head_dim
                 att_output = att_output.reshape(batch_size, -1, 1 * 8 * head_dim)
@@ -225,8 +240,8 @@ class PaliGemmaWithExpertModel(nn.Module):
                     after_first_residual = out_emb.clone()
                     out_emb, gate = layer.post_attention_layernorm(out_emb, cond=adarms_cond[i])
                     # Convert to bfloat16 if the next layer (mlp) uses bfloat16
-                    if layer.mlp.up_proj.weight.dtype == torch.bfloat16:
-                        out_emb = out_emb.to(dtype=torch.bfloat16)
+                    if layer.mlp.up_proj.weight.dtype != out_emb.dtype:
+                        out_emb = out_emb.to(dtype=layer.mlp.up_proj.weight.dtype)
 
                     out_emb = layer.mlp(out_emb)
                     # second residual
