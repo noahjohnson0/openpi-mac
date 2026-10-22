@@ -26,9 +26,8 @@ from openpi_mac.sample import fixed_inputs  # noqa: E402
 MLX_CKPT = Path("~/.cache/openpi-mac/pi05_base_mlx_bf16").expanduser()
 
 
-def bench_mlx(args) -> tuple[str, dict]:
-    import mlx.core as mx
-
+def build_policy(args):
+    """MLX policy from CLI args; shared by the benchmark and bench/fidelity.py."""
     from openpi_mac.mlx_pi.convert import load_pretrained
     from openpi_mac.mlx_pi.runtime import Policy
     from openpi_mac.mlx_pi.runtime import PolicyConfig
@@ -38,11 +37,17 @@ def bench_mlx(args) -> tuple[str, dict]:
     src = MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
     model = load_pretrained(src, dtype=args.dtype)
     if args.fuse:
-        fuse_projections(model)
+        fuse_projections(model, parts=tuple(args.fuse.split("+")))
     if args.quant:
         scope, bits = args.quant.split(":")
         quantize(model, bits=int(bits), scope=scope)
-    pol = Policy(model, cfg=PolicyConfig(num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket))
+    return Policy(model, cfg=PolicyConfig(num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket))
+
+
+def bench_mlx(args) -> tuple[str, dict]:
+    import mlx.core as mx
+
+    pol = build_policy(args)
     images, state, noise = fixed_inputs(cams=args.cams)
     splits: dict[str, list[float]] = {"prefill_ms": [], "denoise_ms": [], "prep_ms": []}
 
@@ -64,7 +69,7 @@ def bench_mlx(args) -> tuple[str, dict]:
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
          "quant": args.quant, "compile": not args.no_compile, "token_bucket": args.bucket}
     )
-    name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + ("_fuse" if args.fuse else "") + (
+    name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
     )
     return name, res
@@ -107,17 +112,22 @@ def bench_torch(args) -> tuple[str, dict]:
     return name + (f"_{args.torch_compile}" if args.torch_compile else ""), res
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("target", choices=["mlx", "mps", "cuda"])
+def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--cams", type=int, default=3)
-    ap.add_argument("--attn", default="sdpa")
-    ap.add_argument("--fuse", action="store_true")
+    ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
+                    help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("target", choices=["mlx", "mps", "cuda"])
+    add_mlx_args(ap)
+    ap.add_argument("--cams", type=int, default=3)
+    ap.add_argument("--attn", default="sdpa")
     ap.add_argument("--torch-compile", default=None, help="torch.compile mode, e.g. max-autotune (openpi's default)")
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--iters", type=int, default=30)
