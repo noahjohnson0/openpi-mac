@@ -129,7 +129,11 @@ def _thin_matmul_kernel():
                 if (!tile.is_valid_element(i)) continue;
                 auto index = tile.get_multidimensional_index(i);
                 const int r = row + index[1], c = column + index[0];
-                if (r < M && c < N) out[(part * M + r) * N + c] = tile[i];
+                if (r < M && c < N) {
+                    const int offset = (part * M + r) * N + c;
+                    if constexpr (PARTS == 1) out[offset] = T(tile[i]);
+                    else out[offset] = float(tile[i]);
+                }
             }
         """,
     )
