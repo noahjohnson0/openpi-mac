@@ -36,7 +36,10 @@ class SiglipMLP(nn.Module):
         self.fc2 = nn.Linear(cfg.mlp_dim, cfg.width)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.fc2(nn.gelu_approx(self.fc1(x)))
+        h = self.fc1(x)
+        # Round the GELU result once so late vision features accumulate less bf16 error.
+        h = nn.gelu_approx(h.astype(mx.float32)).astype(h.dtype)
+        return self.fc2(h)
 
 
 class SiglipLayer(nn.Module):
