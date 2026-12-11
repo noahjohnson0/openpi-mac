@@ -71,7 +71,7 @@ def main() -> None:
     ap.add_argument("--cols", type=int, default=2)
     ap.add_argument("--scale", type=int, default=2, help="integer upscale of each 224px clip")
     ap.add_argument("--fps", type=int, default=10, help="LIBERO's videos are written at 10 fps")
-    ap.add_argument("--speed", type=float, default=2.0, help="playback speed-up")
+    ap.add_argument("--speed", type=float, default=2.0, help="playback speed-up over the 10 fps file; LIBERO controls at 20 Hz, so 2 = simulated real time")
     ap.add_argument("--hold", type=float, default=1.5, help="seconds to hold the final frame")
     ap.add_argument("--gif", type=pathlib.Path, help="also write a GIF (half size, 12 fps)")
     args = ap.parse_args()
