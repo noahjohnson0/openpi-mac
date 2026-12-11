@@ -216,12 +216,10 @@ class _Int8Linear(nn.Module):
 
 
 def quantize_prefill(model: Pi0, calibration: str | Path | None, alpha: float = 0.5) -> None:
-    """Use row-wise INT8 in vision and calibrated SmoothQuant in Gemma.
+    """Quantize Gemma prefix attention and gate/up projections.
 
-    Keep SigLIP's down projections and the multimodal projector in BF16.
-    The early GELU outputs have channels that can be inactive in calibration
-    yet become large on new images. Quantizing those projections amplified
-    the resulting error through the vision residual stream.
+    SigLIP and the Gemma down projections keep BF16. These projections were
+    sensitive to outliers in the fixed observation and unseen LIBERO frames.
     """
     if not 0 <= alpha <= 1:
         raise ValueError("SmoothQuant alpha must be between 0 and 1")
@@ -234,10 +232,8 @@ def quantize_prefill(model: Pi0, calibration: str | Path | None, alpha: float = 
     def replace(path, layer):
         if not _projection(path, layer, len(model.vlm.layers) - 1):
             return layer
-        if path.startswith("vision."):
-            if path.endswith(".fc2") or path == "vision.projector":
-                return layer
-            return _Int8Linear(layer, None, alpha)
+        if path.startswith("vision.") or path.endswith(".down_proj"):
+            return layer
         observed = None if maxima is None else maxima.get(path)
         if maxima is not None and (observed is None or observed.shape != (layer.weight.shape[-1],)):
             raise ValueError(f"calibration is missing a matching input scale for {path}")
