@@ -8,3 +8,9 @@ so the tests compare in true float32. Inference speed runs keep MLX's default.
 import os
 
 os.environ.setdefault("MLX_ENABLE_TF32", "0")
+
+import mlx.core as mx  # noqa: E402
+
+# Hosted CI runners have no Metal device: run the weight-free tests on the MLX CPU backend.
+if not mx.metal.is_available():
+    mx.set_default_device(mx.cpu)

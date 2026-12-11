@@ -1,0 +1,20 @@
+name: mac
+on:
+  push:
+    paths: ["mac/**", ".github/workflows/mac.yml"]
+  pull_request:
+    paths: ["mac/**", ".github/workflows/mac.yml"]
+
+jobs:
+  tests:
+    name: weight-free tests (macOS arm64)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: mac
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --group dev
+      # Parity tests need the checkpoint and reference dumps and skip themselves here.
+      - run: uv run pytest tests -q
