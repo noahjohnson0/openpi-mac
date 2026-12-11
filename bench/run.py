@@ -48,7 +48,7 @@ def build_policy(args):
     ane_model = args.ane_model if args.vision == "ane" else None
     return Policy(model, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
-        ane_model=ane_model, ane_cameras=args.ane_cameras,
+        ane_model=ane_model, ane_cameras=args.ane_cameras, ane_gemma=args.ane_gemma,
     ))
 
 
@@ -103,6 +103,9 @@ def bench_mlx(args) -> tuple[str, dict]:
         name += f"_ane{args.ane_cameras or 'all'}" + ("_pipeline" if args.pipeline else "")
         res.update({"vision": "ane", "ane_cameras": args.ane_cameras, "ane_model": str(args.ane_model),
                     "pipeline": args.pipeline})
+    if args.ane_gemma:
+        name += "_gemma-ane"
+        res["ane_gemma"] = str(args.ane_gemma)
     return name, res
 
 
@@ -158,6 +161,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--vision", choices=["mlx", "ane"], default="mlx")
     ap.add_argument("--ane-model", type=Path, default=DEFAULT_MODEL)
     ap.add_argument("--ane-cameras", type=int, help="number of cameras to offload (default: all)")
+    ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
 
 
 def main():
