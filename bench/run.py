@@ -32,6 +32,7 @@ def build_policy(args):
     from openpi_mac.mlx_pi.runtime import Policy
     from openpi_mac.mlx_pi.runtime import PolicyConfig
     from openpi_mac.mlx_pi.runtime import fuse_projections
+    from openpi_mac.mlx_pi.runtime import kn_layout
     from openpi_mac.mlx_pi.runtime import quantize
 
     src = MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
@@ -41,6 +42,8 @@ def build_policy(args):
     if args.quant:
         scope, bits = args.quant.split(":")
         quantize(model, bits=int(bits), scope=scope)
+    if args.kn:
+        kn_layout(model, parts=tuple(args.kn.split("+")))
     return Policy(model, cfg=PolicyConfig(num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket))
 
 
@@ -67,11 +70,11 @@ def bench_mlx(args) -> tuple[str, dict]:
     res["active_mem_gb"] = round(mx.get_active_memory() / 1e9, 2)
     res.update(
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
-         "quant": args.quant, "compile": not args.no_compile, "token_bucket": args.bucket}
+         "quant": args.quant, "kn": args.kn, "compile": not args.no_compile, "token_bucket": args.bucket}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
-    )
+    ) + (f"_kn{args.kn.replace('+', '')}" if args.kn else "")
     return name, res
 
 
@@ -118,6 +121,8 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
                     help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
+    ap.add_argument("--kn", nargs="?", const="expert", default=None,
+                    help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
 

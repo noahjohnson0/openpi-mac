@@ -164,3 +164,19 @@ def test_server_speaks_openpi_protocol():
     assert {"infer_ms", "prefill_ms", "denoise_ms"} <= set(reply["policy_timing"])
     assert "infer_ms" in reply["server_timing"]
     del websockets
+
+
+def test_kn_layout_and_fusion_match_plain_model():
+    from openpi_mac.mlx_pi.runtime import fuse_projections
+    from openpi_mac.mlx_pi.runtime import kn_layout
+
+    mx.random.seed(1)
+    model = Pi0(dummy_config(dtype="float32"))
+    images = {"base_0_rgb": np.random.default_rng(0).integers(0, 256, (224, 224, 3), dtype=np.uint8)}
+    state = np.zeros(8, np.float32)
+    noise = np.random.default_rng(1).standard_normal((1, model.cfg.action_horizon, 32)).astype(np.float32)
+    ref = Policy(model, _Tok(), PolicyConfig(num_steps=3))(images, "x", state, noise)
+    fuse_projections(model, parts=("expert",))
+    assert kn_layout(model, parts=("expert", "vlm")) > 0
+    out = Policy(model, _Tok(), PolicyConfig(num_steps=3))(images, "x", state, noise)
+    np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-5)

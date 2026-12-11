@@ -59,6 +59,38 @@ def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
     mx.eval(model.parameters())
 
 
+class KNLinear(nn.Module):
+    """Bias-free Linear with the weight stored [in, out] (K x N) instead of [out, in].
+
+    Same math as nn.Linear (y = x @ W.T). On M5, MLX sends a thin (M <= 64) x @ W.T to its
+    `thin` GEMM kernel while a thin x @ W with W in [K, N] layout goes to the regular matmul-unit
+    kernel, which streams the weight faster. The 50-row action-expert matmuls are such GEMMs.
+    """
+
+    def __init__(self, weight_out_in: mx.array):
+        super().__init__()
+        self.weight_kn = mx.contiguous(weight_out_in.T)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return x @ self.weight_kn
+
+
+def kn_layout(model: Pi0, parts=("expert",)) -> int:
+    """Inference-only: store the bias-free float Linear weights of `parts` in [K, N] layout
+    (KNLinear). Call after fuse_projections() and instead of quantize() on the same part.
+    Returns the number of layers changed."""
+    n = 0
+    for p in parts:
+        for layer in getattr(model, p).layers:
+            for mod in (layer.self_attn, layer.mlp):
+                for name, child in list(mod.children().items()):
+                    if type(child) is nn.Linear and "bias" not in child:
+                        setattr(mod, name, KNLinear(child.weight))
+                        n += 1
+    mx.eval(model.parameters())
+    return n
+
+
 def quantize(model: Pi0, bits: int = 8, group_size: int = 64, scope: str = "vlm") -> None:
     """Quantize Linear layers. scope: 'vlm' (PaliGemma LM), 'vlm+vision', 'expert', or 'all'.
 
