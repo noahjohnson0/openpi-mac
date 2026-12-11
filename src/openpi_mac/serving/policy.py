@@ -22,6 +22,7 @@ from typing import Callable, TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
+    from openpi_mac.mlx_pi.gemma import AttentionLayout
     from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
 
 from openpi_mac.serving.norm import NormStats
@@ -132,23 +133,40 @@ def find_norm_stats(path: Path, asset_id: str) -> Path:
 def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Path | None = None, *,
                        num_steps: int = 10, dtype: str = "bfloat16", seed: int | None = None,
                        quant: str | None = None, prefill_quant: PrefillQuant | None = None,
-                       prefill_calibration: str | None = None, smooth_alpha: float = 0.5) -> ServedPolicy:
+                       prefill_calibration: str | None = None, smooth_alpha: float = 0.5,
+                       tuned: bool = False, expert_attention: AttentionLayout | None = None,
+                       expert_tensor_matmul: bool = False) -> ServedPolicy:
     """checkpoint: MLX-converted dir (or PyTorch safetensors). norm_stats: a norm_stats.json or the
     openpi checkpoint dir (then assets/<asset_id>/norm_stats.json is used)."""
     from openpi_mac.mlx_pi.convert import load_pretrained
     from openpi_mac.mlx_pi.runtime import Policy
     from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.mlx_pi.runtime import fuse_projections
+    from openpi_mac.mlx_pi.runtime import kn_layout
     from openpi_mac.mlx_pi.runtime import quantize
 
     cfg = CONFIGS[config]
     ckpt = Path(checkpoint).expanduser()
     stats = load_norm_stats(find_norm_stats(Path(norm_stats or ckpt).expanduser(), cfg.asset_id))
     model = load_pretrained(ckpt, dtype=dtype, action_horizon=cfg.action_horizon)
+    if tuned:
+        fuse_projections(model, parts=("expert",))
+        if prefill_quant is None:
+            kn_layout(model, parts=("vlm",))
     if quant:
         scope, bits = quant.split(":")
         quantize(model, bits=int(bits), scope=scope)
-    pol = Policy(model, cfg=PolicyConfig(
+    options = PolicyConfig(
         num_steps=num_steps, discrete_state_input=cfg.discrete_state_input,
         prefill_quant=prefill_quant, prefill_calibration=prefill_calibration, smooth_alpha=smooth_alpha,
-    ))
+        expert_tensor_matmul=expert_tensor_matmul,
+    )
+    if tuned:
+        options = dataclasses.replace(
+            options, token_bucket=0, fused_vlm_norm=True, fused_expert_residual=True, evaluation="overlap",
+            siglip_pad_heads=True, siglip_gelu_fp32=False, expert_attention="packed",
+        )
+    if expert_attention is not None:
+        options.expert_attention = expert_attention
+    pol = Policy(model, cfg=options)
     return ServedPolicy(cfg, pol, stats, seed=seed)

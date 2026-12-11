@@ -89,11 +89,16 @@ def main() -> None:
     from openpi_mac.mlx_pi.prefill_quant import add_prefill_quant_args
 
     add_prefill_quant_args(ap)
+    ap.add_argument("--tuned", action="store_true", help="use the tuned MLX benchmark settings")
+    ap.add_argument("--expert-attention", choices=["plain", "packed", "split-kv"])
+    ap.add_argument("--expert-tensor-matmul", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     policy = load_served_policy(args.config, args.checkpoint, args.norm_stats, num_steps=args.steps,
                                 dtype=args.dtype, seed=args.seed, quant=args.quant, prefill_quant=args.prefill_quant,
-                                prefill_calibration=args.prefill_calibration, smooth_alpha=args.smooth_alpha)
+                                prefill_calibration=args.prefill_calibration, smooth_alpha=args.smooth_alpha,
+                                tuned=args.tuned, expert_attention=args.expert_attention,
+                                expert_tensor_matmul=args.expert_tensor_matmul)
     asyncio.run(PolicyServer(policy, args.host, args.port, args.log_timing).serve())
 
 
