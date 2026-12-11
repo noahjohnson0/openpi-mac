@@ -7,7 +7,104 @@ for fixed-shape M5 Max inference. The policy defaults to the plain path. The `bu
 alternative uses a 16-token bucket and measured 107.05 ms on the same fixed input.
 Bucketing limits the number of graphs MLX compiles as prompt lengths vary.
 
-## W8A8 prefill and BF16 expert
+## INT8 fidelity investigation
+
+The first all-projection INT8 experiment produced 42.23% action relative RMS
+against FP32 on the two-camera, horizon-10 `pi05_base` fixture. This experiment
+smoothed SigLIP and Gemma using real LIBERO calibration. Its closed-loop run
+was stopped when the fidelity issue was investigated. The partial rollout is
+excluded from the LIBERO results.
+
+The bisection reused the fixture's archived pixels, token IDs, and noise.
+It compared each projection on the BF16 activation that entered it, then
+ran the full policy with individual blocks, component scopes, and projection
+families quantized. It recorded hidden activations after every SigLIP and
+Gemma layer and the K/V tensors for every Gemma layer.
+[Raw layer and projection records](../results/mlx_int8_bisect.jsonl)
+
+| Quantized projections in the original all-projection implementation | Action rel. RMS vs FP32 |
+|---|---:|
+| BF16 control with split-KV | 0.96% |
+| Both components, SmoothQuant alpha 0.5 | 42.23% |
+| Both components, per-row INT8 without smoothing | 6.70% |
+| SigLIP only, SmoothQuant | 24.01% |
+| SigLIP only, without smoothing | 2.16% |
+| Gemma only, SmoothQuant | 2.77% |
+| Gemma only, without smoothing | 8.53% |
+| SigLIP Q/K/V only, SmoothQuant | 1.65% |
+| SigLIP attention output only, SmoothQuant | 1.91% |
+| SigLIP MLP expansion only, SmoothQuant | 2.43% |
+| SigLIP MLP down only, SmoothQuant | 31.52% |
+| Gemma Q/K/V only, SmoothQuant | 0.79% |
+| Gemma attention output only, SmoothQuant | 0.68% |
+| Gemma gate/up only, SmoothQuant | 3.35% |
+| Gemma down only, SmoothQuant | 7.09% |
+| First SigLIP block only, SmoothQuant | 14.00% |
+| Both components, SmoothQuant alpha 0.25 | 3.05% |
+| Both components, SmoothQuant alpha 0.75 | 56.53% |
+
+The first SigLIP MLP down projection was the earliest large deviation. On the
+same incoming BF16 activation, its relative RMS was 4.05% with row-wise INT8 and
+23.68% with smoothing. Channel 1889 was zero throughout calibration and reached
+0.170898 on the fixture. The logged 170,898 ratio uses a diagnostic denominator
+floor of 1e-6. The exact-zero channel uses an identity smoothing factor. It
+shows that the fixture activated channels missing from the demonstrations.
+The fraction of input codes equal to zero rose from 58.99% to 73.11% with
+smoothing. The fraction of inputs outside the representable row range was
+0.00% in both cases. The error came from quantization resolution across channels
+with different activation distributions.
+
+| Quantization at the first SigLIP down projection | Per-token scale local error | Per-tensor scale local error |
+|---|---:|---:|
+| Without smoothing | 4.05% | 10.22% |
+| SmoothQuant alpha 0.5 | 23.68% | 54.22% |
+
+The original schedule accumulated 12.98% relative RMS at the first SigLIP
+residual and 26.04% at the second. The projector was 16.26% from BF16, and the
+last Gemma K/V outputs were 53.09% and 61.21% from BF16. Calibration on four
+other synthetic seeds with the same shape reduced the original schedule's
+action error to 1.38%. That control establishes the distribution effect.
+The retained configuration uses only real LIBERO calibration.
+
+FlashRT PR #253 applies per-token signed activation quantization and per-output
+channel weight scales, and smooths the prefix by default. The archived FlashRT
+benchmark used four shape-matched synthetic calibration seeds. FlashRT's
+checkpoint converter folds the intrinsic Gemma RMSNorm gain into the immediate
+Q/K/V and gate/up weights in FP32. Our SmoothQuant path scales activations at
+the quantizer and applies the reciprocal transform to the same projection's
+weights. SigLIP, the action expert, and its adaptive RMSNorm modulation use
+their existing BF16 paths in the retained configuration. A local Gemma Q test
+gave 1.08% with the folded norm and 1.08% with the ordinary norm, rounded to
+two decimals. The fold accounts for different rounding at the projection input
+and does not reproduce the vision error.
+[FlashRT PR #253](https://github.com/flashrt-project/FlashRT/pull/253)
+[FlashRT INT8 lowering](https://github.com/flashrt-project/FlashRT/blob/b774cc11bb866e1a593581ba889645b184c9f5e1/flash_rt/hardware/apple_native/int8.py)
+[FlashRT RMSNorm folding](https://github.com/flashrt-project/FlashRT/blob/b774cc11bb866e1a593581ba889645b184c9f5e1/flash_rt/frontends/torch/pi05_checkpoint.py#L129)
+
+The fixed benchmark uses 12 real prompt tokens and 512 image tokens. Calibration
+uses exact token length. The quantizer reduces across input features within
+each row, and feature padding is zero. Integer-reference tests exercised
+non-square 4304- and 16,384-wide projections with transposed input and weight
+storage and a maximal-magnitude accumulator. The ungrouped GEMM matched BF16
+rounding of the INT32 reference exactly. A full-width dot product can reach
+264,257,536, below signed INT32's limit. The grouped GEMM accumulates each
+block's signed products in INT32 and sums the rescaled FP32 contributions
+before one BF16 rounding.
+
+| Coverage on `pi05_base` | Fixed H10 rel. RMS vs FP32 | 36 real observations rel. RMS vs FP32 |
+|---|---:|---:|
+| Original all-projection SmoothQuant | 42.23% | 5.10% |
+| FlashRT-style vision and prefix scope, without RMS folding | 3.24% | — |
+| Vision row-wise INT8 with BF16 down/projector, Gemma SmoothQuant | 2.12% | 5.70% |
+| BF16 vision, Gemma INT8 | 2.77% | 4.00% |
+| BF16 vision and Gemma down, remaining Gemma INT8 | 1.13% | 2.02% |
+| BF16 vision and Gemma down, fused Gemma projections | 2.79% | 3.35% |
+
+The second held-out set uses 33 observations from episodes 421, 473, 524,
+552, 585, 629, 664, 692, 734, 765, and 802. Those episodes were outside the
+calibration and coverage-selection sets.
+
+## Initial all-projection W8A8 experiment
 
 The Metal INT8 prefill path uses signed eight-bit weights and activations for
 SigLIP and Gemma prefix linears. It calibrates each linear input channel using
@@ -188,7 +285,7 @@ with different action fidelity. The closed-loop qualification applies to the
 The historical BF16 run succeeded in 456 of 500 episodes (91.2%). Its 95%
 Wilson interval is 88.39–93.38%. The INT8 gate uses ten tasks, 50 trials per
 task, client seed 7, server seed 0, five executed actions per replan, and ten
-flow steps. The combined INT8 validation run is in progress.
+flow steps. The initial all-projection validation run was stopped during the fidelity investigation.
 
 ### Reproduce the Metal INT8 measurements
 
@@ -361,7 +458,7 @@ flock "$lock" env -u LIBERO_MAX_TASKS -u LIBERO_TASK_IDS -u LIBERO_VIDEO_FULL -u
 
 ## Method
 
-The M5 Max Mac Studio has an Apple M5 Max with a 40-core GPU and 128 GiB of unified memory. It runs macOS
+The M5 Max Mac Studio has a 40-core GPU and 128 GiB of unified memory. It runs macOS
 27.2 (26B118), Python 3.12.13, MLX 0.32.4, and NumPy 2.5.4. The runs use the π0.5 base
 checkpoint, its bf16 precision policy, fixed seed-0 inputs and noise, and 10 Euler steps.
 The main workload has three 224×224 cameras and an action horizon of 50. The two-camera
