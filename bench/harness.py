@@ -1,7 +1,7 @@
 """Benchmark harness: system-state snapshot, contention gate, timing stats, JSON records.
 
 Protocol:
-  * snapshot top processes, GPU utilization (ioreg), memory pressure, thermal state, power
+  * snapshot other processes' CPU load, GPU utilization (ioreg), memory pressure, thermal state, power
     source, Low Power Mode, and record them next to the numbers;
   * an "official" run needs, before it starts: other processes < 10% CPU total, GPU idle,
     AC power, Low Power Mode off; and after it ends: other processes still < 10% CPU.
@@ -14,6 +14,7 @@ Protocol:
 from __future__ import annotations
 
 import datetime as dt
+import getpass
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,13 @@ def gpu_utilization() -> int | None:
     return int(m.group(1)) if m else None
 
 
+def redact(text: str) -> str:
+    """Strip the home directory and login name from a serialized record before it is written."""
+    text = text.replace(str(Path.home()), "~")
+    user = getpass.getuser()
+    return re.sub(rf"\b{re.escape(user)}\b", "user", text) if user else text
+
+
 def system_snapshot() -> dict:
     me = os.getpid()
     ps = _sh("ps -Ao pid,ppid,pcpu,pmem,comm -r" if MAC else "ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu")
@@ -55,12 +63,15 @@ def system_snapshot() -> dict:
         if len(parts) < 5:
             continue
         pid, ppid, cpu, mem, comm = int(parts[0]), int(parts[1]), float(parts[2]), float(parts[3]), parts[4]
-        rows.append({"pid": pid, "ppid": ppid, "cpu": cpu, "mem": mem, "comm": comm})
+        # Executable name only: full paths would publish the machine's home layout and installed apps.
+        rows.append({"pid": pid, "ppid": ppid, "cpu": cpu, "mem": mem, "comm": os.path.basename(comm)})
     others = [r for r in rows if r["pid"] != me and r["ppid"] != me and r["comm"] not in ("ps", "sh")]
     other_cpu = sum(r["cpu"] for r in others)
     snap = {
         "time": dt.datetime.now().isoformat(timespec="seconds"),
-        "top": others[:15],
+        # CPU share of the busiest other processes, without names (names would publish what else runs on
+        # the machine); the label decision below uses only the totals.
+        "top_cpu_pct": [r["cpu"] for r in others[:10]],
         "other_cpu_pct": round(other_cpu, 1),
         "gpu_util_pct": gpu_utilization(),
     }
@@ -166,7 +177,7 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
     out = out or RESULTS / "bench.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "a") as f:
-        f.write(json.dumps(rec) + "\n")
+        f.write(redact(json.dumps(rec)) + "\n")
     print(json.dumps({"name": name, "label": rec["label"], **result}))
     if rec["label"] == "contended":
         why = before["contention_reasons"] + ([f"after: other processes use {after['other_cpu_pct']:.0f}% CPU"]

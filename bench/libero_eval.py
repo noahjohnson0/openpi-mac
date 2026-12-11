@@ -135,7 +135,7 @@ def main() -> None:
                                 "num_steps": args.steps, "quant": args.quant, "parallel": args.parallel,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
                    "env": env, "system_before": before}
-            f.write(json.dumps(rec) + "\n")
+            f.write(harness.redact(json.dumps(rec)) + "\n")
     rates = [r["success_rate"] for r in results if r["success_rate"] is not None]
     if rates:
         print(f"mean success over {len(rates)} suites: {100 * statistics.fmean(rates):.2f}%")
