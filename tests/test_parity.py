@@ -78,3 +78,72 @@ def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
            "torch_cos_min": min(r["cos"] for r in torch_err)})
     assert mean(ours, "rel_rms") <= 1.25 * mean(torch_err, "rel_rms")
     assert mean(ours, "cos") >= mean(torch_err, "cos") - 1e-4
+
+
+def test_ane_vision_and_actions_within_bf16_noise(model_fp32):
+    from openpi_mac.ane.export import DEFAULT_MODEL
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.parity import prefix_from_ref
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.sample import PROMPT
+    from openpi_mac.sample import fixed_inputs
+
+    package = Path(os.environ.get("OPENPI_MAC_ANE_MODEL", DEFAULT_MODEL)).expanduser()
+    if not (TRAJ_BF16.exists() and package.exists()):
+        pytest.skip("needs an exported ANE model and scripts/dump_trajectory.py output")
+    pytest.importorskip("coremltools")
+
+    b16 = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
+    policy = Policy(b16, cfg=PolicyConfig(ane_model=package))
+    samples = _seeds(np.load(TRAJ_BF16))
+    assert len(samples) >= 16
+    vision, vision_noise, actions, gpu_error, ane_error, torch_error = [], [], [], [], [], []
+    for ref in samples:
+        prefix = prefix_from_ref(ref, dense=True)
+        pixels = mx.concatenate(prefix.images, axis=0)
+        state, noise = mx.array(ref["state"]), mx.array(ref["noise"])
+        pending = policy._ane.submit(np.concatenate([ref[f"pixels{i}"] for i in range(3)]), None)
+        vis_gpu = np.array(b16.vision(pixels).astype(mx.float32))
+        vis_fp32 = np.array(model_fp32.vision(pixels))
+        vis_ane = np.array(mx.array(pending.result.result()).astype(mx.bfloat16).astype(mx.float32))
+        vision.extend(metrics(a, g) for a, g in zip(vis_ane, vis_gpu, strict=True))
+        vision_noise.extend(metrics(g, f) for g, f in zip(vis_gpu, vis_fp32, strict=True))
+
+        truth = np.array(model_fp32.sample_actions(prefix, state, noise, dense=True))
+        length = prefix.tokens.shape[1] + len(prefix.images) * b16.cfg.vision.num_patches
+        gpu = np.array(policy._denoise(policy._prefill(pixels, prefix.tokens, None), None, length, state, noise))
+        ane = np.array(policy._denoise(policy._prefill_pending(pending, prefix.tokens, None), None, length, state, noise))
+        actions.append(metrics(ane, gpu))
+        gpu_error.append(metrics(gpu, truth))
+        ane_error.append(metrics(ane, truth))
+        torch_error.append(metrics(ref["actions"], truth))
+
+    def summary(rows):
+        return {key: float(np.mean([r[key] for r in rows])) for key in ("cos", "rel_rms")}
+
+    results = {name: summary(rows) for name, rows in (
+        ("vision_ane_vs_gpu", vision), ("vision_gpu_vs_fp32", vision_noise), ("actions_ane_vs_gpu", actions),
+        ("actions_gpu_vs_fp32", gpu_error), ("actions_ane_vs_fp32", ane_error), ("actions_torch_vs_fp32", torch_error),
+    )}
+    print(json.dumps(results, indent=2))
+    for pair, noise_floor in ((vision, vision_noise), (actions, gpu_error)):
+        pair, noise_floor = summary(pair), summary(noise_floor)
+        assert pair["rel_rms"] <= 1.25 * noise_floor["rel_rms"]
+        assert pair["cos"] >= noise_floor["cos"] - 1e-4
+    assert summary(ane_error)["rel_rms"] <= 1.25 * summary(torch_error)["rel_rms"]
+    assert summary(ane_error)["cos"] >= summary(torch_error)["cos"] - 1e-4
+
+    # The split also has to preserve camera order with a missing camera and a padded prompt.
+    hybrid = Policy(b16, cfg=PolicyConfig(ane_model=package, ane_cameras=1))
+    plain = Policy(b16)
+    images, state, noise = fixed_inputs()
+    del images["left_wrist_0_rgb"]
+    split = hybrid(images, PROMPT, state, noise)
+    queued = hybrid(hybrid.submit_vision(images), PROMPT, state, noise)
+    np.testing.assert_array_equal(split, queued)
+    mixed = metrics(split, plain(images, PROMPT, state, noise))
+    print({"hybrid_actions_vs_gpu": mixed})
+    assert mixed["rel_rms"] <= 1.25 * max(r["rel_rms"] for r in gpu_error)
+    assert mixed["cos"] >= min(r["cos"] for r in gpu_error) - 1e-4

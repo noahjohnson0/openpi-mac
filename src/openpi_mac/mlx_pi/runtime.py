@@ -5,13 +5,13 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from PIL import Image
 
+from openpi_mac.ane.runtime import PendingVision
 from openpi_mac.mlx_pi.config import GEMMA_2B
 from openpi_mac.mlx_pi.config import SiglipConfig
 from openpi_mac.mlx_pi.model import Pi0
@@ -20,9 +20,6 @@ from openpi_mac.mlx_pi.model import PrefixCache
 from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
 from openpi_mac.tokenizer import PaligemmaTokenizer
-
-if TYPE_CHECKING:
-    from openpi_mac.ane.runtime import PendingVision
 
 
 def resize_with_pad(img: np.ndarray, size: int = 224) -> np.ndarray:
@@ -242,20 +239,21 @@ class Policy:
         noise: np.ndarray | None = None, action_dim: int | None = None,
     ) -> np.ndarray:
         t0 = time.perf_counter()
-        if isinstance(images, dict):
-            if self._ane is None:
-                pix, tokens, key_mask, length, st = self.prepare(images, prompt, state)
-            else:
-                images = self.submit_vision(images)
-        if not isinstance(images, dict):
+        if isinstance(images, PendingVision):
             if self._ane is None or images.encoder is not self._ane:
                 raise ValueError("vision work must come from this policy's submit_vision")
-            tokens, key_mask, length, st = self._prepare_prompt(images.camera_count, prompt, state)
+            pending = images
+        else:
+            pending = None if self._ane is None else self.submit_vision(images)
+        if pending is None:
+            pix, tokens, key_mask, length, st = self.prepare(images, prompt, state)
+        else:
+            tokens, key_mask, length, st = self._prepare_prompt(pending.camera_count, prompt, state)
         h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
         nz = mx.array(noise) if noise is not None else mx.random.normal((1, h, d))
         t1 = time.perf_counter()
-        kv = (self._prefill(pix, tokens, key_mask) if isinstance(images, dict)
-              else self._prefill_pending(images, tokens, key_mask))
+        kv = (self._prefill(pix, tokens, key_mask) if pending is None
+              else self._prefill_pending(pending, tokens, key_mask))
         mx.eval(kv)
         t2 = time.perf_counter()
         actions = self._denoise(kv, key_mask, length, st, nz)
