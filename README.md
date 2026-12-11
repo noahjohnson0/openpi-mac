@@ -40,12 +40,13 @@ Median of three official runs (idle machine verified by the harness), each 30 ti
 
 | input | plain | tuned | FlashRT, same Mac |
 |---|---|---|---|
-| 2 cameras, horizon 10 (LIBERO) | 85.0 ms | **79.3 ms** | 89.3 ms |
-| 2 cameras, horizon 50 | 90.3 ms | **83.5 ms** | 115.3 ms |
-| 3 cameras, horizon 50 | 112.1 ms | **104.1 ms** | |
+| 2 cameras, horizon 10 (LIBERO) | 84.9 ms | **79.3 ms** | 89.2 ms |
+| 2 cameras, horizon 50 | 90.2 ms | **83.5 ms** | 115.4 ms |
+| 3 cameras, horizon 50 | 112.0 ms | **104.1 ms** | 144.3 ms |
 
-FlashRT: BF16 build `b774cc11`, same checkpoint, images, tokens and noise, end-to-end. FlashRT's INT8 SmoothQuant
-mode is faster at the LIBERO shape (67.6 ms) and slower at horizon 50; details in docs/PERF.md.
+FlashRT BF16 build `b774cc11` used the same checkpoint, images, tokens, and noise at the
+end-to-end boundary. FlashRT INT8 SmoothQuant measured 67.6 ms at the LIBERO shape.
+[MLX BF16 records](results/bf16_headline.jsonl) and [FlashRT comparisons](results/flashrt_compare.jsonl).
 "Tuned" is opt-in and passes the same accuracy test. Every experiment, including the ones that lost:
 [docs/PERF.md](docs/PERF.md). Neural Engine: [docs/ANE.md](docs/ANE.md).
 

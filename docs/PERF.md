@@ -1,22 +1,374 @@
 # MLX π0.5 inference on M5 Max
 
-The fastest configuration uses exact prompt length, fused VLM RMSNorm, fused expert gated
+The fastest BF16 configuration uses exact prompt length, fused VLM RMSNorm, fused expert gated
 residual and adaRMS, packed expert queries, zero-padded SigLIP heads, expert projection fusion,
 KN weights in the VLM, and asynchronous prefill submission. Use it as an opt-in configuration
 for fixed-shape M5 Max inference. The policy defaults to the plain path. The `bucketed`
 alternative uses a 16-token bucket and measured 107.05 ms on the same fixed input.
 Bucketing limits the number of graphs MLX compiles as prompt lengths vary.
 
+## W8A8 prefill and BF16 expert
+
+The Metal INT8 prefill path uses signed eight-bit weights and activations for
+SigLIP and Gemma prefix linears. It calibrates each linear input channel using
+maxima from demonstrations, rescales the weights offline with SmoothQuant
+(alpha 0.5), and quantizes each token row dynamically. Metal `matmul2d` accumulates
+the signed products in INT32 and applies the two scales in FP32 before returning
+the output to BF16. Embeddings, normalization, RoPE, attention, and the action
+expert retain their existing precision policies. The flow solver runs all ten
+steps. FlashRT uses the same general row-wise quantization approach in its
+native Metal pipeline. [FlashRT PR #253](https://github.com/flashrt-project/FlashRT/pull/253)
+
+Calibration used the first, middle, and last observations from each of 12 real
+LIBERO demonstrations. The held-out action check used those time points from
+12 separate episodes, with per-observation noise shared across every backend.
+The calibration episode IDs were 394, 415, 469, 519, 547, 577, 616, 643, 687, 721,
+747, and 780. The held-out IDs were 392, 401, 445, 497, 544, 565, 611, 641, 678,
+707, 751, and 786. Calibrate each checkpoint separately. The synthetic timing
+and fixed-observation fidelity tests use `pi05_base`. The held-out and closed-loop
+tests use `pi05_libero`. [LIBERO dataset revision](https://huggingface.co/datasets/physical-intelligence/libero/tree/a4336d589d589045d1c56423ffdf3b88a0e19b1f)
+
+FoldQuantVLA combines channel scaling and block Hadamard rotation for lower-bit
+VLA inference and reports separate held-out and closed-loop results. The
+Metal path here uses channel scaling with eight-bit weights and activations.
+[FoldQuantVLA](https://arxiv.org/abs/2609.24433)
+
+The timing fixture matches the FlashRT sweep. It uses the same pi05_base checkpoint,
+seed-0 images and noise, tokens, camera counts, and horizons. The end-to-end
+boundary starts with RGB images and a prompt, and the prepared boundary starts
+with host pixels, prompt embeddings, and noise. Both end at CPU actions. The
+benchmark asserts equality between its two boundaries before timing. Each
+reported case has three official interleaved runs under the GPU lock with five
+warmups and 30 timed calls per run. Spreads are the extrema of the run medians.
+
+### Operator results
+
+On MLX 0.32.5 at two cameras, isolated D72 SigLIP SDPA and manual D96 padding
+both measured 0.20 ms. The built-in D72-to-D96 rule defaults to query and key
+lengths of at least 512 in unmasked attention. SigLIP runs at 256 per camera and
+the tuned configuration pads explicitly. Gemma D256 needs a causal or array
+mask to select the automatic head-dimension-split NAX route at the tested prefix
+lengths. MLX 0.32.5 adds the 512-token BF16 condition when the product of batch size
+and query head count is at least eight. The exact-token, maskless tuned prefill
+uses the unfused route. [MLX 0.32.5 SDPA dispatch](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/scaled_dot_product_attention.cpp#L1718)
+
+The split-KV expert layout presents query rows as GQA heads with one token per
+head. MLX's native split dispatch accepts up to 128 stacked query rows with at
+least 128 keys. H10 has 80 rows. The H50 experiment partitioned 400 rows into
+four batches sharing the same keys and increased denoise latency. The retained
+path uses packed attention outside the native row range. The time-MLP and
+every adaRMS modulation already depend solely on the fixed flow grid, and the
+policy materializes them once at construction. [MLX split SDPA](https://github.com/ml-explore/mlx/pull/4723)
+
+MLX 0.32.5 shipped before the affine INT8 NAX merge. The December MLX main build
+chooses that kernel in `quantized_matmul` automatically for eligible shapes and
+exposes `MLX_ENABLE_INT8_QMM=0` for an A/B. Neither tested build exposes the
+`quantize_input` keyword from the initial PR description. We also measured
+MXFP8 and a split-K BF16 thin GEMM using Metal tensor units. The BF16 prototype
+partitions K across independent threadgroups and sums the partial outputs on
+the GPU in FP32. [MLX affine INT8 NAX](https://github.com/ml-explore/mlx/pull/4802)
+[oMLX tensor-unit skinny GEMM](https://github.com/jundot/omlx/blob/main/omlx/custom_kernels/nax_skinny_qmm.py)
+
+### Matched LIBERO-shape timing
+
+The combined path reduced end-to-end latency from 79.78 to 59.71 ms on MLX
+0.32.5. About 19.7 ms came from prefill and about 0.5 ms from expert attention.
+FlashRT INT8 previously measured 67.63 ms end to end and 67.32 ms prepared on
+the same fixture. The two MLX boundaries were 11.7% and 11.8% faster,
+respectively. The speed measurements use the base checkpoint at the LIBERO
+shape. The simulator check below uses the LIBERO checkpoint.
+
+| Variant | Boundary | p50 (ms) | Spread (ms) | p90 (ms) | Prefill (ms) | Denoise (ms) | Label | Commit |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| Tuned BF16 | end-to-end | 79.78 | 79.78–79.85 | 79.92 | 56.86 | 22.51 | official | `0b7ef77` |
+| Split-KV BF16 | end-to-end | 79.30 | 79.22–79.30 | 79.49 | 56.87 | 22.01 | official | `0b7ef77` |
+| W8A8 prefill | end-to-end | 60.20 | 60.19–60.29 | 60.29 | 37.18 | 22.61 | official | `0b7ef77` |
+| W8A8 prefill and split-KV | end-to-end | **59.71** | 59.61–59.89 | 59.76 | 37.21 | 22.09 | official | `0b7ef77` |
+| Tuned BF16 | prepared | 79.69 | 79.64–79.73 | 79.84 | 56.95 | 22.54 | official | `0b7ef77` |
+| W8A8 prefill and split-KV | prepared | **59.36** | 59.32–59.43 | 59.47 | 37.19 | 22.00 | official | `0b7ef77` |
+| FlashRT INT8 | end-to-end | 67.63 | 67.62–67.63 | 67.65 | — | — | official | `db4ee1f` |
+| FlashRT INT8 | prepared | 67.32 | 67.30–67.33 | 67.35 | — | — | official | `db4ee1f` |
+
+For masked Gemma attention at H10, the all-valid array mask changed the
+two-camera tuned baseline from 79.85 to 81.24 ms. Adding expert split-KV gave
+80.67 ms. Split-KV alone gave 79.18 ms in that sweep. The mask path increased
+prefill time even though it enabled the fused D256 dispatch.
+
+| Variant | p50 (ms) | Spread (ms) | p90 (ms) | Prefill (ms) | Denoise (ms) | Label | Commit |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| Tuned BF16 | 79.85 | 79.80–79.95 | 80.06 | 56.85 | 22.59 | official | `1d436df` |
+| Split-KV | 79.18 | 79.16–79.24 | 79.32 | 56.86 | 21.94 | official | `1d436df` |
+| Dense Gemma array mask | 81.24 | 81.21–81.25 | 81.38 | 58.21 | 22.62 | official | `1d436df` |
+| Array mask and split-KV | 80.67 | 80.53–80.68 | 80.75 | 58.24 | 21.96 | official | `1d436df` |
+
+### Held-out LIBERO actions
+
+The comparison covers all 10 action rows and the seven channels consumed by
+LIBERO for each of 36 held-out observations. Cosine and relative RMS are
+computed over the concatenated action values. FP32 uses the unquantized
+source checkpoint with TF32 disabled.
+
+| Variant | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
+|---|---:|---:|---:|---:|
+| Tuned BF16 | 1.000000 | 0.00% | 0.999996 | 0.29% |
+| Uncalibrated W8A8 prefill | 0.999930 | 1.18% | 0.999925 | 1.22% |
+| Calibrated W8A8 prefill | 0.999976 | 0.70% | 0.999973 | 0.75% |
+| Calibrated W8A8 prefill and split-KV | 0.999976 | 0.70% | 0.999973 | 0.75% |
+
+The combined path's worst individual chunk errors were 1.54% relative RMS
+against BF16 and 1.58% against FP32. The calibration reduced aggregate error
+against FP32 from 1.22% to 0.75%. [Raw action error records](../results/mlx_int8_accuracy.jsonl)
+
+### Other prefill and denoise candidates
+
+The affine INT8 NAX route on MLX main improved its own affine control from
+78.61 to 72.41 ms end to end. Calibrated Metal INT8 prefill was 60.24 ms in
+the same sweep. MXFP8 increased prefill time to 73.21 ms. The custom BF16
+split-K skinny GEMM increased denoise time from 22.55 to 26.76 ms. Command-buffer
+limits of 20 and 128 ops both increased latency. BF16 was fastest on 0.32.4 in
+the version sweep, and the project dependency pin stays there. The combined
+INT8 benchmark explicitly uses 0.32.5 for its native split-KV route.
+
+| Variant | MLX | p50 (ms) | Spread (ms) | p90 (ms) | Prefill (ms) | Denoise (ms) | Label | Commit |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| Tuned BF16 | 0.32.4 | 79.20 | 79.19–79.30 | 79.40 | 56.72 | 22.16 | official | `0b7ef77` |
+| Tuned BF16 | 0.32.5 | 79.82 | 79.78–79.88 | 79.93 | 56.87 | 22.55 | official | `0b7ef77` |
+| Tuned BF16 | main | 80.95 | 80.90–81.03 | 81.09 | 57.69 | 22.89 | official | `0b7ef77` |
+| Affine W8 | 0.32.5 | 77.91 | 77.85–77.97 | 77.98 | 54.95 | 22.57 | official | `0b7ef77` |
+| Affine W8, automatic INT8 NAX | main | 72.41 | 72.40–72.51 | 72.47 | 49.16 | 22.88 | official | `0b7ef77` |
+| Affine W8, INT8 NAX disabled | main | 78.61 | 78.57–78.62 | 78.70 | 55.20 | 22.99 | official | `0b7ef77` |
+| MXFP8 | 0.32.5 | 96.29 | 96.19–96.43 | 96.39 | 73.21 | 22.66 | official | `0b7ef77` |
+| BF16 skinny tensor GEMM | 0.32.5 | 84.07 | 83.99–84.08 | 84.23 | 56.89 | 26.76 | official | `0b7ef77` |
+| 20 ops per buffer | 0.32.5 | 80.19 | 80.19–80.20 | 80.32 | 56.97 | 22.82 | official | `0b7ef77` |
+| 128 ops per buffer | 0.32.5 | 79.94 | 79.87–79.99 | 80.10 | 56.91 | 22.64 | official | `0b7ef77` |
+| Metal INT8, uncalibrated | 0.32.5 | 59.75 | 59.72–59.88 | 59.92 | 36.78 | 22.60 | official | `0b7ef77` |
+| Metal INT8, calibrated | 0.32.5 | 60.24 | 60.20–60.35 | 60.30 | 37.16 | 22.66 | official | `0b7ef77` |
+
+### Horizon 50 and fixed-observation fidelity
+
+At horizon 50, W8A8 prefill with the original packed expert was faster than
+the combined path for both camera counts. The split experiment added 0.51 ms
+end to end with two cameras and 0.83 ms with three. Each row used MLX 0.32.5.
+
+| Cameras | Variant | Boundary | p50 (ms) | Spread (ms) | p90 (ms) | Prefill (ms) | Denoise (ms) | Label | Commit |
+|---:|---|---|---:|---:|---:|---:|---:|---|---|
+| 2 | Tuned BF16 | end-to-end | 84.62 | 84.54–84.65 | 84.75 | 58.15 | 25.99 | official | `0b7ef77` |
+| 2 | Split-KV BF16 | end-to-end | 85.10 | 85.08–85.12 | 85.19 | 58.16 | 26.47 | official | `0b7ef77` |
+| 2 | W8A8 prefill | end-to-end | 65.36 | 65.26–65.36 | 65.43 | 38.84 | 26.04 | official | `0b7ef77` |
+| 2 | W8A8 prefill and split-KV | end-to-end | 65.87 | 65.83–65.95 | 65.96 | 38.84 | 26.57 | official | `0b7ef77` |
+| 2 | Tuned BF16 | prepared | 84.02 | 83.95–84.12 | 84.14 | 57.97 | 25.83 | official | `0b7ef77` |
+| 2 | W8A8 prefill and split-KV | prepared | 65.45 | 65.42–65.52 | 65.53 | 38.85 | 26.43 | official | `0b7ef77` |
+| 3 | Tuned BF16 | end-to-end | 106.18 | 106.18–106.28 | 106.33 | 79.28 | 26.44 | official | `0b7ef77` |
+| 3 | Split-KV BF16 | end-to-end | 107.04 | 107.01–107.11 | 107.17 | 79.29 | 27.23 | official | `0b7ef77` |
+| 3 | W8A8 prefill | end-to-end | 83.20 | 83.20–83.36 | 83.31 | 56.21 | 26.50 | official | `0b7ef77` |
+| 3 | W8A8 prefill and split-KV | end-to-end | 84.03 | 83.99–84.10 | 84.12 | 56.22 | 27.29 | official | `0b7ef77` |
+| 3 | Tuned BF16 | prepared | 106.05 | 106.00–106.14 | 106.18 | 79.38 | 26.49 | official | `0b7ef77` |
+| 3 | W8A8 prefill and split-KV | prepared | 83.67 | 83.64–83.69 | 83.78 | 56.23 | 27.24 | official | `0b7ef77` |
+
+The combined path's error on the seed-0 `pi05_base` fixture was much larger
+than on held-out `pi05_libero` observations. These metrics include all 32 raw
+channels. FlashRT's earlier comparison used synthetic observations for its
+SmoothQuant calibration, whereas the MLX calibration used real demonstrations.
+The `pi05_base` latency comparison measures the same inputs and timing boundaries
+with different action fidelity. The closed-loop qualification applies to the
+`pi05_libero` checkpoint and protocol.
+
+| Cameras / horizon | Cosine vs tuned BF16 | Rel. RMS vs tuned BF16 | Cosine vs FP32 | Rel. RMS vs FP32 | FlashRT INT8 rel. RMS vs FP32 |
+|---|---:|---:|---:|---:|---:|
+| 2 / 10 | 0.944607 | 41.25% | 0.942038 | 42.23% | 2.91% |
+| 2 / 50 | 0.966527 | 26.19% | 0.975605 | 22.41% | 7.00% |
+| 3 / 50 | 0.993204 | 11.72% | 0.993429 | 11.60% | 6.93% |
+
+[Raw MLX performance records](../results/mlx_int8.jsonl),
+[operator timings](../results/mlx_int8_profile.jsonl), and
+[action error records](../results/mlx_int8_accuracy.jsonl).
+
+### Closed-loop LIBERO-10
+
+The historical BF16 run succeeded in 456 of 500 episodes (91.2%). Its 95%
+Wilson interval is 88.39–93.38%. The INT8 gate uses ten tasks, 50 trials per
+task, client seed 7, server seed 0, five executed actions per replan, and ten
+flow steps. The combined INT8 validation run is in progress.
+
+### Reproduce the Metal INT8 measurements
+
+Run from the repository root on the M5 Max Mac Studio. The lock applies to
+calibration, scoring, timing, tests, and simulation. The reference runs use
+TF32 disabled. The timed runs and the simulator use the normal MLX environment.
+
+```bash
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
+mkdir -p .scratch
+lock="$HOME/.cache/openpi-mac/gpu.lock"
+cache="$HOME/.cache/openpi-mac"
+scratch="$PWD/.scratch"
+data="$scratch/libero-data"
+stats="$cache/pi05_libero_jax/assets/physical-intelligence/libero/norm_stats.json"
+cal_ids=(394 415 469 519 547 577 616 643 687 721 747 780)
+test_ids=(392 401 445 497 544 565 611 641 678 707 751 786)
+episodes=()
+for id in "${cal_ids[@]}" "${test_ids[@]}"; do
+    path=$(printf 'data/chunk-000/episode_%06d.parquet' "$id")
+    episodes+=("$path")
+done
+uvx --from huggingface-hub hf download physical-intelligence/libero meta/tasks.jsonl "${episodes[@]}" \
+    --repo-type dataset --revision a4336d589d589045d1c56423ffdf3b88a0e19b1f --local-dir "$data"
+
+uv sync --locked --group dev --extra torch --extra bench
+UV_PROJECT_ENVIRONMENT="$scratch/venv-0325" uv sync --locked --group dev --extra torch --extra bench
+uv pip install --python "$scratch/venv-0325/bin/python" mlx==0.32.5
+release="$scratch/venv-0325/bin/python"
+stable="$PWD/.venv/bin/python"
+
+for checkpoint in base libero; do
+    flock "$lock" "$release" bench/prefill_accuracy.py calibrate \
+        --checkpoint "$cache/pi05_${checkpoint}_mlx_bf16" --dataset "$data" --stats "$stats" \
+        --episodes "${cal_ids[@]}" --out "$scratch/$checkpoint-calibration.safetensors"
+done
+flock "$lock" env MLX_ENABLE_TF32=0 "$release" bench/prefill_accuracy.py reference \
+    --checkpoint "$cache/pi05_libero" --dataset "$data" --stats "$stats" \
+    --episodes "${test_ids[@]}" --out "$scratch/libero-heldout-fp32.npz"
+for variant in plain calibrated combined; do
+    options=(--prefill-quant metal-int8)
+    if [[ "$variant" != plain ]]; then
+        options+=(--prefill-calibration "$scratch/libero-calibration.safetensors")
+    fi
+    if [[ "$variant" == combined ]]; then
+        options+=(--split-kv)
+    fi
+    flock "$lock" "$release" bench/prefill_accuracy.py check --name "libero-$variant" \
+        --checkpoint "$cache/pi05_libero_mlx_bf16" --dataset "$data" --stats "$stats" \
+        --episodes "${test_ids[@]}" --reference "$scratch/libero-heldout-fp32.npz" \
+        --out "$scratch/int8-accuracy.jsonl" "${options[@]}"
+done
+```
+
+The standalone MLX main build for the affine and version controls was
+`245dac1470d9179e0de202fb14455556cbe539b4`. Its wheel reports
+`0.33.0.dev20261211+245dac14`. The checkout uses the macOS 27.0 SDK with Xcode
+27.0. Configure `DEVELOPER_DIR` for that installation before building.
+
+```bash
+git clone --filter=blob:none https://github.com/ml-explore/mlx.git "$scratch/mlx"
+git -C "$scratch/mlx" switch --detach 245dac1470d9179e0de202fb14455556cbe539b4
+MACOSX_DEPLOYMENT_TARGET=27.0 CMAKE_BUILD_PARALLEL_LEVEL=4 \
+    uv build --wheel --out-dir "$scratch/wheels" "$scratch/mlx"
+UV_PROJECT_ENVIRONMENT="$scratch/venv-main" uv sync --locked --group dev --extra torch --extra bench
+main="$scratch/venv-main/bin/python"
+uv pip uninstall --python "$main" mlx-metal
+uv pip install --python "$main" "$scratch"/wheels/mlx-*.whl
+```
+
+Use a clean checkout at `0b7ef77` for the timing matrix. Supply its source
+explicitly when using Python environments created from a different checkout.
+The calibrations can remain in the original scratch directory.
+
+```bash
+git worktree add --detach "$scratch/int8-timing" 0b7ef77
+cd "$scratch/int8-timing"
+export PYTHONPATH="$PWD/src"
+sweep() {
+    local name="$1"
+    shift
+    flock "$lock" "$release" -u bench/ab.py --lock-held --official --rounds 3 \
+        --no-fidelity --idle-before 4 --out "$scratch/$name.jsonl" "$@"
+}
+
+flags="--steps 10 --bucket 0 --fused-vlm-norm --fused-expert-residual --evaluation overlap --siglip-pad-heads --siglip-bf16-gelu --fuse expert --kn vlm"
+calibration="$scratch/base-calibration.safetensors"
+smooth="--prefill-quant metal-int8 --prefill-calibration $calibration"
+h10="$flags --cams 2 --horizon 10 --no-discrete-state-input"
+for shape in 2:10 2:50 3:50; do
+    cams=${shape%:*}
+    horizon=${shape#*:}
+    matched="$flags --cams $cams --horizon $horizon"
+    [[ "$horizon" != 10 ]] || matched="$matched --no-discrete-state-input"
+    sweep "metal-headline-c${cams}-h${horizon}" \
+        "bf16=$matched --expert-attention packed" \
+        "denoise=$matched --expert-attention split-kv" \
+        "prefill=$matched --expert-attention packed $smooth" \
+        "combined=$matched --expert-attention split-kv $smooth" \
+        "bf16-prepared=$matched --expert-attention packed --boundary prepared" \
+        "combined-prepared=$matched --expert-attention split-kv --boundary prepared $smooth"
+done
+
+sweep int8-dispatch-c2-h10 \
+    --case-python bf16-0324="$stable" --case-python bf16-main="$main" \
+    --case-python affine-main="$main" --case-python affine-main-fp="$main" \
+    --case-env affine-main-fp=MLX_ENABLE_INT8_QMM=0 --case-env ops20=MLX_MAX_OPS_PER_BUFFER=20 \
+    --case-env ops128=MLX_MAX_OPS_PER_BUFFER=128 \
+    "bf16-0324=$h10 --expert-attention packed" "bf16-0325=$h10 --expert-attention packed" \
+    "bf16-main=$h10 --expert-attention packed" \
+    "affine-0325=$h10 --expert-attention packed --prefill-quant affine8 --prefill-calibration $calibration" \
+    "affine-main=$h10 --expert-attention packed --prefill-quant affine8 --prefill-calibration $calibration" \
+    "affine-main-fp=$h10 --expert-attention packed --prefill-quant affine8 --prefill-calibration $calibration" \
+    "mxfp8=$h10 --expert-attention packed --prefill-quant mxfp8 --prefill-calibration $calibration" \
+    "skinny=$h10 --expert-attention packed --expert-tensor-matmul" \
+    "ops20=$h10 --expert-attention packed" "ops128=$h10 --expert-attention packed" \
+    "metal-plain=$h10 --expert-attention packed --prefill-quant metal-int8" \
+    "metal-smooth=$h10 --expert-attention packed $smooth"
+```
+
+For the original attention sweep, use the same environment and flags at
+`1d436df`.
+
+```bash
+git switch --detach 1d436df
+flock "$lock" "$release" bench/profile_mlx.py --cams 2
+sweep attention-c2-h10 \
+    "base=$h10 --expert-attention packed" "split-kv=$h10 --expert-attention split-kv" \
+    "vlm-mask=$h10 --expert-attention packed --vlm-array-mask" \
+    "both=$h10 --expert-attention split-kv --vlm-array-mask"
+```
+
+For the fixed-shape FP32 reference and action comparison, return to `0b7ef77`
+so that the horizon-50 split experiment is reproduced as recorded.
+
+```bash
+git switch --detach 0b7ef77
+for shape in 2:10 2:50 3:50; do
+    cams=${shape%:*}
+    horizon=${shape#*:}
+    tag=c${cams}-h${horizon}
+    ref="$scratch/fixed-$tag-fp32.npz"
+    flock "$lock" env MLX_ENABLE_TF32=0 "$release" bench/prefill_accuracy.py reference \
+        --checkpoint "$cache/pi05_base" --synthetic --cams "$cams" --horizon "$horizon" --out "$ref"
+    flock "$lock" "$release" bench/prefill_accuracy.py check --checkpoint "$cache/pi05_base_mlx_bf16" \
+        --name "fixed-$tag-combined" --synthetic --cams "$cams" --horizon "$horizon" \
+        --reference "$ref" --out "$scratch/int8-accuracy.jsonl" --split-kv $smooth
+
+    plain="--steps 10 --siglip-bf16-gelu --cams $cams --horizon $horizon"
+    [[ "$horizon" != 10 ]] || plain="$plain --no-discrete-state-input"
+    sweep "bf16-headline-$tag" --case-python plain="$stable" --case-python tuned="$stable" \
+        "plain=$plain" "tuned=$plain $flags --expert-attention packed"
+done
+```
+
+Use the LIBERO checkpoint's calibration for simulation. This reproduces the
+existing BF16 run's per-suite protocol with one suite and one server.
+
+```bash
+git submodule update --init third_party/openpi
+SKIP_VERIFY=1 bash scripts/libero_env.sh
+flock "$lock" env -u LIBERO_MAX_TASKS -u LIBERO_TASK_IDS -u LIBERO_VIDEO_FULL -u MLX_ENABLE_TF32 \
+    "$release" -u bench/libero_eval.py \
+    --checkpoint "$cache/pi05_libero_mlx_bf16" --norm-stats "$cache/pi05_libero_jax/assets" \
+    --suites libero_10 --trials 50 --steps 10 --seed 0 --parallel 1 --port 18642 \
+    --tuned --expert-attention split-kv --prefill-quant metal-int8 \
+    --prefill-calibration "$scratch/libero-calibration.safetensors" \
+    --out "$scratch/libero-int8" --records "$scratch/libero-int8.jsonl" --tag mlx_metal_int8
+```
+
 ## Method
 
-Studio has an Apple M5 Max with a 40-core GPU and 128 GiB of unified memory. It runs macOS
+The M5 Max Mac Studio has an Apple M5 Max with a 40-core GPU and 128 GiB of unified memory. It runs macOS
 27.2 (26B118), Python 3.12.13, MLX 0.32.4, and NumPy 2.5.4. The runs use the π0.5 base
 checkpoint, its bf16 precision policy, fixed seed-0 inputs and noise, and 10 Euler steps.
 The main workload has three 224×224 cameras and an action horizon of 50. The two-camera
 runs use the same checkpoint. The horizon-10 test also leaves state out of the prompt,
 matching the LIBERO input shape with synthetic images and base weights.
 
-Each run uses `bench/run.py` with five warmups and 30 timed calls. Each sweep holds the Studio
+Each run uses `bench/run.py` with five warmups and 30 timed calls. Each sweep holds the
 GPU lock through three interleaved rounds with a rotating order and four seconds of idle time
 before each run. The harness checks GPU utilization, CPU load from other processes, AC
 power, and Low Power Mode before each run. It checks CPU load again afterward. Contended
