@@ -14,7 +14,7 @@ import numpy as np
 
 from openpi_mac.mlx_pi.convert import load_pretrained
 from openpi_mac.mlx_pi.parity import metrics
-from openpi_mac.mlx_pi.prefill_quant import _Int8Linear, _projection
+from openpi_mac.mlx_pi.prefill_quant import _Int8Linear, _pad_last, _projection
 from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, fuse_projections, kn_layout
 from openpi_mac.sample import PROMPT, fixed_inputs
 
@@ -32,6 +32,23 @@ class _Tap(nn.Module):
         y = self.linear(x)
         self._samples[self._name] = (x, y)
         return y
+
+
+class _TensorScale(nn.Module):
+    def __init__(self, linear):
+        super().__init__()
+        self.linear = linear
+
+    def __call__(self, x):
+        values = x.reshape(-1, x.shape[-1]).astype(mx.float32)
+        if self.linear.inverse is not None:
+            values = values * self.linear.inverse
+        step = mx.max(mx.abs(values)) / 127
+        step = mx.where(step > 0, step, 1)
+        codes = mx.clip(mx.round(values / step), -127, 127).astype(mx.int8)
+        codes = _pad_last(codes, self.linear.padded_width)
+        out = self.linear._multiply(codes, mx.broadcast_to(step, (len(codes),)), x.dtype)
+        return out.reshape(*x.shape[:-1], self.linear.out_width)
 
 
 def _prefill(policy, inputs):
@@ -73,21 +90,24 @@ def main():
     ap.add_argument("--calibration", type=Path, required=True)
     ap.add_argument("--reference", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--recovery", action="store_true", help="screen the selective quantization candidates")
+    ap.add_argument("--cams", type=int, choices=[2, 3], default=2)
+    ap.add_argument("--horizon", type=int, choices=[10, 50], default=10)
     ap.add_argument("--quick", action="store_true", help="skip isolated layer runs")
     args = ap.parse_args()
 
-    model = load_pretrained(args.checkpoint, action_horizon=10)
+    model = load_pretrained(args.checkpoint, action_horizon=args.horizon)
     fuse_projections(model, parts=("expert",))
     checkpoint_linears = {p: mod for p, mod in tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module)
                           if _projection(p, mod, len(model.vlm.layers) - 1)}
     kn_layout(model, parts=("vlm",))
     baseline_leaves = dict(tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module))
     opts = PolicyConfig(
-        token_bucket=0, discrete_state_input=False, siglip_pad_heads=True, siglip_gelu_fp32=False,
+        token_bucket=0, discrete_state_input=args.horizon != 10, siglip_pad_heads=True, siglip_gelu_fp32=False,
         fused_vlm_norm=True, fused_expert_residual=True, expert_attention="split-kv", evaluation="overlap",
     )
     policy = Policy(model, cfg=opts)
-    images, state, noise = fixed_inputs(cams=2, action_horizon=10)
+    images, state, noise = fixed_inputs(cams=args.cams, action_horizon=args.horizon)
     inputs = *policy.prepare(images, PROMPT, state), mx.array(noise)
     with np.load(args.reference) as data:
         ref = data["actions"]
@@ -102,18 +122,19 @@ def main():
 
     def log(record):
         with args.out.open("a") as out:
-            out.write(harness.redact(json.dumps({**record, "env": env})) + "\n")
+            out.write(harness.redact(json.dumps({**record, "cams": args.cams, "horizon": args.horizon, "env": env})) + "\n")
 
     smooth = {p: _Int8Linear(m, calibration[p], 0.5) for p, m in checkpoint_linears.items()}
     plain = {p: _Int8Linear(m, None, 0.5) for p, m in checkpoint_linears.items()}
-    for name, (x, y) in samples.items():
-        ratio = mx.max(mx.abs(x.astype(mx.float32)), axis=tuple(range(x.ndim - 1))) / mx.maximum(calibration[name], 1e-6)
-        observed = {"amax_ratio": mx.max(ratio), "fraction_above_calibration": mx.mean(ratio > 1),
-                    "inverse_max": mx.max(smooth[name].inverse), "inverse_min": mx.min(smooth[name].inverse)}
-        errors = _relative({"plain": plain[name](x), "smooth": smooth[name](x)}, {"plain": y, "smooth": y})
-        mx.eval(observed)
-        log({"kind": "projection", "name": name, "local_rel_rms": errors,
-             **{k: float(v.item()) for k, v in observed.items()}})
+    if not args.recovery:
+        for name, (x, y) in samples.items():
+            ratio = mx.max(mx.abs(x.astype(mx.float32)), axis=tuple(range(x.ndim - 1))) / mx.maximum(calibration[name], 1e-6)
+            observed = {"amax_ratio": mx.max(ratio), "fraction_above_calibration": mx.mean(ratio > 1),
+                        "inverse_max": mx.max(smooth[name].inverse), "inverse_min": mx.min(smooth[name].inverse)}
+            errors = _relative({"plain": plain[name](x), "smooth": smooth[name](x)}, {"plain": y, "smooth": y})
+            mx.eval(observed)
+            log({"kind": "projection", "name": name, "local_rel_rms": errors,
+                 **{k: float(v.item()) for k, v in observed.items()}})
 
     def run(name, replacements):
         model.update_modules(tree_unflatten([(p, replacements.get(p, baseline_leaves[p])) for p in checkpoint_linears]))
@@ -124,6 +145,35 @@ def main():
                   "vs_bf16": metrics(out, bf16), "vs_fp32": metrics(out, ref)}
         log(record)
         print(name, f"{record['vs_fp32']['rel_rms']:.2%}", flush=True)
+
+    if args.recovery:
+        first = "vision.layers.0.mlp.fc2"
+        second = "vision.layers.1.mlp.fc2"
+        x, y = samples[first]
+        observed = mx.max(mx.abs(x.astype(mx.float32)), axis=(0, 1))
+        channel = int(mx.argmax(observed / mx.maximum(calibration[first], 1e-6)).item())
+        for label, mod in (("plain", plain[first]), ("smooth", smooth[first])):
+            codes, scales = mod._quantize(x)
+            raw = x.astype(mx.float32) if mod.inverse is None else x.astype(mx.float32) * mod.inverse
+            errors = _relative({"row": mod(x), "tensor": _TensorScale(mod)(x)}, {"row": y, "tensor": y})
+            saturation = mx.abs(raw.reshape(-1, x.shape[-1])) > 127.001 * scales[:, None]
+            log({"name": f"first-down-{label}", "kind": "scaling", "local_rel_rms": errors,
+                 "channel": channel, "fixture_amax": observed[channel].item(), "calib_amax": calibration[first][channel].item(),
+                 "median_row_step": mx.median(scales).item(), "tensor_step": (mx.max(mx.abs(raw)) / 127).item(),
+                 "zero_fraction": mx.mean(codes[:, :x.shape[-1]] == 0).item(), "clipped_fraction": mx.mean(saturation).item()})
+
+        run("bf16", {})
+        for alpha in (0.5, 0.25, 0.35, 0.65):
+            prefix = {p: _Int8Linear(m, calibration[p], alpha) for p, m in checkpoint_linears.items()
+                      if p.startswith("vlm.")}
+            vision = {p: mod for p, mod in plain.items() if p.startswith("vision.layers.")}
+            run(f"prefix-only-{alpha}", prefix)
+            run(f"vision-plain-{alpha}", prefix | vision)
+            run(f"first-down-bf16-{alpha}", prefix | {p: m for p, m in vision.items() if p != first})
+            run(f"first-two-down-bf16-{alpha}", prefix | {p: m for p, m in vision.items() if p not in (first, second)})
+            if alpha == 0.5:
+                run("vision-down-bf16", prefix | {p: m for p, m in vision.items() if not p.endswith(".fc2")})
+        return
 
     run("bf16", {})
     run("all-smooth", smooth)
