@@ -10,6 +10,7 @@ import mlx.core as mx
 @functools.cache
 def _rms_affine_kernel(residual: bool):
     residual_ops = """
+        // Round the gate, product and residual at the same points as the separate ops.
         const T gate = T(previous[param + 2 * WIDTH + col]);
         const T gated = T(float(branch[offset + col]) * float(gate));
         value = T(float(value) + float(gated));

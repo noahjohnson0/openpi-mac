@@ -53,8 +53,34 @@ def _seeds(traj):
     return [{k.split("_", 1)[1]: traj[k] for k in traj.files if k.startswith(f"s{i}_")} for i in range(n)]
 
 
+@pytest.fixture(scope="module")
+def fp32_trajectories(model_fp32):
+    from openpi_mac.mlx_pi.parity import prefix_from_ref
+
+    with np.load(TRAJ_BF16) as traj:
+        samples = _seeds(traj)
+    out = []
+    for ref in samples:
+        prefix = prefix_from_ref(ref, dense=True)
+        state, noise = mx.array(ref["state"]), mx.array(ref["noise"])
+        truth = np.array(model_fp32.sample_actions(prefix, state, noise, dense=True))
+        out.append((ref, truth))
+    return out
+
+
+def _assert_bf16_gate(ours, torch_err):
+    def mean(rows, key):
+        return float(np.mean([row[key] for row in rows]))
+
+    print({"samples": len(ours), "mlx_bf16_rel_rms": mean(ours, "rel_rms"),
+           "torch_bf16_rel_rms": mean(torch_err, "rel_rms"), "mlx_cos_min": min(r["cos"] for r in ours),
+           "torch_cos_min": min(r["cos"] for r in torch_err)})
+    assert mean(ours, "rel_rms") <= 1.25 * mean(torch_err, "rel_rms")
+    assert mean(ours, "cos") >= mean(torch_err, "cos") - 1e-4
+
+
 @pytest.mark.skipif(not TRAJ_BF16.exists(), reason="needs scripts/dump_trajectory.py output")
-def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
+def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(fp32_trajectories):
     """bf16 MLX and bf16 PyTorch-MPS round differently (openpi applies RoPE in bf16, we in
     fp32; different GEMM and attention kernels), so neither matches the other: both are scored
     against the fp32 truth, averaged over many inputs. One input is not enough: on the first
@@ -63,28 +89,19 @@ def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
     from openpi_mac.mlx_pi.parity import metrics
     from openpi_mac.mlx_pi.parity import prefix_from_ref
 
-    samples = _seeds(np.load(TRAJ_BF16))
     b16 = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
     ours, torch_err = [], []
-    for ref in samples:
+    for ref, truth in fp32_trajectories:
         prefix = prefix_from_ref(ref, dense=True)
         state, noise = mx.array(ref["state"]), mx.array(ref["noise"])
-        truth = np.array(model_fp32.sample_actions(prefix, state, noise, dense=True))
         ours.append(metrics(np.array(b16.sample_actions(prefix, state, noise, dense=True)), truth))
         torch_err.append(metrics(ref["actions"], truth))
-    mean = lambda rs, k: float(np.mean([r[k] for r in rs]))  # noqa: E731
-    print({"samples": len(samples), "mlx_bf16_rel_rms": mean(ours, "rel_rms"),
-           "torch_bf16_rel_rms": mean(torch_err, "rel_rms"), "mlx_cos_min": min(r["cos"] for r in ours),
-           "torch_cos_min": min(r["cos"] for r in torch_err)})
-    assert mean(ours, "rel_rms") <= 1.25 * mean(torch_err, "rel_rms")
-    assert mean(ours, "cos") >= mean(torch_err, "cos") - 1e-4
+    _assert_bf16_gate(ours, torch_err)
 
 
 @pytest.mark.parametrize("opts", [
-    {"vlm_attention": "packed"}, {"vlm_attention": "fused"},
-    {"expert_attention": "packed"}, {"expert_attention": "fused"}, {"expert_attention": "segmented"},
-    {"fused_vlm_norm": True}, {"fused_expert_norm": True}, {"fused_expert_residual": True}, {"siglip_pad_heads": True},
-    {"update_kv": "dynamic"}, {"update_kv": "static"}, {"evaluation": "overlap"}, {"evaluation": "joint"},
+    {"expert_attention": "packed"}, {"fused_vlm_norm": True}, {"fused_expert_residual": True},
+    {"siglip_pad_heads": True}, {"evaluation": "overlap"},
 ])
 def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):
     from openpi_mac.mlx_pi.parity import metrics
@@ -96,6 +113,35 @@ def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):
     result = Policy(model, cfg=PolicyConfig(**opts))(inputs[0], PROMPT, inputs[1], inputs[2])
     error = metrics(result, ref)
     assert error["rel_rms"] < 0.022 and error["cos"] > 0.9997, error
+
+
+@pytest.mark.skipif(not TRAJ_BF16.exists(), reason="needs scripts/dump_trajectory.py output")
+@pytest.mark.parametrize("full", [False, True], ids=["core", "full"])
+def test_tuned_bf16_policy_error_vs_fp32(fp32_trajectories, full):
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.mlx_pi.runtime import fuse_projections
+    from openpi_mac.mlx_pi.runtime import kn_layout
+    from openpi_mac.sample import PROMPT
+    from openpi_mac.sample import fixed_inputs
+
+    model = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
+    if full:
+        fuse_projections(model, parts=("expert",))
+        kn_layout(model, parts=("vlm",))
+    policy = Policy(model, cfg=PolicyConfig(
+        token_bucket=0, fused_vlm_norm=True, fused_expert_residual=True, evaluation="overlap",
+        siglip_pad_heads=full, expert_attention="packed" if full else "plain",
+    ))
+    ours, torch_err = [], []
+    for seed, (ref, truth) in enumerate(fp32_trajectories):
+        images, state, noise = fixed_inputs(seed=seed)
+        np.testing.assert_array_equal(noise, ref["noise"])
+        ours.append(metrics(policy(images, PROMPT, state, noise), truth))
+        torch_err.append(metrics(ref["actions"], truth))
+    _assert_bf16_gate(ours, torch_err)
 
 
 @pytest.fixture(scope="module")

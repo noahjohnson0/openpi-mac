@@ -24,10 +24,7 @@ class SiglipAttention(nn.Module):
         def heads(t):
             return t.reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
 
-        projections = mx.split(self.qkv_proj(x), 3, axis=-1) if "qkv_proj" in self else (
-            self.q_proj(x), self.k_proj(x), self.v_proj(x)
-        )
-        q, k, v = map(heads, projections)
+        q, k, v = heads(self.q_proj(x)), heads(self.k_proj(x)), heads(self.v_proj(x))
         if pad_heads and self.head_dim == 72 and x.dtype in (mx.bfloat16, mx.float16):
             pad = [(0, 0)] * 3 + [(0, 24)]
             q, k, v = (mx.pad(t, pad) for t in (q, k, v))

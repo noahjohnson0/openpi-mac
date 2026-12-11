@@ -35,7 +35,6 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     from openpi_mac.mlx_pi.runtime import PolicyConfig
     from openpi_mac.mlx_pi.runtime import fuse_projections
     from openpi_mac.mlx_pi.runtime import kn_layout
-    from openpi_mac.mlx_pi.runtime import pad_expert_gemms
     from openpi_mac.mlx_pi.runtime import quantize
 
     src = MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
@@ -45,28 +44,13 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     if args.quant:
         scope, bits = args.quant.split(":")
         quantize(model, bits=int(bits), scope=scope)
-    if args.kn_projections and not args.kn:
-        raise ValueError("--kn-projections requires --kn")
     if args.kn:
-        parts = tuple(args.kn.split("+"))
-        projections = tuple(args.kn_projections.split("+")) if args.kn_projections else None
-        if projections and "expert" in parts:
-            count = kn_layout(model, parts=("expert",), projections=projections)
-            other_parts = tuple(p for p in parts if p != "expert")
-            if other_parts:
-                kn_layout(model, parts=other_parts)
-        else:
-            count = kn_layout(model, parts=parts, projections=projections)
-        if args.kn_projections and not count:
-            raise ValueError(f"no float projections matched --kn-projections {args.kn_projections!r}")
-    if args.expert_gemm_rows is not None:
-        pad_expert_gemms(model, args.expert_gemm_rows)
+        kn_layout(model, parts=tuple(args.kn.split("+")))
     return Policy(model, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
-        discrete_state_input=discrete_state_input, vlm_attention=args.vlm_attention,
+        discrete_state_input=discrete_state_input,
         expert_attention=args.expert_attention, siglip_pad_heads=args.siglip_pad_heads,
-        fused_vlm_norm=args.fused_vlm_norm, fused_expert_norm=args.fused_expert_norm,
-        fused_expert_residual=args.fused_expert_residual, update_kv=args.update_kv, evaluation=args.evaluation,
+        fused_vlm_norm=args.fused_vlm_norm, fused_expert_residual=args.fused_expert_residual, evaluation=args.evaluation,
     ))
 
 
@@ -91,8 +75,8 @@ def bench_mlx(args) -> tuple[str, dict]:
     res["active_mem_gb"] = round(mx.get_active_memory() / 1e9, 2)
     res.update(
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
-         "quant": args.quant, "kn": args.kn, "kn_projections": args.kn_projections,
-         "expert_gemm_rows": args.expert_gemm_rows, "compile": not args.no_compile, "token_bucket": args.bucket,
+         "quant": args.quant, "kn": args.kn,
+         "compile": not args.no_compile, "token_bucket": args.bucket,
          "horizon": pol.model.cfg.action_horizon, **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
@@ -145,24 +129,18 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
-                    help="fuse projections in any combination of 'expert', 'vlm' and 'vision'")
+                    help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
     ap.add_argument("--kn", nargs="?", const="expert", default=None,
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
-    ap.add_argument("--kn-projections",
-                    help="plus-separated projection names to convert with --kn (expert only if both parts are used)")
-    ap.add_argument("--expert-gemm-rows", type=int, help="pad expert projections to at least this many GEMM rows")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
-    ap.add_argument("--vlm-attention", choices=["plain", "packed", "fused"], default="plain")
-    ap.add_argument("--expert-attention", choices=["plain", "packed", "fused", "segmented"], default="plain")
+    ap.add_argument("--expert-attention", choices=["plain", "packed"], default="plain",
+                    help="pack expert heads that share one K/V head and mask into one query matrix")
     ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
     ap.add_argument("--fused-vlm-norm", action="store_true")
-    ap.add_argument("--fused-expert-norm", action="store_true")
     ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
-    ap.add_argument("--update-kv", nargs="?", const="static", choices=["static", "dynamic"],
-                    help="allocate suffix space once and replace it with static or dynamic slice updates")
-    ap.add_argument("--evaluation", choices=["separate", "overlap", "joint"], default="separate")
+    ap.add_argument("--evaluation", choices=["separate", "overlap"], default="separate")
 
 
 def main():

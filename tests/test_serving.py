@@ -166,9 +166,9 @@ def test_server_speaks_openpi_protocol():
     del websockets
 
 
-@pytest.mark.parametrize("parts,layout", [
+@pytest.mark.parametrize(("parts", "layout"), [
     (("expert",), ()), ((), ("expert",)), (("expert",), ("expert",)),
-    (("vlm",), ()), ((), ("vlm",)), (("vision",), ()),
+    ((), ("vlm",)),
 ])
 def test_kn_layout_and_fusion_match_plain_model(parts, layout):
     from openpi_mac.mlx_pi.runtime import fuse_projections
@@ -188,37 +188,12 @@ def test_kn_layout_and_fusion_match_plain_model(parts, layout):
     np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("option", ["selected_kn", "padded"])
-def test_expert_gemm_options_match_plain_policy(option):
-    from openpi_mac.mlx_pi.runtime import kn_layout
-    from openpi_mac.mlx_pi.runtime import pad_expert_gemms
-    from openpi_mac.sample import fixed_inputs
-
-    mx.random.seed(3)
-    model = Pi0(dummy_config(dtype="float32"))
-    cfg = PolicyConfig(num_steps=3)
-    images, state, noise = fixed_inputs(cams=2, action_horizon=model.cfg.action_horizon)
-    ref = Policy(model, _Tok(), cfg)(images, "x", state, noise)
-    if option == "selected_kn":
-        assert kn_layout(model, projections=("gate_proj", "up_proj")) == 2 * model.cfg.expert.depth
-    else:
-        pad_expert_gemms(model, 16)
-    out = Policy(model, _Tok(), cfg)(images, "x", state, noise)
-    np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-5)
-
-
-@pytest.mark.parametrize("pi05,opts", [
-    (True, {"vlm_attention": "packed"}),
+@pytest.mark.parametrize(("pi05", "opts"), [
     (True, {"expert_attention": "packed"}),
-    (True, {"expert_attention": "segmented"}),
+    (False, {"expert_attention": "packed"}),
     (True, {"fused_vlm_norm": True}),
-    (True, {"fused_expert_norm": True}),
     (True, {"fused_expert_residual": True}),
-    (True, {"update_kv": "dynamic"}),
-    (True, {"update_kv": "static"}),
-    (False, {"update_kv": "static"}),
     (True, {"evaluation": "overlap"}),
-    (True, {"evaluation": "joint"}),
 ])
 def test_inference_options_match_plain_policy(pi05, opts):
     from openpi_mac.sample import fixed_inputs

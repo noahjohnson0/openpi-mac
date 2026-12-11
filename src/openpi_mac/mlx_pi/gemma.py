@@ -11,9 +11,6 @@ from __future__ import annotations
 
 import mlx.core as mx
 import mlx.nn as nn
-from openpi_mac.mlx_pi.attention import pack_queries
-from openpi_mac.mlx_pi.attention import segmented_attention
-
 from openpi_mac.mlx_pi.config import GemmaConfig
 from openpi_mac.mlx_pi.layers import AdaRMSNorm
 from openpi_mac.mlx_pi.layers import RMSNorm
@@ -59,20 +56,15 @@ class GemmaAttention(nn.Module):
         q = self.q_proj(x).reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
         return apply_rope(q, positions, self.rope_base)
 
-    def attend(self, q: mx.array, k: mx.array, v: mx.array, mask: mx.array | None,
-               mode: str = "plain", past: KV | None = None) -> mx.array:
-        b, _, n, _ = q.shape
-        # Packing is valid when all query heads share the same keys and mask.
-        pack = mode in ("packed", "segmented") and k.shape[1] == 1 and (mask is None or mask.shape[-2] == 1)
+    def attend(
+        self, q: mx.array, k: mx.array, v: mx.array, mask: mx.array | None, *, pack_queries: bool = False
+    ) -> mx.array:
+        b, h, n, d = q.shape
+        # Heads that share keys and a mask can become rows of one larger matmul.
+        pack = pack_queries and k.shape[1] == 1 and (mask is None or mask.shape[-2] == 1)
         if pack:
-            q = pack_queries(q)
-        if mode == "segmented" and pack and past is not None:
-            o = segmented_attention(q, past, k, v, mask, self.scale)
-        else:
-            if past is not None:
-                k, v = mx.concatenate([past[0], k], axis=2), mx.concatenate([past[1], v], axis=2)
-            kwargs = {"force_fused": True} if mode == "fused" and self.head_dim == 256 and n > 8 else {}
-            o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask, **kwargs)
+            q = q.transpose(0, 2, 1, 3).reshape(b, 1, n * h, d)
+        o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         return self.o_proj((o if pack else o.transpose(0, 2, 1, 3)).reshape(b, n, -1))
 
 
@@ -108,9 +100,8 @@ class GemmaLayer(nn.Module):
         past: KV | None = None,
         kv_only: bool = False,
         mods: tuple[mx.array, mx.array] | None = None,
-        attention: str = "plain",
+        pack_queries: bool = False,
         fused_norm: bool = False,
-        update_cache: str | None = None,
     ) -> tuple[mx.array | None, KV]:
         """Returns (new hidden, this layer's own K/V). With `past`, queries also attend to it.
         `mods`: precomputed adaRMS modulations (input, post-attention) replacing `cond`."""
@@ -120,7 +111,7 @@ class GemmaLayer(nn.Module):
             h, gate = self.input_layernorm(x, cond, fused=fused_norm)
         if kv_only:
             return None, self.self_attn.kv(h, positions)
-        y, kv = self.attention(h, positions, mask, past, attention, update_cache=update_cache)
+        y, kv = self.attention(h, positions, mask, past, pack_queries=pack_queries)
         x = gated_residual(x, y, gate)
         if mods is not None:
             h, gate = self.post_attention_layernorm.apply(x, mods[1], fused=fused_norm)
@@ -130,24 +121,15 @@ class GemmaLayer(nn.Module):
         return x, kv
 
     def attention(
-        self, h: mx.array, positions, mask: mx.array | None, past: KV | None,
-        mode: str, *, update_cache: str | None,
+        self, h: mx.array, positions, mask: mx.array | None, past: KV | None, *, pack_queries: bool,
     ) -> tuple[mx.array, KV]:
         q, k, v = self.self_attn.qkv(h, positions)
-        if update_cache:
-            assert past is not None
-            if update_cache == "dynamic":
-                start = mx.array([past[0].shape[2] - k.shape[2]], dtype=mx.int32)
-                k, v = (mx.slice_update(buf, suffix, start, (2,)) for buf, suffix in zip(past, (k, v), strict=True))
-            else:
-                # Clone the array descriptors so assignment can build a static
-                # slice update without changing the previous step's inputs.
-                keys, values = map(mx.array, past)
-                keys[:, :, -k.shape[2] :, :] = k
-                values[:, :, -v.shape[2] :, :] = v
-                k, v = keys, values
-            past = None
-        return self.self_attn.attend(q, k, v, mask, mode, past), (k, v)
+        if past is None:
+            keys, values = k, v
+        else:
+            keys = mx.concatenate([past[0], k], axis=2)
+            values = mx.concatenate([past[1], v], axis=2)
+        return self.self_attn.attend(q, keys, values, mask, pack_queries=pack_queries), (k, v)
 
 
 class GemmaStack(nn.Module):
@@ -164,8 +146,7 @@ class GemmaStack(nn.Module):
         layer = self.layers[i]
         return mx.checkpoint(layer) if self.checkpoint else layer
 
-    def prefill(self, x: mx.array, positions, mask: mx.array | None,
-                *, attention: str = "plain", fused_norm: bool = False) -> list[KV]:
+    def prefill(self, x: mx.array, positions, mask: mx.array | None, *, fused_norm: bool = False) -> list[KV]:
         """Run the prefix through all layers and return per-layer K/V (post-RoPE).
 
         The prefix hidden state after the last layer is never used by pi0, so the last
@@ -178,7 +159,7 @@ class GemmaStack(nn.Module):
             if self.checkpoint and not last:
                 x, kv = mx.checkpoint(lambda x_, i_=i: self.layers[i_](x_, positions, mask))(x)
             else:
-                x, kv = self.layers[i](x, positions, mask, kv_only=last, attention=attention, fused_norm=fused_norm)
+                x, kv = self.layers[i](x, positions, mask, kv_only=last, fused_norm=fused_norm)
             cache.append(kv)
         return cache
 
@@ -189,44 +170,35 @@ class GemmaStack(nn.Module):
 
     def decode(
         self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], cond: mx.array | None,
-        mods: list | None = None, *, attention: str = "plain", fused_norm: bool = False, update_cache: str | None = None,
-        fused_residual: bool = False,
+        mods: list | None = None, *, pack_queries: bool = False, fused_residual: bool = False,
     ) -> mx.array:
         """Run suffix tokens through all layers, attending to the cached prefix K/V."""
         if mods is not None:
             if fused_residual and x.shape[-1] <= 4096 and mx.default_device() == mx.gpu:
-                return self._decode_fused_residual(x, positions, mask, cache, mods, attention, update_cache=update_cache)
+                return self._decode_fused_residual(x, positions, mask, cache, mods, pack_queries=pack_queries)
             for i, layer in enumerate(self.layers):
-                x, kv = layer(x, positions, mask, None, cache[i], mods=mods[i], attention=attention,
-                              fused_norm=fused_norm, update_cache=update_cache)
-                if update_cache:
-                    cache[i] = kv
-            return self.norm.apply(x, mods[-1], fused=fused_norm)[0]
+                x, _ = layer(x, positions, mask, None, cache[i], mods=mods[i], pack_queries=pack_queries)
+            return self.norm.apply(x, mods[-1])[0]
         for i, layer in enumerate(self.layers):
             if self.checkpoint:
                 x = mx.checkpoint(lambda x_, k_, v_, c_, l_=layer: l_(x_, positions, mask, c_, (k_, v_))[0])(
                     x, cache[i][0], cache[i][1], cond
                 )
             else:
-                x, kv = layer(x, positions, mask, cond, cache[i], attention=attention, fused_norm=fused_norm,
-                              update_cache=update_cache)
-                if update_cache:
-                    cache[i] = kv
-        x, _ = self.norm(x, cond, fused=fused_norm)
+                x, _ = layer(x, positions, mask, cond, cache[i], pack_queries=pack_queries)
+        x, _ = self.norm(x, cond)
         return x
 
     def _decode_fused_residual(
         self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], mods: list,
-        attention: str, *, update_cache: str | None,
+        *, pack_queries: bool,
     ) -> mx.array:
         """Carry each normalized activation forward alongside the rounded residual."""
         h, _ = self.layers[0].input_layernorm.apply(x, mods[0][0], fused=True)
         following = [layer.input_layernorm for layer in self.layers[1:]] + [self.norm]
         next_mods = [pair[0] for pair in mods[1:-1]] + [mods[-1]]
         for i, (layer, norm, next_mod) in enumerate(zip(self.layers, following, next_mods, strict=True)):
-            y, kv = layer.attention(h, positions, mask, cache[i], attention, update_cache=update_cache)
-            if update_cache:
-                cache[i] = kv
+            y, _ = layer.attention(h, positions, mask, cache[i], pack_queries=pack_queries)
             pre, post = mods[i]
             x, h = residual_adarms(x, y, pre, post, layer.post_attention_layernorm.eps)
             x, h = residual_adarms(x, layer.mlp(h), post, next_mod, norm.eps)

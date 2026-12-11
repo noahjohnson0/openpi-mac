@@ -10,9 +10,8 @@ import argparse
 import json
 from pathlib import Path
 
-import mlx.core as mx
-
 import harness
+import mlx.core as mx
 from openpi_mac.mlx_pi.convert import load_pretrained
 from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.runtime import Policy
@@ -107,12 +106,12 @@ def main():
     h, _ = vl.input_layernorm(prefix)
     pq, pk, pv = vl.self_attn.qkv(h, 0)
     probe("vlm_rmsnorm", lambda x: [layer.input_layernorm(x)[0] for layer in model.vlm.layers], prefix)
-    def vlm_attention(q, k, v, force_fused=False):
+    def vlm_attention(q, k, v, *, force_fused=False):
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=vl.self_attn.scale, mask=mask,
                                                      force_fused=force_fused)
 
     probe("vlm_sdpa", vlm_attention, pq, pk, pv)
-    probe("vlm_sdpa_fused", lambda q, k, v: vlm_attention(q, k, v, True), pq, pk, pv)
+    probe("vlm_sdpa_fused", lambda q, k, v: vlm_attention(q, k, v, force_fused=True), pq, pk, pv)
 
     ex = model.expert.layers[0]
     suffix = model.action_in_proj(mx.array(noise)).astype(model.dtype)

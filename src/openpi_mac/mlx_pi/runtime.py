@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
+from typing import Literal
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -44,24 +45,16 @@ def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
 
     def cat(*lins):
         w = mx.concatenate([l.weight for l in lins], axis=0)
-        bias = "bias" in lins[0]
-        out = nn.Linear(w.shape[1], w.shape[0], bias=bias)
+        out = nn.Linear(w.shape[1], w.shape[0], bias=False)
         out.weight = w
-        if bias:
-            out.bias = mx.concatenate([l.bias for l in lins])
         return out
 
     for p in parts:
         for layer in getattr(model, p).layers:
-            a = layer.self_attn
-            if p == "vlm" and layer is model.vlm.layers[-1]:
-                continue  # only K/V are needed in the final prefix layer
+            a, m = layer.self_attn, layer.mlp
             a.qkv_proj = cat(a.q_proj, a.k_proj, a.v_proj)
             for n in ("q_proj", "k_proj", "v_proj"):
                 delattr(a, n)
-            if p == "vision":
-                continue
-            m = layer.mlp
             m.gate_up_proj = cat(m.gate_proj, m.up_proj)
             for n in ("gate_proj", "up_proj"):
                 delattr(m, n)
@@ -71,9 +64,8 @@ def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
 class KNLinear(nn.Module):
     """Bias-free Linear with the weight stored [in, out] (K x N) instead of [out, in].
 
-    Same math as nn.Linear (y = x @ W.T). On M5, MLX sends a thin (M <= 64) x @ W.T to its
-    `thin` GEMM kernel while a thin x @ W with W in [K, N] layout goes to the regular matmul-unit
-    kernel, which streams the weight faster. The 50-row action-expert matmuls are such GEMMs.
+    Same math as nn.Linear (y = x @ W.T). On M5 the layout can change kernel dispatch
+    for both prefill and thin expert GEMMs. See the measured trade-offs in docs/PERF.md.
     """
 
     def __init__(self, weight_out_in: mx.array):
@@ -84,48 +76,20 @@ class KNLinear(nn.Module):
         return x @ self.weight_kn
 
 
-def kn_layout(model: Pi0, parts=("expert",), *, projections: tuple[str, ...] | None = None) -> int:
+def kn_layout(model: Pi0, parts=("expert",)) -> int:
     """Inference-only: store the bias-free float Linear weights of `parts` in [K, N] layout
     (KNLinear). Call after fuse_projections() and instead of quantize() on the same part.
-    Pass projection names to restrict the conversion to specific GEMM shapes.
     Returns the number of linear modules changed."""
     n = 0
     for p in parts:
         for layer in getattr(model, p).layers:
             for mod in (layer.self_attn, layer.mlp):
                 for name, child in list(mod.children().items()):
-                    if (projections is None or name in projections) and type(child) is nn.Linear and "bias" not in child:
+                    if type(child) is nn.Linear and "bias" not in child:
                         setattr(mod, name, KNLinear(child.weight))
                         n += 1
     mx.eval(model.parameters())
     return n
-
-
-class PaddedLinear(nn.Module):
-    """Pad the row dimension of a linear projection, then keep the original rows."""
-
-    def __init__(self, linear: nn.Module, min_rows: int):
-        super().__init__()
-        self.linear = linear
-        self.min_rows = min_rows
-
-    def __call__(self, x: mx.array) -> mx.array:
-        rows = x.shape[-2]
-        if rows >= self.min_rows:
-            return self.linear(x)
-        pad = [(0, 0)] * (x.ndim - 2) + [(0, self.min_rows - rows), (0, 0)]
-        return self.linear(mx.pad(x, pad))[..., :rows, :]
-
-
-def pad_expert_gemms(model: Pi0, min_rows: int) -> None:
-    """Test aligned expert GEMM shapes while keeping the action sequence unchanged."""
-    if min_rows < 1:
-        raise ValueError("min_rows must be positive")
-    for layer in model.expert.layers:
-        for mod in (layer.self_attn, layer.mlp):
-            for name, child in list(mod.children().items()):
-                if isinstance(child, (nn.Linear, KNLinear)):
-                    setattr(mod, name, PaddedLinear(child, min_rows))
 
 
 def quantize(model: Pi0, bits: int = 8, group_size: int = 64, scope: str = "vlm") -> None:
@@ -159,14 +123,11 @@ class PolicyConfig:
     # openpi's pi05_libero is trained with discrete_state_input=False: prompt only, state unused.
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
-    vlm_attention: str = "plain"
-    expert_attention: str = "plain"
+    expert_attention: Literal["plain", "packed"] = "plain"
     siglip_pad_heads: bool = False
     fused_vlm_norm: bool = False
-    fused_expert_norm: bool = False
     fused_expert_residual: bool = False
-    update_kv: str | None = None
-    evaluation: str = "separate"
+    evaluation: Literal["separate", "overlap"] = "separate"
 
 
 class Policy:
@@ -186,8 +147,6 @@ class Policy:
         mx.eval(self._mods)
         self._prefill = mx.compile(self._prefill_impl) if self.cfg.compile else self._prefill_impl
         self._denoise = mx.compile(self._denoise_impl) if self.cfg.compile else self._denoise_impl
-        if self.cfg.evaluation == "joint":
-            self._infer = mx.compile(self._infer_impl) if self.cfg.compile else self._infer_impl
         self.last_timing: dict[str, float] = {}
 
     # Pure functions of arrays so mx.compile can trace them.
@@ -198,33 +157,22 @@ class Policy:
         lang = scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
-        kv = m.vlm.prefill(x, 0, mask, attention=self.cfg.vlm_attention, fused_norm=self.cfg.fused_vlm_norm)
+        kv = m.vlm.prefill(x, 0, mask, fused_norm=self.cfg.fused_vlm_norm)
         return [t for pair in kv for t in pair]
 
     def _denoise_impl(self, kv_flat, key_mask, length, state, noise):
         m = self.model
         kv = [(kv_flat[2 * i], kv_flat[2 * i + 1]) for i in range(len(kv_flat) // 2)]
         cache = PrefixCache(kv=kv, key_mask=key_mask, length=length, contiguous=True)
-        suffix_inputs = None
-        if self.cfg.update_kv:
-            # Give each layer a request-local buffer so MLX can reuse its storage
-            # when the next step replaces the suffix.
-            suffix_tokens = noise.shape[1] + (0 if m.cfg.pi05 else 1)
-            suffix_inputs = m.suffix_inputs(cache, noise.shape[0], suffix_tokens)
-            padding = [(0, 0), (0, 0), (0, suffix_tokens), (0, 0)]
-            for i, (k, v) in enumerate(kv):
-                kv[i] = mx.pad(k, padding), mx.pad(v, padding)
         dt = -1.0 / self.cfg.num_steps
         x_t = noise
         for i in range(self.cfg.num_steps):
-            velocity = m.velocity(cache, state, x_t, self._temb[i], self._mods[i], suffix_inputs=suffix_inputs,
-                                  attention=self.cfg.expert_attention, fused_norm=self.cfg.fused_expert_norm,
-                                  update_cache=self.cfg.update_kv, fused_residual=self.cfg.fused_expert_residual)
+            velocity = m.velocity(
+                cache, state, x_t, self._temb[i], self._mods[i],
+                pack_queries=self.cfg.expert_attention == "packed", fused_residual=self.cfg.fused_expert_residual,
+            )
             x_t = x_t + dt * velocity
         return x_t
-
-    def _infer_impl(self, pixels, tokens, key_mask, length, state, noise):
-        return self._denoise_impl(self._prefill_impl(pixels, tokens, key_mask), key_mask, length, state, noise)
 
     def prepare(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray):
         keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
@@ -257,21 +205,22 @@ class Policy:
         h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
         nz = mx.array(noise) if noise is not None else mx.random.normal((1, h, d))
         t1 = time.perf_counter()
-        self.last_timing = {"prep_ms": (t1 - t0) * 1e3}
-        if self.cfg.evaluation == "joint":
-            actions = self._infer(pix, tokens, key_mask, length, st, nz)
-            mx.eval(actions)
-            self.last_timing["model_ms"] = (time.perf_counter() - t1) * 1e3
-        else:
-            kv = self._prefill(pix, tokens, key_mask)
-            if self.cfg.evaluation == "overlap":
-                mx.async_eval(kv)
-                actions = self._denoise(kv, key_mask, length, st, nz)
-            mx.eval(kv)
-            t2 = time.perf_counter()
-            if self.cfg.evaluation != "overlap":
-                actions = self._denoise(kv, key_mask, length, st, nz)
-            mx.eval(actions)
-            self.last_timing.update(prefill_ms=(t2 - t1) * 1e3, denoise_ms=(time.perf_counter() - t2) * 1e3)
+        kv = self._prefill(pix, tokens, key_mask)
+        overlap = self.cfg.evaluation == "overlap"
+        if overlap:
+            # Start GPU prefill while the host constructs the denoise graph.
+            mx.async_eval(kv)
+            actions = self._denoise(kv, key_mask, length, st, nz)
+        mx.eval(kv)
+        t2 = time.perf_counter()
+        if not overlap:
+            actions = self._denoise(kv, key_mask, length, st, nz)
+        mx.eval(actions)
+        t3 = time.perf_counter()
+        self.last_timing = {
+            "prep_ms": (t1 - t0) * 1e3,
+            "prefill_ms": (t2 - t1) * 1e3,
+            "denoise_ms": (t3 - t2) * 1e3,
+        }
         out = np.array(actions[0])
         return out[:, :action_dim] if action_dim else out
