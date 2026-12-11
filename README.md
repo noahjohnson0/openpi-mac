@@ -8,7 +8,9 @@ by Physical Intelligence. openpi itself is pinned as a git submodule (`third_par
 
 *π0.5 (PI's `pi05_libero` checkpoint) served from a Mac Studio (M5 Max) by this repository's MLX implementation,
 driven by openpi's unmodified LIBERO client. Agent-view camera, played at simulated real time (20 Hz control);
-the simulator waits while each action chunk is computed.*
+the simulator waits while each action chunk is computed. Recorded for showing with `LIBERO_VIDEO_FULL=1`, which
+keeps the frame after the final action (see `scripts/libero_main_mac.py`); 17 of the 18 episodes recorded
+this way succeeded.*
 
 ## What is here
 

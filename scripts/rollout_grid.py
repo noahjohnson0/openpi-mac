@@ -49,7 +49,7 @@ def read_frames(path: pathlib.Path) -> np.ndarray:
 
 
 def caption(path: pathlib.Path) -> str:
-    name = re.sub(r"^rollout_|_(success|failure)$", "", path.stem)
+    name = re.sub(r"^rollout_|_(success|failure)(_ep[0-9]+)?$", "", path.stem)
     return name.replace("_", " ")
 
 
