@@ -164,8 +164,12 @@ def test_ane_gemma_within_bf16_noise(model_fp32):
         pytest.skip("needs an exported ANE Gemma program and scripts/dump_trajectory.py output")
     pytest.importorskip("coremltools")
     b16 = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
-    policy = Policy(b16, cfg=PolicyConfig(ane_gemma=directory))
+    package = Path(os.environ.get("OPENPI_MAC_ANE_MODEL", DEFAULT_MODEL)).expanduser()
+    vision = package if package.exists() else None
+    policy = Policy(b16, cfg=PolicyConfig(ane_gemma=directory, ane_model=vision, ane_cameras=1 if vision else None))
     results = {name: [] for name in ("ane_gpu", "gpu_fp32", "ane_fp32", "torch_fp32")}
+    if vision:
+        results.update({"combined_gpu": [], "combined_fp32": []})
     samples = _seeds(np.load(TRAJ_BF16))
     assert len(samples) >= 16
     for ref in samples:
@@ -187,9 +191,18 @@ def test_ane_gemma_within_bf16_noise(model_fp32):
         for label, a, b in (("ane_gpu", ane, gpu), ("gpu_fp32", gpu, truth),
                             ("ane_fp32", ane, truth), ("torch_fp32", ref["actions"], truth)):
             results[label].append(metrics(a, b))
+        if vision:
+            pending = policy._ane.submit(np.array(pixels), 1)
+            mixed = policy._prefill_pending(pending, tokens, key_mask)
+            actions = np.array(policy._denoise(mixed, key_mask, length, state, noise))
+            results["combined_gpu"].append(metrics(actions, gpu))
+            results["combined_fp32"].append(metrics(actions, truth))
     means = {name: {k: float(np.mean([r[k] for r in rows])) for k in ("rel_rms", "cos")}
              for name, rows in results.items()}
     print(json.dumps(means, indent=2))
-    for pair, reference in (("ane_gpu", "gpu_fp32"), ("ane_fp32", "torch_fp32")):
+    checks = [("ane_gpu", "gpu_fp32"), ("ane_fp32", "torch_fp32")]
+    if vision:
+        checks.extend((("combined_gpu", "gpu_fp32"), ("combined_fp32", "torch_fp32")))
+    for pair, reference in checks:
         assert means[pair]["rel_rms"] <= 1.25 * means[reference]["rel_rms"]
         assert means[pair]["cos"] >= means[reference]["cos"] - 1e-4
