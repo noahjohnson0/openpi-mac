@@ -163,7 +163,7 @@ class Policy:
                 raise ValueError("prefill quantization requires MLX vision and Gemma")
             quantize_prefill(
                 model, self.cfg.prefill_calibration, self.cfg.smooth_alpha,
-                grouped_down=self.cfg.prefill_quant == "metal-int8",
+                grouped_down=self.cfg.prefill_quant == "metal-int8" and model.cfg.action_horizon == 10,
             )
             kn_layout(model, parts=("vlm",))  # The remaining BF16 linears.
         self._ane = None
