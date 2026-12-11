@@ -22,24 +22,53 @@ from openpi_mac.sample import fixed_inputs
 from run import MLX_CKPT
 
 
-def probe(name, fn, *args):
+def probe(name, fn, *args, **fields):
     # Use a new function identity after changing a weight layout.
-    compiled = mx.compile(lambda *inputs: fn(*inputs))
+    def graph(*inputs):
+        return fn(*inputs)
+
+    compiled = mx.compile(graph)
     mx.eval(*args)
-    print(json.dumps({"probe": name, **harness.time_it(lambda: mx.eval(compiled(*args)))}), flush=True)
+    print(json.dumps({"probe": name, **fields, **harness.time_it(lambda: mx.eval(compiled(*args)))}), flush=True)
+
+
+def expert_matmuls(model):
+    """Replay each projection over 18 distinct weights to measure streaming."""
+    mx.random.seed(0)
+    attention = ("q_proj", "k_proj", "v_proj", "o_proj")
+    for projection in (*attention, "gate_proj", "up_proj", "down_proj"):
+        section = "self_attn" if projection in attention else "mlp"
+        weights = [getattr(getattr(layer, section), projection).weight for layer in model.expert.layers]
+        kn = [mx.contiguous(w.T) for w in weights]
+        mx.eval(kn)
+        for horizon in (50, 10):
+            x = mx.random.normal((1, horizon, weights[0].shape[-1])).astype(model.dtype)
+            fields = {"projection": projection, "horizon": horizon, "shape": weights[0].shape, "layers": len(weights)}
+            probe("expert_nk", lambda z: [z @ w.T for w in weights], x, **fields)
+            probe("expert_kn", lambda z: [z @ w for w in kn], x, **fields)
+            for rows in ((64, 65, 96) if horizon == 50 else (16, 32, 64, 65, 96)):
+                def padded(z, *, rows=rows):
+                    padded_input = mx.pad(z, [(0, 0), (0, rows - horizon), (0, 0)])
+                    return [(padded_input @ w.T)[:, :horizon, :] for w in weights]
+
+                probe("expert_padded", padded, x, rows=rows, **fields)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cams", type=int, default=3)
+    ap.add_argument("--expert-matmul", action="store_true", help="probe per-projection layouts and row padding")
     ap.add_argument("--capture", type=Path, help="capture one warmed policy call (set MTL_CAPTURE_ENABLED=1)")
     args = ap.parse_args()
     before = harness.system_snapshot()
     model = load_pretrained(MLX_CKPT)
+    print(json.dumps({"env": harness.environment(), "start": before}), flush=True)
+    if args.expert_matmul:
+        expert_matmuls(model)
+        return
     pol = Policy(model)
     images, state, noise = fixed_inputs(cams=args.cams)
     pixels, tokens, key_mask, length, _ = pol.prepare(images, PROMPT, state)
-    print(json.dumps({"env": harness.environment(), "start": before}), flush=True)
 
     if args.capture:
         for _ in range(5):

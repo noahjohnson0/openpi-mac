@@ -84,20 +84,48 @@ class KNLinear(nn.Module):
         return x @ self.weight_kn
 
 
-def kn_layout(model: Pi0, parts=("expert",)) -> int:
+def kn_layout(model: Pi0, parts=("expert",), *, projections: tuple[str, ...] | None = None) -> int:
     """Inference-only: store the bias-free float Linear weights of `parts` in [K, N] layout
     (KNLinear). Call after fuse_projections() and instead of quantize() on the same part.
-    Returns the number of layers changed."""
+    Pass projection names to restrict the conversion to specific GEMM shapes.
+    Returns the number of linear modules changed."""
     n = 0
     for p in parts:
         for layer in getattr(model, p).layers:
             for mod in (layer.self_attn, layer.mlp):
                 for name, child in list(mod.children().items()):
-                    if type(child) is nn.Linear and "bias" not in child:
+                    if (projections is None or name in projections) and type(child) is nn.Linear and "bias" not in child:
                         setattr(mod, name, KNLinear(child.weight))
                         n += 1
     mx.eval(model.parameters())
     return n
+
+
+class PaddedLinear(nn.Module):
+    """Pad the row dimension of a linear projection, then keep the original rows."""
+
+    def __init__(self, linear: nn.Module, min_rows: int):
+        super().__init__()
+        self.linear = linear
+        self.min_rows = min_rows
+
+    def __call__(self, x: mx.array) -> mx.array:
+        rows = x.shape[-2]
+        if rows >= self.min_rows:
+            return self.linear(x)
+        pad = [(0, 0)] * (x.ndim - 2) + [(0, self.min_rows - rows), (0, 0)]
+        return self.linear(mx.pad(x, pad))[..., :rows, :]
+
+
+def pad_expert_gemms(model: Pi0, min_rows: int) -> None:
+    """Test aligned expert GEMM shapes while keeping the action sequence unchanged."""
+    if min_rows < 1:
+        raise ValueError("min_rows must be positive")
+    for layer in model.expert.layers:
+        for mod in (layer.self_attn, layer.mlp):
+            for name, child in list(mod.children().items()):
+                if isinstance(child, (nn.Linear, KNLinear)):
+                    setattr(mod, name, PaddedLinear(child, min_rows))
 
 
 def quantize(model: Pi0, bits: int = 8, group_size: int = 64, scope: str = "vlm") -> None:
