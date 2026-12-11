@@ -14,7 +14,7 @@ import numpy as np
 
 from openpi_mac.mlx_pi.convert import load_pretrained
 from openpi_mac.mlx_pi.parity import metrics
-from openpi_mac.mlx_pi.prefill_quant import _Int8Linear, _pad_last, _projection
+from openpi_mac.mlx_pi.prefill_quant import _Int8Linear, _pad_last, _projection, observe_prefill
 from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, fuse_projections, kn_layout
 from openpi_mac.sample import PROMPT, fixed_inputs
 
@@ -113,6 +113,7 @@ def main():
     ap.add_argument("--calibration", type=Path, required=True)
     ap.add_argument("--reference", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--controls", action="store_true", help="check folded RMS gains and shape-matched calibration")
     ap.add_argument("--coverage", action="store_true", help="score alternative BF16 coverage on held-out data")
     ap.add_argument("--dataset", type=Path)
     ap.add_argument("--stats", type=Path)
@@ -189,7 +190,7 @@ def main():
 
     smooth = {p: _Int8Linear(m, calibration[p], 0.5) for p, m in checkpoint_linears.items()}
     plain = {p: _Int8Linear(m, None, 0.5) for p, m in checkpoint_linears.items()}
-    if not args.recovery:
+    if not args.recovery and not args.controls:
         for name, (x, y) in samples.items():
             ratio = mx.max(mx.abs(x.astype(mx.float32)), axis=tuple(range(x.ndim - 1))) / mx.maximum(calibration[name], 1e-6)
             observed = {"amax_ratio": mx.max(ratio), "fraction_above_calibration": mx.mean(ratio > 1),
@@ -208,6 +209,36 @@ def main():
                   "vs_bf16": metrics(out, bf16), "vs_fp32": metrics(out, ref)}
         log(record)
         print(name, f"{record['vs_fp32']['rel_rms']:.2%}", flush=True)
+
+    if args.controls:
+        # The FlashRT checkpoint folds intrinsic RMSNorm gains into the
+        # immediate projection weights before calibrating SmoothQuant.
+        name = "vlm.layers.0.self_attn.q_proj"
+        linear = checkpoint_linears[name]
+        norm = model.vlm.layers[0].input_layernorm
+        gain = 1 + norm.weight
+        unit = mx.fast.rms_norm(expected["vlm.embedding"].astype(mx.float32), None, norm.eps).astype(mx.bfloat16)
+        w = linear.weight.astype(mx.float32) * gain
+        folded = nn.Linear(w.shape[-1], w.shape[0], bias=False)
+        folded.weight = w.astype(mx.bfloat16)
+        xmax = mx.where(gain == 0, 0, calibration[name] / mx.maximum(mx.abs(gain), 1e-12))
+        q = _Int8Linear(folded, xmax, 0.5)
+        x, truth = samples[name]
+        local = {"folded_bf16": folded(unit), "folded_int8": q(unit), "unfolded_int8": smooth[name](x)}
+        log({"kind": "folding", "name": name, "local_rel_rms": _relative(local, dict.fromkeys(local, truth))})
+
+        model.update_modules(tree_unflatten(list(checkpoint_linears.items())))
+        with observe_prefill(model) as observers:
+            for seed in (1, 2, 3, 4):
+                im, st, _ = fixed_inputs(seed=seed, cams=args.cams, action_horizon=args.horizon)
+                pixels, tokens, mask, _, _ = policy.prepare(im, PROMPT, st)
+                kv = policy._prefill_impl(pixels, tokens, mask)
+                mx.eval(kv, [v.maximum for v in observers.values()])
+            synthetic_maxima = {p: obs.maximum for p, obs in observers.items()}
+        run("all-smooth-real-calibration", smooth)
+        run("all-smooth-shape-matched-calibration",
+            {p: _Int8Linear(m, synthetic_maxima[p], 0.5) for p, m in checkpoint_linears.items()})
+        return
 
     if args.recovery:
         first = "vision.layers.0.mlp.fc2"
