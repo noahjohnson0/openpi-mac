@@ -131,8 +131,7 @@ def _thin_matmul_kernel():
                 const int r = row + index[1], c = column + index[0];
                 if (r < M && c < N) {
                     const int offset = (part * M + r) * N + c;
-                    if constexpr (PARTS == 1) out[offset] = T(tile[i]);
-                    else out[offset] = float(tile[i]);
+                    out[offset] = Output(tile[i]);
                 }
             }
         """,
@@ -149,13 +148,14 @@ def thin_matmul(x: mx.array, weight: mx.array, *, parts: int | None = None) -> m
         return x @ weight.T
     tm = 16 if m <= 16 else 64
     tn, groups = 64, 2 if tm == 16 else 4
+    dtype = x.dtype if parts == 1 else mx.float32
     out = _thin_matmul_kernel()(
         inputs=[x, weight],
-        template=[("T", x.dtype), ("M", m), ("N", n), ("K", k), ("PARTS", parts),
+        template=[("T", x.dtype), ("Output", dtype), ("M", m), ("N", n), ("K", k), ("PARTS", parts),
                   ("TM", tm), ("TN", tn), ("GROUPS", groups)],
         grid=(-(-n // tn) * groups * 32, -(-m // tm), parts),
         threadgroup=(groups * 32, 1, 1),
-        output_shapes=[(parts, m, n)], output_dtypes=[x.dtype if parts == 1 else mx.float32],
+        output_shapes=[(parts, m, n)], output_dtypes=[dtype],
     )[0]
     if parts > 1:
         out = mx.sum(out, axis=0).astype(x.dtype)
