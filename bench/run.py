@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import statistics
 import sys
 import time
 
@@ -44,7 +45,11 @@ def build_policy(args):
         quantize(model, bits=int(bits), scope=scope)
     if args.kn:
         kn_layout(model, parts=tuple(args.kn.split("+")))
-    return Policy(model, cfg=PolicyConfig(num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket))
+    ane_model = args.ane_model if args.vision == "ane" else None
+    return Policy(model, cfg=PolicyConfig(
+        num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
+        ane_model=ane_model, ane_cameras=args.ane_cameras,
+    ))
 
 
 def bench_mlx(args) -> tuple[str, dict]:
@@ -54,15 +59,34 @@ def bench_mlx(args) -> tuple[str, dict]:
     images, state, noise = fixed_inputs(cams=args.cams)
     splits: dict[str, list[float]] = {"prefill_ms": [], "denoise_ms": [], "prep_ms": []}
 
+    pending = None
+    submitted = 0.0
+    latencies = []
+
     def run():
-        pol(images, PROMPT, state, noise)
+        nonlocal pending, submitted
+        if args.pipeline:
+            if pending is None:
+                submitted = time.perf_counter()
+                pending = pol.submit_vision(images)
+            current, started = pending, submitted
+            submitted = time.perf_counter()
+            pending = pol.submit_vision(images)
+            pol(current, PROMPT, state, noise)
+            latencies.append((time.perf_counter() - started) * 1e3)
+        else:
+            pol(images, PROMPT, state, noise)
         for k in splits:
             splits[k].append(pol.last_timing[k])
 
     mx.reset_peak_memory()
     res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
     timed = slice(args.warmup, None)
-    import statistics
+    if pending is not None:
+        pending.result.result()
+        res["latency_median_ms"] = round(statistics.median(latencies[timed]), 2)
+        res["latency_p90_ms"] = round(harness.pct(latencies[timed], 90), 2)
+    res["chunks_per_s"] = round(1000 / res["mean_ms"], 3)
 
     for k, v in splits.items():
         res[k.replace("_ms", "_median_ms")] = round(statistics.median(v[timed]), 2)
@@ -75,6 +99,10 @@ def bench_mlx(args) -> tuple[str, dict]:
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
     ) + (f"_kn{args.kn.replace('+', '')}" if args.kn else "")
+    if args.vision == "ane":
+        name += f"_ane{args.ane_cameras or 'all'}" + ("_pipeline" if args.pipeline else "")
+        res.update({"vision": "ane", "ane_cameras": args.ane_cameras, "ane_model": str(args.ane_model),
+                    "pipeline": args.pipeline})
     return name, res
 
 
@@ -125,6 +153,11 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
+    from openpi_mac.ane.export import DEFAULT_MODEL
+
+    ap.add_argument("--vision", choices=["mlx", "ane"], default="mlx")
+    ap.add_argument("--ane-model", type=Path, default=DEFAULT_MODEL)
+    ap.add_argument("--ane-cameras", type=int, help="number of cameras to offload (default: all)")
 
 
 def main():
@@ -138,7 +171,13 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--idle-before", type=int, default=0, help="seconds to stay idle first (cold run)")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--pipeline", action="store_true", help="submit the next observation's ANE frames one chunk ahead")
+    ap.add_argument("--out", type=Path, help="benchmark JSONL destination")
     args = ap.parse_args()
+    if args.pipeline and (args.target != "mlx" or args.vision != "ane"):
+        ap.error("--pipeline requires the MLX policy with --vision ane")
+    if args.ane_cameras is not None and (args.vision != "ane" or args.ane_cameras < 1):
+        ap.error("--ane-cameras requires --vision ane and a positive count")
     if args.idle_before:
         time.sleep(args.idle_before)
     before = harness.system_snapshot()
@@ -146,7 +185,7 @@ def main():
     if args.idle_before:
         res["cold_after_idle_s"] = args.idle_before
     after = harness.system_snapshot()
-    harness.record(name + (f"_{args.tag}" if args.tag else ""), res, before, after)
+    harness.record(name + (f"_{args.tag}" if args.tag else ""), res, before, after, out=args.out)
 
 
 if __name__ == "__main__":

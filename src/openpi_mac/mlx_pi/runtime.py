@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 import time
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from PIL import Image
 
+from openpi_mac.mlx_pi.config import GEMMA_2B
+from openpi_mac.mlx_pi.config import SiglipConfig
 from openpi_mac.mlx_pi.model import Pi0
 from openpi_mac.mlx_pi.model import Prefix
 from openpi_mac.mlx_pi.model import PrefixCache
 from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
 from openpi_mac.tokenizer import PaligemmaTokenizer
+
+if TYPE_CHECKING:
+    from openpi_mac.ane.runtime import PendingVision
 
 
 def resize_with_pad(img: np.ndarray, size: int = 224) -> np.ndarray:
@@ -123,6 +130,9 @@ class PolicyConfig:
     # openpi's pi05_libero is trained with discrete_state_input=False: prompt only, state unused.
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
+    # Export this Core ML package from the same checkpoint as the MLX policy.
+    ane_model: str | Path | None = None
+    ane_cameras: int | None = None  # None with ane_model sends every camera to the ANE.
 
 
 class Policy:
@@ -135,24 +145,51 @@ class Policy:
         self.model = model
         self.cfg = cfg or PolicyConfig()
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
+        self._ane = None
+        if self.cfg.ane_cameras is not None and (self.cfg.ane_model is None or self.cfg.ane_cameras < 1):
+            raise ValueError("ane_cameras requires ane_model and must be positive")
+        if self.cfg.ane_model is not None:
+            from openpi_mac.ane.runtime import AneVision
+
+            if model.cfg.vision != SiglipConfig() or model.cfg.vlm.width != GEMMA_2B.width:
+                raise ValueError("ANE vision expects SigLIP So400m/14-224 with a 2048-wide projector")
+            self._ane = AneVision(self.cfg.ane_model)
         n, w = self.cfg.num_steps, model.cfg.expert.width
         self._temb = [sinusoidal_time_embedding_np(np.array([1.0 - i / n]), w) for i in range(n)]
         # pi0.5: the adaRMS modulations depend only on t, which is a fixed grid -> precompute.
         self._mods = [model.time_modulations(t) for t in self._temb] if model.cfg.pi05 else [None] * n
         mx.eval(self._mods)
         self._prefill = mx.compile(self._prefill_impl) if self.cfg.compile else self._prefill_impl
+        if self._ane is not None:
+            self._vision = mx.compile(model.vision) if self.cfg.compile else model.vision
+            self._language = mx.compile(self._embed_language) if self.cfg.compile else self._embed_language
+            self._feature_prefill = mx.compile(self._prefill_features) if self.cfg.compile else self._prefill_features
         self._denoise = mx.compile(self._denoise_impl) if self.cfg.compile else self._denoise_impl
         self.last_timing: dict[str, float] = {}
 
     # Pure functions of arrays so mx.compile can trace them.
     def _prefill_impl(self, images: mx.array, tokens: mx.array, key_mask: mx.array | None) -> list[mx.array]:
+        return self._prefill_features(self.model.vision(images), self._embed_language(tokens), key_mask)
+
+    def _embed_language(self, tokens: mx.array) -> mx.array:
         m = self.model
-        feats = m.vision(images).astype(m.dtype)  # [n_cam, 256, W], cameras batched
-        img = feats.reshape(1, -1, feats.shape[-1])
-        lang = scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
+        return scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
+
+    def _prefill_features(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
+        img = feats.astype(self.model.dtype).reshape(1, -1, feats.shape[-1])
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
-        return [t for kv in m.vlm.prefill(x, 0, mask) for t in kv]
+        return [t for kv in self.model.vlm.prefill(x, 0, mask) for t in kv]
+
+    def _prefill_pending(self, pending: PendingVision, tokens: mx.array, key_mask: mx.array | None):
+        lang = self._language(tokens)
+        gpu_feats = self._vision(mx.array(pending.gpu_pixels)) if len(pending.gpu_pixels) else None
+        # Submit independent GPU work before blocking on the ANE.
+        mx.async_eval(lang, *([gpu_feats] if gpu_feats is not None else []))
+        feats = mx.array(pending.result.result()).astype(self.model.dtype)
+        if gpu_feats is not None:
+            feats = mx.concatenate([feats, gpu_feats.astype(self.model.dtype)], axis=0)
+        return self._feature_prefill(feats, lang, key_mask)
 
     def _denoise_impl(self, kv_flat, key_mask, length, state, noise):
         m = self.model
@@ -164,9 +201,21 @@ class Policy:
             x_t = x_t + dt * m.velocity(cache, state, x_t, self._temb[i], self._mods[i])
         return x_t
 
-    def prepare(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray):
+    def _pixels(self, images: dict[str, np.ndarray]) -> np.ndarray:
         keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
-        pix = mx.array(np.stack([to_model_pixels(images[k]) for k in keys]))
+        return np.stack([to_model_pixels(images[k]) for k in keys])
+
+    def submit_vision(self, images: dict[str, np.ndarray]) -> PendingVision:
+        """Start encoding an available observation before calling the policy on it."""
+        if self._ane is None:
+            raise ValueError("submit_vision requires an ANE model")
+        return self._ane.submit(self._pixels(images), self.cfg.ane_cameras)
+
+    def prepare(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray):
+        pix = mx.array(self._pixels(images))
+        return pix, *self._prepare_prompt(len(pix), prompt, state)
+
+    def _prepare_prompt(self, camera_count: int, prompt: str, state: np.ndarray):
         state = np.asarray(state, dtype=np.float32)
         padded = np.zeros(self.model.cfg.action_dim, dtype=np.float32)
         padded[: len(state)] = state
@@ -179,23 +228,34 @@ class Policy:
         if b:
             total = -(-n_tok // b) * b
             tokens = np.pad(tokens, (0, total - n_tok))
-            n_img = len(keys) * self.model.cfg.vision.num_patches
+            n_img = camera_count * self.model.cfg.vision.num_patches
             key_mask = np.zeros(n_img + total, dtype=bool)
             key_mask[: n_img + n_tok] = True
             key_mask = mx.array(key_mask[None])
             length = mx.array([n_img + n_tok], dtype=mx.int32)
         else:
-            key_mask, length = None, len(keys) * self.model.cfg.vision.num_patches + n_tok
-        return pix, mx.array(tokens[None]), key_mask, length, mx.array(padded[None])
+            key_mask, length = None, camera_count * self.model.cfg.vision.num_patches + n_tok
+        return mx.array(tokens[None]), key_mask, length, mx.array(padded[None])
 
-    def __call__(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray, noise: np.ndarray | None = None,
-                 action_dim: int | None = None) -> np.ndarray:
+    def __call__(
+        self, images: dict[str, np.ndarray] | PendingVision, prompt: str, state: np.ndarray,
+        noise: np.ndarray | None = None, action_dim: int | None = None,
+    ) -> np.ndarray:
         t0 = time.perf_counter()
-        pix, tokens, key_mask, length, st = self.prepare(images, prompt, state)
+        if isinstance(images, dict):
+            if self._ane is None:
+                pix, tokens, key_mask, length, st = self.prepare(images, prompt, state)
+            else:
+                images = self.submit_vision(images)
+        if not isinstance(images, dict):
+            if self._ane is None or images.encoder is not self._ane:
+                raise ValueError("vision work must come from this policy's submit_vision")
+            tokens, key_mask, length, st = self._prepare_prompt(images.camera_count, prompt, state)
         h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
         nz = mx.array(noise) if noise is not None else mx.random.normal((1, h, d))
         t1 = time.perf_counter()
-        kv = self._prefill(pix, tokens, key_mask)
+        kv = (self._prefill(pix, tokens, key_mask) if isinstance(images, dict)
+              else self._prefill_pending(images, tokens, key_mask))
         mx.eval(kv)
         t2 = time.perf_counter()
         actions = self._denoise(kv, key_mask, length, st, nz)
