@@ -31,14 +31,21 @@ def _decode(cell):
         return np.asarray(im.convert("RGB"))
 
 
-def libero_samples(dataset: Path, stats: Path, split: str, horizon: int):
+def libero_samples(dataset: Path, stats: Path, split: str, horizon: int, episode_ids: list[int] | None = None):
     all_paths = sorted(dataset.glob("data/chunk-*/episode_*.parquet"))
-    if len(all_paths) < 4:
-        raise ValueError("need at least four LIBERO parquet episodes")
-    # Entire episodes stay in one partition. Spread sample selection throughout the dataset.
-    paths = [p for i, p in enumerate(all_paths) if (i % 4 == 0) == (split == "held-out")]
-    count = min(len(paths), 12)
-    paths = [paths[i * len(paths) // count] for i in range(count)]
+    if episode_ids is None:
+        if len(all_paths) < 4:
+            raise ValueError("need at least four LIBERO parquet episodes")
+        # Entire episodes stay in one partition. Spread selection throughout the dataset.
+        paths = [p for i, p in enumerate(all_paths) if (i % 4 == 0) == (split == "held-out")]
+        count = min(len(paths), 12)
+        paths = [paths[i * len(paths) // count] for i in range(count)]
+    else:
+        by_episode = {int(p.stem.removeprefix("episode_")): p for p in all_paths}
+        missing = set(episode_ids) - by_episode.keys()
+        if missing:
+            raise ValueError(f"missing LIBERO parquet episodes: {sorted(missing)}")
+        paths = [by_episode[i] for i in episode_ids]
     tasks = {item["task_index"]: item["task"] for item in
              map(json.loads, (dataset / "meta/tasks.jsonl").read_text().splitlines())}
     state_stats = load_norm_stats(stats)["state"]
@@ -58,7 +65,7 @@ def _samples(args):
         images, state, noise = fixed_inputs(cams=args.cams, action_horizon=args.horizon)
         return [("fixed/0", images, PROMPT, state, noise)]
     return list(libero_samples(args.dataset, args.stats, "calibration" if args.mode == "calibrate" else "held-out",
-                               args.horizon))
+                               args.horizon, args.episodes))
 
 
 def _summarize(actions, reference):
@@ -75,6 +82,7 @@ def main():
     ap.add_argument("mode", choices=["calibrate", "reference", "check"])
     ap.add_argument("--dataset", type=Path)
     ap.add_argument("--stats", type=Path)
+    ap.add_argument("--episodes", nargs="+", type=int, help="exact calibration or hold-out episode IDs")
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--reference", type=Path, help="FP32 reference generated from the same samples")
