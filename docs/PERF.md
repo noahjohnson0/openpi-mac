@@ -146,6 +146,100 @@ On those 16 inputs the benchmark policy's mean relative RMS error against fp32 w
 0.02673 for plain MLX, 0.02630 for tuned MLX, and 0.02690 for PyTorch MPS. The tuned
 policy's mean cosine against fp32 was 0.999708, above the gate of 0.999658.
 
+## FlashRT BF16 Metal comparison
+
+FlashRT demonstrated fixed-shape π0.5 inference with a reusable Metal indirect command
+buffer, TensorOps GEMMs, a dedicated 72-wide SigLIP attention kernel, split-KV decode
+attention, and merged encoder gate/up projections. Its M5 Pro run reported a prepared
+p50 of 140.79 ms with two cameras, horizon 10, ten steps, and a truncated 10-token
+prompt. That run used a LIBERO checkpoint. The most relevant ideas for MLX are the
+dedicated short-sequence SigLIP kernel and decode attention that parallelizes across
+128-key tiles and merges FP32 partials. The latter is a different execution strategy
+from materializing two logit segments and multiplying the two value matrices, which
+lost in the MLX sweep. [FlashRT PR #247](https://github.com/flashrt-project/FlashRT/pull/247)
+
+PR #253 adds bounded prompt-length replay using mutable extents and compact KV and
+RoPE positions. Reusing the recorded plan across lengths is relevant for serving
+inputs with variable prompts. The same PR reported 104.503 ms prepared p50 with its
+exact-length INT8 SmoothQuant configuration on M5 Pro, alongside 141.535 ms for BF16
+at the same shape. The Studio comparison below uses the merged BF16 build at
+`b774cc11` and exact-length replay with `dynamic_prompt=False`. [FlashRT PR #253](https://github.com/flashrt-project/FlashRT/pull/253)
+
+Both Studio backends load the same cached `pi05_base/model.safetensors`, process the same
+two seed-0 views at 224×224, use the same token IDs and fixed noise, and return all 32
+raw action channels to the CPU. Horizon 10 uses the prompt alone (12 tokens, 524 prefix
+positions). Horizon 50 adds the discretized state (48 tokens, 560 prefix positions).
+FlashRT uses its own BF16 conversion, which folds VLM norm scales into the projection
+weights and pre-scales the action output projection by the Euler step. MLX uses the
+existing precision policy, including its FP32 action and time heads. The exact same
+checkpoint is the starting point for both conversions.
+[FlashRT checkpoint conversion](https://github.com/flashrt-project/FlashRT/blob/b774cc11bb866e1a593581ba889645b184c9f5e1/flash_rt/frontends/torch/pi05_checkpoint.py)
+[FlashRT MPS frontend](https://github.com/flashrt-project/FlashRT/blob/b774cc11bb866e1a593581ba889645b184c9f5e1/flash_rt/frontends/torch/pi05_mps.py)
+
+- **End-to-end** starts with CPU RGB uint8 images, the prompt, normalized state, and
+  fixed noise. It includes pixel normalization, tokenization, prompt embedding, input
+  staging, all GPU work, and the raw CPU action result.
+- **Prepared** starts with normalized host pixels, host prompt embeddings, and host
+  noise in each backend's prepared dtypes. It includes input staging, the complete
+  vision, prefill and denoising pass, and the raw CPU action result.
+
+The adapter runs the shared tokenizer and pixel normalization before calling FlashRT's
+native API for end-to-end timing. Both boundaries exclude checkpoint load, plan/graph setup, rendering, networking, and
+action unnormalization. End-to-end and prepared calls produced identical outputs within
+each backend before timing. On the fixed observation, FlashRT versus tuned MLX raw
+action cosine was 0.999982 at horizon 10 and 0.999915 at horizon 50. Relative RMS was
+0.00727 and 0.01372, respectively. The MLX test suite passed all 28 tests after factoring
+the embedding-ready prefill path.
+
+The comparison uses the same Studio described above, Apple Clang 21.0.0 and macOS SDK
+27.0 for the FlashRT build, and PyTorch 2.14.1. Each result is the median of three
+official run statistics with five warmups and 30 timed calls per run. The driver
+rotates among the two implementations and two boundaries while holding the GPU lock,
+and reruns contended cases. Both models remain loaded during the sweep. All rows were
+recorded at benchmark commit `a64aa94`.
+
+| Horizon | Backend | Boundary | p50 (ms) | Run p50 range (ms) | p90 (ms) | Label |
+|---:|---|---|---:|---:|---:|---|
+| 10 | Tuned MLX | end-to-end | 78.97 | 78.97–78.98 | 79.10 | official |
+| 10 | Tuned MLX | prepared | 78.84 | 78.75–78.89 | 78.95 | official |
+| 10 | FlashRT Metal | end-to-end | 89.25 | 89.25–89.26 | 89.30 | official |
+| 10 | FlashRT Metal | prepared | 88.95 | 88.94–88.95 | 88.97 | official |
+| 50 | Tuned MLX | end-to-end | 83.40 | 83.37–83.49 | 83.59 | official |
+| 50 | Tuned MLX | prepared | 83.24 | 83.20–83.32 | 83.35 | official |
+| 50 | FlashRT Metal | end-to-end | 115.25 | 115.24–115.27 | 115.30 | official |
+| 50 | FlashRT Metal | prepared | 114.88 | 114.88–114.90 | 114.91 | official |
+
+FlashRT uses split-KV attention for these decode shapes at horizon 10 and its online
+attention path at horizon 50. The rows measure the complete model under each boundary.
+[FlashRT attention dispatch](https://github.com/flashrt-project/FlashRT/blob/b774cc11bb866e1a593581ba889645b184c9f5e1/flash_rt/hardware/apple_native/plan.py#L745)
+
+### Reproduce the FlashRT comparison
+
+From `mac/` at `a64aa94`, install the external checkout in the ignored scratch directory.
+
+```bash
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
+mkdir -p .scratch
+git clone https://github.com/flashrt-project/FlashRT.git .scratch/FlashRT
+git -C .scratch/FlashRT switch --detach b774cc11bb866e1a593581ba889645b184c9f5e1
+(
+    cd .scratch/FlashRT
+    bash scripts/apple/build_native.sh
+    uv venv --python 3.12 .venv
+    uv pip install --python .venv/bin/python -e '.[apple]' -e ../.. \
+        'torch==2.14.1' 'mlx==0.32.4' 'numpy==2.5.4' 'sentencepiece==0.2.3' 'pillow==13.0.0'
+)
+flock "$HOME/.cache/openpi-mac/gpu.lock" \
+    env -u MLX_ENABLE_TF32 -u MTL_DEBUG_LAYER -u MTL_SHADER_VALIDATION -u MTL_CAPTURE_ENABLED \
+    bash -c '
+        set -e
+        for horizon in 10 50; do
+            .scratch/FlashRT/.venv/bin/python bench/compare_flashrt.py \
+                --flashrt .scratch/FlashRT --horizon "$horizon" --out ".scratch/flashrt-h$horizon.jsonl"
+        done
+    '
+```
+
 ## Reproduction
 
 Run from `mac/` in a clean Studio checkout at the table's commit. The rejected flags
