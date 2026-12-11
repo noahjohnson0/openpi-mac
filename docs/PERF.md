@@ -104,6 +104,189 @@ The second held-out set uses 33 observations from episodes 421, 473, 524,
 552, 585, 629, 664, 692, 734, 765, and 802. Those episodes were outside the
 calibration and coverage-selection sets.
 
+### Retained inference configuration
+
+SigLIP and the action expert stay in BF16. At horizon 10, the Gemma prefix
+uses calibrated row-wise W8A8 projections. The 17 down projections accumulate
+four 4096-channel INT8 blocks, with independent per-token and per-output
+scales in each block. Larger horizons use BF16 down projections because the
+grouped policy increased action error there. The explicit
+`--prefill-quant metal-int8-selective` option keeps down projections in BF16
+at any horizon. Both options leave the ordinary BF16 policy as the default.
+
+### Action fidelity of the corrected configuration
+
+| Checkpoint and observations | Policy | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
+|---|---|---:|---:|---:|---:|
+| pi05_base, fixed 2 cameras / H10 | Grouped down | 0.999701 | 2.51% | 0.999811 | 1.96% |
+| pi05_base, fixed 2 cameras / H10 | BF16 down | 0.999896 | 1.45% | 0.999938 | 1.13% |
+| pi05_base, 36 real observations | Grouped down | 0.999668 | 2.65% | 0.999605 | 2.81% |
+| pi05_base, 33 reserved real observations | Grouped down | 0.999583 | 2.90% | 0.999583 | 2.89% |
+| pi05_libero, 36 real observations | Grouped down | 0.999990 | 0.46% | 0.999987 | 0.52% |
+| pi05_libero, 33 reserved real observations | Grouped down | 0.999991 | 0.44% | 0.999987 | 0.51% |
+| pi05_base, fixed 2 cameras / H50 | BF16 down | 0.999688 | 2.68% | 0.999458 | 3.40% |
+| pi05_base, fixed 3 cameras / H50 | BF16 down | 0.999763 | 2.19% | 0.999803 | 2.02% |
+
+Grouped down projections were 10.22% and 5.32% from FP32 in the two
+horizon-50 fixtures. The retained horizon-50 policy uses the BF16 down
+path shown in the table. The fixed-input rows compare all 32 action channels.
+The real-observation rows compare the seven channels used by LIBERO.
+[Raw accuracy records](../results/mlx_int8_accuracy.jsonl)
+
+### Closed-loop acceptance
+
+The corrected horizon-10 configuration is being evaluated on 500 LIBERO-10
+episodes. The historical BF16 score was 456/500 (91.2%), with a 95% Wilson
+interval of 88.39–93.38%. [BF16 records](../results/libero.jsonl)
+
+### Calibration setup
+
+Run from the repository root on the M5 Max Mac Studio. The lock applies to
+calibration, scoring, timing, tests, and simulation.
+
+```bash
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
+mkdir -p .scratch
+lock="$HOME/.cache/openpi-mac/gpu.lock"
+cache="$HOME/.cache/openpi-mac"
+scratch="$PWD/.scratch"
+data="$scratch/libero-data"
+stats="$cache/pi05_libero_jax/assets/physical-intelligence/libero/norm_stats.json"
+cal_ids=(394 415 469 519 547 577 616 643 687 721 747 780)
+test_ids=(392 401 445 497 544 565 611 641 678 707 751 786)
+reserved_ids=(421 473 524 552 585 629 664 692 734 765 802)
+episodes=()
+for id in "${cal_ids[@]}" "${test_ids[@]}" "${reserved_ids[@]}"; do
+    path=$(printf 'data/chunk-000/episode_%06d.parquet' "$id")
+    episodes+=("$path")
+done
+uvx --from huggingface-hub hf download physical-intelligence/libero meta/tasks.jsonl "${episodes[@]}" \
+    --repo-type dataset --revision a4336d589d589045d1c56423ffdf3b88a0e19b1f --local-dir "$data"
+
+uv sync --locked --group dev --extra torch --extra bench
+UV_PROJECT_ENVIRONMENT="$scratch/venv-0325" uv sync --locked --group dev --extra torch --extra bench
+uv pip install --python "$scratch/venv-0325/bin/python" mlx==0.32.5
+release="$scratch/venv-0325/bin/python"
+stable="$PWD/.venv/bin/python"
+
+for checkpoint in base libero; do
+    flock "$lock" "$release" bench/prefill_accuracy.py calibrate \
+        --checkpoint "$cache/pi05_${checkpoint}_mlx_bf16" --dataset "$data" --stats "$stats" \
+        --episodes "${cal_ids[@]}" --out "$scratch/$checkpoint-calibration.safetensors"
+done
+```
+
+### Reproduce the fidelity investigation
+
+Use the base and LIBERO calibration files from the setup above.
+The FP32 references use TF32 disabled. Checkout the indicated experiment
+revision before running each control, then return to the retained revision.
+
+```bash
+git worktree add --detach "$scratch/int8-investigation" a79a8b4
+cd "$scratch/int8-investigation"
+export PYTHONPATH="$PWD/src"
+base="$cache/pi05_base_mlx_bf16"
+amax="$scratch/base-calibration.safetensors"
+ref="$scratch/fixed-c2-h10-fp32.npz"
+
+flock "$lock" "$release" bench/prefill_bisect.py --checkpoint "$base" \
+    --calibration "$amax" --reference "$ref" --out "$scratch/prefill-bisect.jsonl"
+
+git switch --detach 5125292
+for shape in 2:10 2:50 3:50; do
+    cams=${shape%:*}
+    horizon=${shape#*:}
+    flock "$lock" "$release" bench/prefill_bisect.py --recovery --cams "$cams" --horizon "$horizon" \
+        --checkpoint "$base" --calibration "$amax" --reference "$scratch/fixed-c${cams}-h${horizon}-fp32.npz" \
+        --out "$scratch/prefill-recovery.jsonl"
+done
+
+git switch --detach a4e8be3
+flock "$lock" "$release" bench/prefill_bisect.py --coverage --checkpoint "$base" \
+    --calibration "$amax" --dataset "$data" --stats "$stats" \
+    --reference "$scratch/base-heldout-fp32.npz" --fixed-reference "$ref" --out "$scratch/prefill-coverage.jsonl"
+
+git switch --detach 009d9df
+flock "$lock" "$release" bench/prefill_bisect.py --controls --checkpoint "$base" \
+    --calibration "$amax" --reference "$ref" --out "$scratch/prefill-control.jsonl"
+```
+
+At `31e5462`, regenerate the FP32 real-observation references and score the fixed
+configuration. The calibration and selection episodes remain separate from the
+second, reserved set.
+
+```bash
+git switch --detach 31e5462
+git submodule update --init third_party/openpi
+reserved=(421 473 524 552 585 629 664 692 734 765 802)
+for checkpoint in base libero; do
+    for split in heldout reserved; do
+        ids=("${test_ids[@]}")
+        if [[ "$split" == reserved ]]; then ids=("${reserved[@]}"); fi
+        reference="$scratch/$checkpoint-$split-fp32.npz"
+        flock "$lock" env MLX_ENABLE_TF32=0 "$release" bench/prefill_accuracy.py reference \
+            --checkpoint "$cache/pi05_$checkpoint" --dataset "$data" --stats "$stats" \
+            --episodes "${ids[@]}" --out "$reference"
+        flock "$lock" "$release" bench/prefill_accuracy.py check \
+            --name "$checkpoint-$split-grouped" --checkpoint "$cache/pi05_${checkpoint}_mlx_bf16" \
+            --dataset "$data" --stats "$stats" --episodes "${ids[@]}" --reference "$reference" \
+            --out "$scratch/int8-grouped-accuracy.jsonl" --split-kv --prefill-quant metal-int8 \
+            --prefill-calibration "$scratch/$checkpoint-calibration.safetensors"
+    done
+done
+```
+
+### Correctness and timing commands for the retained configuration
+
+```bash
+flock "$lock" env MLX_ENABLE_TF32=0 uv run --group dev pytest tests -q
+flock "$lock" env MLX_ENABLE_TF32=0 "$release" -m pytest tests -q
+
+flags="--steps 10 --bucket 0 --fused-vlm-norm --fused-expert-residual --evaluation overlap --siglip-pad-heads --siglip-bf16-gelu --fuse expert --kn vlm"
+smooth="--prefill-calibration $scratch/base-calibration.safetensors"
+for shape in 2:10 2:50 3:50; do
+    cams=${shape%:*}
+    horizon=${shape#*:}
+    tag=c${cams}-h${horizon}
+    matched="$flags --cams $cams --horizon $horizon"
+    expert=packed
+    extra=()
+    if [[ "$horizon" == 10 ]]; then
+        matched="$matched --no-discrete-state-input"
+        expert=split-kv
+        extra=("split-kv=$matched --expert-attention split-kv" \
+               "prefill=$matched --expert-attention packed --prefill-quant metal-int8 $smooth" \
+               "selective=$matched --expert-attention split-kv --prefill-quant metal-int8-selective $smooth")
+    fi
+    flock "$lock" "$release" -u bench/ab.py --lock-held --official --rounds 3 --no-fidelity --idle-before 4 \
+        --out "$scratch/corrected-timing-$tag.jsonl" \
+        "bf16=$matched --expert-attention packed" \
+        "int8=$matched --expert-attention $expert --prefill-quant metal-int8 $smooth" \
+        "bf16-prepared=$matched --expert-attention packed --boundary prepared" \
+        "int8-prepared=$matched --expert-attention $expert --prefill-quant metal-int8 $smooth --boundary prepared" "${extra[@]}"
+    flock "$lock" "$release" bench/prefill_accuracy.py check --checkpoint "$base" \
+        --name "$tag-corrected" --synthetic --cams "$cams" --horizon "$horizon" \
+        --reference "$scratch/fixed-$tag-fp32.npz" --out "$scratch/int8-corrected-accuracy.jsonl" \
+        --split-kv --prefill-quant metal-int8 $smooth
+done
+```
+
+Use the LIBERO checkpoint's calibration for simulation. The per-suite protocol
+uses ten tasks, 50 trials each, client seed 7, server seed 0, five actions per
+replan, and ten flow steps.
+
+```bash
+SKIP_VERIFY=1 bash scripts/libero_env.sh
+flock "$lock" env -u LIBERO_MAX_TASKS -u LIBERO_TASK_IDS -u LIBERO_VIDEO_FULL -u MLX_ENABLE_TF32 \
+    "$release" -u bench/libero_eval.py \
+    --checkpoint "$cache/pi05_libero_mlx_bf16" --norm-stats "$cache/pi05_libero_jax/assets" \
+    --suites libero_10 --trials 50 --steps 10 --seed 0 --parallel 1 --port 18642 \
+    --tuned --expert-attention split-kv --prefill-quant metal-int8 \
+    --prefill-calibration "$scratch/libero-calibration.safetensors" \
+    --out "$scratch/libero-int8-fixed" --records "$scratch/libero-int8-fixed.jsonl" --tag mlx_grouped_int8
+```
+
 ## Initial all-projection W8A8 experiment
 
 The Metal INT8 prefill path uses signed eight-bit weights and activations for
@@ -287,42 +470,19 @@ Wilson interval is 88.39–93.38%. The INT8 gate uses ten tasks, 50 trials per
 task, client seed 7, server seed 0, five executed actions per replan, and ten
 flow steps. The initial all-projection validation run was stopped during the fidelity investigation.
 
-### Reproduce the Metal INT8 measurements
+### Reproduce the initial all-projection experiment
 
-Run from the repository root on the M5 Max Mac Studio. The lock applies to
-calibration, scoring, timing, tests, and simulation. The reference runs use
-TF32 disabled. The timed runs and the simulator use the normal MLX environment.
+Use the calibration setup from the retained configuration above. The
+initial path applies SmoothQuant to both components and runs from
+`0b7ef77`. Use the current accuracy script with the historical package source
+to replay the explicit episode list.
 
 ```bash
-export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
-mkdir -p .scratch
-lock="$HOME/.cache/openpi-mac/gpu.lock"
-cache="$HOME/.cache/openpi-mac"
-scratch="$PWD/.scratch"
-data="$scratch/libero-data"
-stats="$cache/pi05_libero_jax/assets/physical-intelligence/libero/norm_stats.json"
-cal_ids=(394 415 469 519 547 577 616 643 687 721 747 780)
-test_ids=(392 401 445 497 544 565 611 641 678 707 751 786)
-episodes=()
-for id in "${cal_ids[@]}" "${test_ids[@]}"; do
-    path=$(printf 'data/chunk-000/episode_%06d.parquet' "$id")
-    episodes+=("$path")
-done
-uvx --from huggingface-hub hf download physical-intelligence/libero meta/tasks.jsonl "${episodes[@]}" \
-    --repo-type dataset --revision a4336d589d589045d1c56423ffdf3b88a0e19b1f --local-dir "$data"
-
-uv sync --locked --group dev --extra torch --extra bench
-UV_PROJECT_ENVIRONMENT="$scratch/venv-0325" uv sync --locked --group dev --extra torch --extra bench
-uv pip install --python "$scratch/venv-0325/bin/python" mlx==0.32.5
-release="$scratch/venv-0325/bin/python"
-stable="$PWD/.venv/bin/python"
-
-for checkpoint in base libero; do
-    flock "$lock" "$release" bench/prefill_accuracy.py calibrate \
-        --checkpoint "$cache/pi05_${checkpoint}_mlx_bf16" --dataset "$data" --stats "$stats" \
-        --episodes "${cal_ids[@]}" --out "$scratch/$checkpoint-calibration.safetensors"
-done
-flock "$lock" env MLX_ENABLE_TF32=0 "$release" bench/prefill_accuracy.py reference \
+driver="$PWD/bench/prefill_accuracy.py"
+git worktree add --detach "$scratch/int8-timing" 0b7ef77
+cd "$scratch/int8-timing"
+export PYTHONPATH="$PWD/src"
+flock "$lock" env MLX_ENABLE_TF32=0 "$release" "$driver" reference \
     --checkpoint "$cache/pi05_libero" --dataset "$data" --stats "$stats" \
     --episodes "${test_ids[@]}" --out "$scratch/libero-heldout-fp32.npz"
 for variant in plain calibrated combined; do
@@ -333,7 +493,7 @@ for variant in plain calibrated combined; do
     if [[ "$variant" == combined ]]; then
         options+=(--split-kv)
     fi
-    flock "$lock" "$release" bench/prefill_accuracy.py check --name "libero-$variant" \
+    flock "$lock" "$release" "$driver" check --name "libero-$variant" \
         --checkpoint "$cache/pi05_libero_mlx_bf16" --dataset "$data" --stats "$stats" \
         --episodes "${test_ids[@]}" --reference "$scratch/libero-heldout-fp32.npz" \
         --out "$scratch/int8-accuracy.jsonl" "${options[@]}"
@@ -356,14 +516,9 @@ uv pip uninstall --python "$main" mlx-metal
 uv pip install --python "$main" "$scratch"/wheels/mlx-*.whl
 ```
 
-Use a clean checkout at `0b7ef77` for the timing matrix. Supply its source
-explicitly when using Python environments created from a different checkout.
-The calibrations can remain in the original scratch directory.
+In the clean `0b7ef77` worktree, run the initial timing matrix.
 
 ```bash
-git worktree add --detach "$scratch/int8-timing" 0b7ef77
-cd "$scratch/int8-timing"
-export PYTHONPATH="$PWD/src"
 sweep() {
     local name="$1"
     shift
@@ -441,20 +596,6 @@ for shape in 2:10 2:50 3:50; do
 done
 ```
 
-Use the LIBERO checkpoint's calibration for simulation. This reproduces the
-existing BF16 run's per-suite protocol with one suite and one server.
-
-```bash
-git submodule update --init third_party/openpi
-SKIP_VERIFY=1 bash scripts/libero_env.sh
-flock "$lock" env -u LIBERO_MAX_TASKS -u LIBERO_TASK_IDS -u LIBERO_VIDEO_FULL -u MLX_ENABLE_TF32 \
-    "$release" -u bench/libero_eval.py \
-    --checkpoint "$cache/pi05_libero_mlx_bf16" --norm-stats "$cache/pi05_libero_jax/assets" \
-    --suites libero_10 --trials 50 --steps 10 --seed 0 --parallel 1 --port 18642 \
-    --tuned --expert-attention split-kv --prefill-quant metal-int8 \
-    --prefill-calibration "$scratch/libero-calibration.safetensors" \
-    --out "$scratch/libero-int8" --records "$scratch/libero-int8.jsonl" --tag mlx_metal_int8
-```
 
 ## Method
 
