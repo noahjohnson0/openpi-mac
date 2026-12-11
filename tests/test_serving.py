@@ -233,5 +233,12 @@ def test_calibrated_int8_policy_matches_dummy_bf16(tmp_path):
     policy = Policy(model, _Tok(), dataclasses.replace(
         opts, prefill_quant="metal-int8", prefill_calibration=str(calibration),
     ))
+    vision = policy.model.vision
+    assert vision.layers[0].self_attn.q_proj.weight.dtype == mx.int8
+    assert vision.layers[0].self_attn.q_proj.inverse is None
+    assert vision.layers[0].mlp.fc2.weight.dtype == mx.bfloat16
+    assert vision.projector.weight.dtype == mx.bfloat16
+    assert policy.model.vlm.layers[0].self_attn.q_proj.inverse is not None
+    assert policy.model.expert.layers[0].self_attn.q_proj.weight.dtype == mx.bfloat16
     error = metrics(policy(images, "test", state, noise), expected)
     assert error["rel_rms"] < 0.03 and error["cos"] > 0.999, error
