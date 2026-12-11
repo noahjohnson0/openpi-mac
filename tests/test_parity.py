@@ -102,7 +102,6 @@ def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(fp32_trajectories):
 @pytest.mark.parametrize("opts", [
     {"expert_attention": "packed"}, {"fused_vlm_norm": True}, {"fused_expert_residual": True},
     {"siglip_pad_heads": True}, {"evaluation": "overlap"},
-    {"expert_attention": "split-kv", "token_bucket": 0},
 ])
 def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):
     from openpi_mac.mlx_pi.parity import metrics
@@ -113,6 +112,21 @@ def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):
     model, inputs, ref = bf16_policy_case
     result = Policy(model, cfg=PolicyConfig(**opts))(inputs[0], PROMPT, inputs[1], inputs[2])
     error = metrics(result, ref)
+    assert error["rel_rms"] < 0.022 and error["cos"] > 0.9997, error
+
+
+def test_split_kv_expert_matches_plain_at_libero_horizon():
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.sample import PROMPT, fixed_inputs
+
+    model = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16", action_horizon=10)
+    images, state, noise = fixed_inputs(cams=2, action_horizon=10)
+    plain = Policy(model, cfg=PolicyConfig(token_bucket=0, discrete_state_input=False))
+    split = Policy(model, cfg=PolicyConfig(token_bucket=0, discrete_state_input=False, expert_attention="split-kv"))
+    error = metrics(split(images, PROMPT, state, noise), plain(images, PROMPT, state, noise))
     assert error["rel_rms"] < 0.022 and error["cos"] > 0.9997, error
 
 

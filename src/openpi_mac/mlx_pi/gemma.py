@@ -25,25 +25,11 @@ AttentionLayout = Literal["plain", "packed", "split-kv"]
 
 
 def split_kv_attention(q: mx.array, k: mx.array, v: mx.array, scale: float) -> mx.array:
-    """Stack query rows as GQA heads to select MLX's split-KV kernel.
-
-    MLX 0.32.5 and later use the split kernel for up to 128 GQA rows with a
-    short query sequence. Larger horizons share the keys across batch slices.
-    """
+    """Stack single-token GQA heads for MLX 0.32.5's split-KV kernel."""
     batch, heads, tokens, dim = q.shape
-    groups = (tokens * heads + 127) // 128
-    rows = (tokens * heads + groups - 1) // groups
-    query = q.transpose(0, 2, 1, 3).reshape(batch, tokens * heads, dim)
-    padding = groups * rows - tokens * heads
-    if padding:
-        query = mx.pad(query, [(0, 0), (0, padding), (0, 0)])
-    query = query.reshape(batch * groups, rows, 1, dim)
-    keys, values = (
-        mx.broadcast_to(t[:, None], (batch, groups, *t.shape[1:])).reshape(batch * groups, *t.shape[1:])
-        for t in (k, v)
-    )
-    out = mx.fast.scaled_dot_product_attention(query, keys, values, scale=scale)
-    return out.reshape(batch, groups * rows, dim)[:, : tokens * heads].reshape(batch, tokens, heads * dim)
+    query = q.transpose(0, 2, 1, 3).reshape(batch, tokens * heads, 1, dim)
+    out = mx.fast.scaled_dot_product_attention(query, k, v, scale=scale)
+    return out.reshape(batch, tokens, heads * dim)
 
 
 class GemmaAttention(nn.Module):
@@ -86,7 +72,7 @@ class GemmaAttention(nn.Module):
     ) -> mx.array:
         b, h, n, d = q.shape
         if (attention_layout == "split-kv" and mask is None and d == 256
-                and k.shape[1] == 1 and 32 < n * h and k.shape[2] >= 128
+                and k.shape[1] == 1 and 32 < n * h <= 128 and k.shape[2] >= 128
                 and q.dtype in (mx.bfloat16, mx.float16) and mx.default_device() == mx.gpu):
             return self.o_proj(split_kv_attention(q, k, v, self.scale))
         # Heads that share keys and a mask can become rows of one larger matmul.
