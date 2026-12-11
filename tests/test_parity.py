@@ -10,9 +10,8 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
-import pytest
-
 from openpi_mac.config import CHECKPOINT_DIR
+import pytest
 
 PARITY_DIR = Path(os.environ.get("OPENPI_MAC_PARITY", Path.home() / ".cache/openpi-mac/parity"))
 REF_FP32 = PARITY_DIR / "ref_pi05_fp32.npz"
