@@ -21,11 +21,11 @@ from openpi_mac.serving.policy import CONFIGS
 from openpi_mac.serving.policy import ServedPolicy
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
+OPENPI = Path(__file__).resolve().parents[1] / "third_party/openpi"
 
 
 def _openpi_msgpack():
-    path = REPO / "packages/openpi-client/src/openpi_client/msgpack_numpy.py"
+    path = OPENPI / "packages/openpi-client/src/openpi_client/msgpack_numpy.py"
     spec = importlib.util.spec_from_file_location("openpi_msgpack_numpy", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

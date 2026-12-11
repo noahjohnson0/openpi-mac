@@ -16,7 +16,7 @@
 set -euo pipefail
 [ $# -ge 3 ] || { sed -n 2,15p "$0"; exit 2; }
 CKPT=$(cd "$1" && pwd); CONFIG=$2; OUT=$3; PRECISION=${4:-float32}
-MAC_DIR=$(cd "$(dirname "$0")/.." && pwd); ROOT=$(cd "$MAC_DIR/.." && pwd)
+MAC_DIR=$(cd "$(dirname "$0")/.." && pwd); ROOT="$MAC_DIR/third_party/openpi"
 ENV=${5:-$MAC_DIR/.scratch/venv-openpi-jax}
 export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
 

@@ -3,14 +3,14 @@
 #
 # What it does (idempotent; safe to re-run):
 #   1. initialises the third_party/libero submodule if needed;
-#   2. creates a Python 3.8 venv (default examples/libero/.venv, the upstream location) with uv;
+#   2. creates a Python 3.8 venv (default .venv-libero in this repository) with uv;
 #   3. installs examples/libero/requirements.txt with the macOS arm64 substitutions listed
 #      below, LIBERO's runtime dependencies and packages/openpi-client;
 #   4. puts third_party/libero on the venv's path (upstream exports PYTHONPATH for this);
 #   5. writes LIBERO's config file non-interactively (LIBERO otherwise prompts on first import);
 #   6. installs an arm64 ffmpeg for imageio (the pinned imageio-ffmpeg 0.5.1 ships none);
-#   7. verification: starts mac/scripts/libero_stub_server.py and runs one libero_spatial
-#      episode through the unmodified examples/libero/main.py (via mac/scripts/libero_main_mac.py,
+#   7. verification: starts scripts/libero_stub_server.py and runs one libero_spatial
+#      episode through the unmodified examples/libero/main.py (via scripts/libero_main_mac.py,
 #      which renders with MuJoCo's CGL offscreen context), then checks the episode video.
 #
 # Deviations from upstream pins (examples/libero/requirements.txt), all for macOS arm64:
@@ -23,20 +23,22 @@
 #     easydict, cloudpickle, future); hydra-core, wandb, transformers, robomimic, einops and thop are
 #     training-only.
 #
-# Usage:   bash mac/scripts/libero_env.sh
-# Env:     LIBERO_VENV=<dir>       venv location (default examples/libero/.venv)
+# Usage:   bash scripts/libero_env.sh
+# Env:     LIBERO_VENV=<dir>       venv location (default .venv-libero)
 #          SKIP_VERIFY=1           build only
 #          LIBERO_GPU_LOCK=<file>  lock held while simulating (default ~/.cache/openpi-mac/gpu.lock)
 # Run an evaluation afterwards (policy server listening on port 8000):
-#   examples/libero/.venv/bin/python mac/scripts/libero_main_mac.py --args.task-suite-name libero_spatial
+#   .venv-libero/bin/python scripts/libero_main_mac.py --args.task-suite-name libero_spatial
 set -euo pipefail
 
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VENV="${LIBERO_VENV:-$REPO/examples/libero/.venv}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="$HERE/third_party/openpi"  # upstream openpi, pinned as a git submodule
+VENV="${LIBERO_VENV:-$HERE/.venv-libero}"
 PY="$VENV/bin/python"
 LOCK="${LIBERO_GPU_LOCK:-$HOME/.cache/openpi-mac/gpu.lock}"
 FFMPEG_WHEEL_VERSION=0.6.0
+[[ -f "$REPO/examples/libero/main.py" ]] || git -C "$HERE" submodule update --init third_party/openpi
 cd "$REPO"
 
 [[ "$(uname -s)/$(uname -m)" == "Darwin/arm64" ]] || { echo "error: needs macOS arm64" >&2; exit 1; }
@@ -104,7 +106,7 @@ fi
 
 echo "== import check"
 LIBERO_CONFIG_PATH="$CFG_DIR" MUJOCO_GL=cgl "$PY" - <<'EOF'
-# robosuite itself is imported only through mac/scripts/libero_main_mac.py, which installs the CGL context.
+# robosuite itself is imported only through scripts/libero_main_mac.py, which installs the CGL context.
 from importlib.metadata import version
 import mujoco, mujoco.cgl, torch, numba, openpi_client
 from libero.libero import benchmark
@@ -117,15 +119,15 @@ EOF
 echo "== verify: one stub episode (libero_spatial task 0)"
 command -v flock >/dev/null || { echo "error: flock not found (brew install flock)" >&2; exit 1; }
 mkdir -p "$(dirname "$LOCK")"
-OUT="$REPO/mac/.scratch/libero-verify"
+OUT="$HERE/.scratch/libero-verify"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 PORT="$("$PY" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-"$PY" mac/scripts/libero_stub_server.py --port "$PORT" --mode gripper > "$OUT/stub.log" 2>&1 &
+"$PY" "$HERE/scripts/libero_stub_server.py" --port "$PORT" --mode gripper > "$OUT/stub.log" 2>&1 &
 STUB=$!
 trap 'kill "$STUB" 2>/dev/null || true' EXIT
 TIMEOUT=(); command -v timeout >/dev/null && TIMEOUT=(timeout 900)
-LIBERO_MAX_TASKS=1 flock "$LOCK" ${TIMEOUT[@]+"${TIMEOUT[@]}"} "$PY" mac/scripts/libero_main_mac.py \
+LIBERO_MAX_TASKS=1 flock "$LOCK" ${TIMEOUT[@]+"${TIMEOUT[@]}"} "$PY" "$HERE/scripts/libero_main_mac.py" \
   --args.host 127.0.0.1 --args.port "$PORT" --args.num-trials-per-task 1 \
   --args.video-out-path "$OUT/videos" > "$OUT/run.log" 2>&1 || { tail -30 "$OUT/run.log" >&2; exit 1; }
 grep -q "Total episodes: 1" "$OUT/run.log" || { tail -30 "$OUT/run.log" >&2; exit 1; }

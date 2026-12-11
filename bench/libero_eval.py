@@ -1,12 +1,12 @@
 """Closed-loop LIBERO evaluation of pi0.5 served from this Mac.
 
 For each suite it starts `openpi_mac.serving.server` (MLX) and runs openpi's own, unmodified
-LIBERO client (examples/libero/main.py, through mac/scripts/libero_main_mac.py for headless
+LIBERO client (examples/libero/main.py, through scripts/libero_main_mac.py for headless
 rendering on macOS), then parses the client's log into one JSON record per suite in
 results/libero.jsonl with per-task success, latency, versions and the exact commands.
 
 The protocol is openpi's (examples/libero/README.md): 10 tasks per suite, 50 trials per task,
-replan every 5 steps, seed 7. Setup: bash mac/scripts/libero_env.sh
+replan every 5 steps, seed 7. Setup: bash scripts/libero_env.sh
 
   uv run python bench/libero_eval.py --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 \
       --norm-stats ~/.cache/openpi-mac/pi05_libero_jax/assets --suites libero_spatial libero_object \
@@ -30,9 +30,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 
-MAC = Path(__file__).resolve().parents[1]
-REPO = MAC.parent
-CLIENT_PY = REPO / "examples/libero/.venv/bin/python"
+MAC = Path(__file__).resolve().parents[1]  # this repository
+OPENPI = MAC / "third_party/openpi"  # upstream openpi, pinned as a git submodule
+CLIENT_PY = MAC / ".venv-libero/bin/python"  # made by scripts/libero_env.sh
 WRAPPER = MAC / "scripts/libero_main_mac.py"
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 
@@ -92,7 +92,7 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
         try:
             _wait_port(port, server)
             with open(log_dir / "client.log", "w") as clog:
-                rc = subprocess.run(client_cmd, stdout=clog, stderr=subprocess.STDOUT, cwd=REPO, env=env).returncode
+                rc = subprocess.run(client_cmd, stdout=clog, stderr=subprocess.STDOUT, cwd=OPENPI, env=env).returncode
         finally:
             server.terminate()
             server.wait(30)

@@ -8,8 +8,8 @@ module name `mujoco.glfw` before robosuite is imported, then executes main.py as
 
 Environment defaults set here (an existing value wins):
   MUJOCO_GL=cgl
-  LIBERO_CONFIG_PATH=<venv>/libero-config       written by mac/scripts/libero_env.sh
-  IMAGEIO_FFMPEG_EXE=<venv>/bin/ffmpeg           written by mac/scripts/libero_env.sh
+  LIBERO_CONFIG_PATH=<venv>/libero-config       written by scripts/libero_env.sh
+  IMAGEIO_FFMPEG_EXE=<venv>/bin/ffmpeg           written by scripts/libero_env.sh
 
 Optional:
   LIBERO_MAX_TASKS=N   evaluate only the first N tasks of the suite (smoke tests);
@@ -19,7 +19,7 @@ At exit it logs a timing summary: env.step calls and seconds (MuJoCo physics plu
 rendering), policy calls and seconds (round trip to the policy server), and wall time.
 
 Usage (from the repository root):
-  examples/libero/.venv/bin/python mac/scripts/libero_main_mac.py --args.task-suite-name libero_spatial
+  .venv-libero/bin/python scripts/libero_main_mac.py --args.task-suite-name libero_spatial
 All arguments are passed through to main.py.
 """
 
@@ -32,7 +32,7 @@ import sys
 import time
 import types
 
-REPO = pathlib.Path(__file__).resolve().parents[2]
+REPO = pathlib.Path(__file__).resolve().parents[1] / "third_party" / "openpi"
 MAIN = REPO / "examples" / "libero" / "main.py"
 VENV = pathlib.Path(sys.prefix)
 

@@ -124,7 +124,7 @@ class PI0Pytorch(nn.Module):
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
 
-        msg = "transformers_replace is not installed correctly. In mac/, run: bash scripts/setup_torch.sh"
+        msg = "transformers_replace is not installed correctly. In the repository root, run: bash scripts/setup_torch.sh"
         try:
             from transformers.models.siglip import check
 

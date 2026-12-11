@@ -12,7 +12,7 @@ Modes:
 
 It checks the observation keys and shapes examples/libero/main.py sends and logs them once.
 
-Usage: python mac/scripts/libero_stub_server.py --port 8000 --mode gripper
+Usage: python scripts/libero_stub_server.py --port 8000 --mode gripper
 Needs only numpy, websockets>=13 and openpi_client (packages/openpi-client).
 """
 
