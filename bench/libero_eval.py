@@ -123,10 +123,10 @@ def main() -> None:
 
     out_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
     before = harness.system_snapshot()
+    env = harness.environment()  # before the run: the commit the servers actually load
     with cf.ThreadPoolExecutor(args.parallel) as ex:
         futs = [ex.submit(run_suite, s, args.port + i, args, out_dir) for i, s in enumerate(args.suites)]
         results = [f.result() for f in futs]
-    env = harness.environment()
     rec_path = harness.RESULTS / "libero.jsonl"
     with open(rec_path, "a") as f:
         for r in results:
