@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=3, help="official rounds required")
     ap.add_argument("--attempts", type=int, default=9)
     ap.add_argument("--idle-before", type=int, default=7)
+    ap.add_argument("--wait-idle", type=float, default=0, help="seconds to recheck the contention gate before timing")
     ap.add_argument("--out", type=Path, default=Path(".scratch/ane-ab.jsonl"))
     args = ap.parse_args()
 
@@ -49,6 +50,10 @@ def main():
     for attempt in range(args.attempts):
         time.sleep(args.idle_before)
         before = harness.system_snapshot()
+        deadline = time.monotonic() + args.wait_idle
+        while before["contended"] and time.monotonic() < deadline:
+            time.sleep(max(0, min(3, deadline - time.monotonic())))
+            before = harness.system_snapshot()
         times = [[] for _ in policies]
         splits = [[] for _ in policies]
         for step in range(warmup + iters):
