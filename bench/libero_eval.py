@@ -80,6 +80,10 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
         server_cmd += ["--norm-stats", args.norm_stats]
     if args.quant:
         server_cmd += ["--quant", args.quant]
+    if args.prefill_quant:
+        server_cmd += ["--prefill-quant", args.prefill_quant, "--smooth-alpha", str(args.smooth_alpha)]
+    if args.prefill_calibration:
+        server_cmd += ["--prefill-calibration", args.prefill_calibration]
     client_cmd = [str(CLIENT_PY), str(WRAPPER), "--args.host", "127.0.0.1", "--args.port", str(port),
                   "--args.task-suite-name", suite, "--args.num-trials-per-task", str(args.trials),
                   "--args.video-out-path", str(log_dir / "videos")]
@@ -119,6 +123,10 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8100)
     ap.add_argument("--out", default=str(MAC / "runs/libero"))
     ap.add_argument("--tag", default="")
+    ap.add_argument("--records", type=Path, default=harness.RESULTS / "libero.jsonl")
+    from openpi_mac.mlx_pi.prefill_quant import add_prefill_quant_args
+
+    add_prefill_quant_args(ap)
     args = ap.parse_args()
 
     out_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
@@ -127,12 +135,15 @@ def main() -> None:
     with cf.ThreadPoolExecutor(args.parallel) as ex:
         futs = [ex.submit(run_suite, s, args.port + i, args, out_dir) for i, s in enumerate(args.suites)]
         results = [f.result() for f in futs]
-    rec_path = harness.RESULTS / "libero.jsonl"
+    rec_path = args.records
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
     with open(rec_path, "a") as f:
         for r in results:
             rec = {"name": f"libero_{r['suite']}" + (f"_{args.tag}" if args.tag else ""), "result": r,
                    "protocol": {"trials_per_task": args.trials, "max_tasks": args.max_tasks or None,
                                 "num_steps": args.steps, "quant": args.quant, "parallel": args.parallel,
+                                "prefill_quant": args.prefill_quant, "prefill_calibration": args.prefill_calibration,
+                                "smooth_alpha": args.smooth_alpha,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
                    "env": env, "system_before": before}
             f.write(harness.redact(json.dumps(rec)) + "\n")

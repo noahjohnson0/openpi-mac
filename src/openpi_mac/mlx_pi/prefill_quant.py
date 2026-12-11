@@ -1,0 +1,246 @@
+"""Inference-only eight-bit projections for SigLIP and the Gemma prefix."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import functools
+from pathlib import Path
+from typing import Literal, get_args
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_map_with_path
+
+from openpi_mac.mlx_pi.model import Pi0
+
+PrefillQuant = Literal["affine8", "affine-w8a8", "mxfp8", "metal-int8"]
+
+
+def add_prefill_quant_args(parser):
+    parser.add_argument("--prefill-quant", choices=get_args(PrefillQuant))
+    parser.add_argument("--prefill-calibration", help="SmoothQuant input maxima in safetensors format")
+    parser.add_argument("--smooth-alpha", type=float, default=0.5)
+
+
+def _projection(path: str, layer: nn.Module, last: int) -> bool:
+    if type(layer) is not nn.Linear or not path.startswith(("vision.", "vlm.")):
+        return False
+    # Prefix prefill only computes K and V in the final Gemma layer.
+    if path.startswith(f"vlm.layers.{last}."):
+        return path.rsplit(".", 1)[-1] in {"k_proj", "v_proj", "qkv_proj"}
+    return True
+
+
+class _Observer(nn.Module):
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        self.linear = linear
+        self.maximum = mx.zeros((linear.weight.shape[-1],), mx.float32)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        self.maximum = mx.maximum(self.maximum, mx.max(mx.abs(x.astype(mx.float32)), axis=tuple(range(x.ndim - 1))))
+        return self.linear(x)
+
+
+@contextmanager
+def observe_prefill(model: Pi0):
+    """Collect per-channel input maxima with eager BF16 prefill, then restore its linears."""
+    leaves = model.leaf_modules()
+    sites: dict[str, _Observer] = {}
+
+    def observe(path, layer):
+        if _projection(path, layer, len(model.vlm.layers) - 1):
+            sites[path] = _Observer(layer)
+            return sites[path]
+        return layer
+
+    model.update_modules(tree_map_with_path(observe, leaves, is_leaf=nn.Module.is_module))
+    try:
+        yield sites
+    finally:
+        model.update_modules(leaves)
+
+
+def _pad_last(x: mx.array, width: int) -> mx.array:
+    extra = width - x.shape[-1]
+    return mx.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, extra)]) if extra else x
+
+
+@functools.cache
+def _quantize_rows():
+    return mx.fast.metal_kernel(
+        name="pi_quantize_int8_rows",
+        input_names=["x", "inverse"],
+        output_names=["codes", "scales"],
+        source="""
+            const uint row = threadgroup_position_in_grid.x;
+            const uint t = thread_position_in_threadgroup.x;
+            const uint subgroup = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            float amax = 0.0f;
+            for (uint j = t; j < K; j += THREADS) {
+                float value = float(x[row * K + j]);
+                if (SMOOTH) value *= inverse[j];
+                amax = max(amax, abs(value));
+            }
+            threadgroup float maxima[THREADS / 32];
+            threadgroup float step;
+            amax = simd_max(amax);
+            if (lane == 0) maxima[subgroup] = amax;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (subgroup == 0) {
+                amax = simd_max(lane < THREADS / 32 ? maxima[lane] : 0.0f);
+                if (lane == 0) {
+                    step = amax > 0.0f ? amax / 127.0f : 1.0f;
+                    scales[row] = step;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float reciprocal = 1.0f / step;
+            for (uint j = t; j < PADDED; j += THREADS) {
+                float value = 0.0f;
+                if (j < K) {
+                    value = float(x[row * K + j]);
+                    if (SMOOTH) value *= inverse[j];
+                }
+                codes[row * PADDED + j] = char(clamp(rint(value * reciprocal), -127.0f, 127.0f));
+            }
+        """,
+    )
+
+
+@functools.cache
+def _int8_matmul():
+    return mx.fast.metal_kernel(
+        name="pi_int8_matmul",
+        input_names=["x", "w", "x_scales", "w_scales", "bias"],
+        output_names=["y"],
+        header="""
+            #include <metal_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        """,
+        source="""
+            using namespace mpp::tensor_ops;
+            using Shape = metal::dextents<int, 2>;
+            const int first_row = int(threadgroup_position_in_grid.y) * TM;
+            const int first_column = int(threadgroup_position_in_grid.x) * TN;
+            auto matrix_x = metal::tensor<device char, Shape, metal::tensor_inline>(
+                const_cast<device char*>(x), Shape(K, M), metal::array<int, 2>{1, K});
+            auto matrix_w = metal::tensor<device char, Shape, metal::tensor_inline>(
+                const_cast<device char*>(w), Shape(K, N), metal::array<int, 2>{1, K});
+            auto a = matrix_x.slice(0, first_row);
+            auto b = matrix_w.slice(0, first_column);
+
+            constexpr auto descriptor = matmul2d_descriptor(
+                TM, TN, int(metal::dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d<descriptor, metal::execution_simdgroups<GROUPS>> gemm;
+            auto sums = gemm.get_destination_cooperative_tensor<decltype(a), decltype(b), int>();
+            gemm.run(a, b, sums);
+
+            for (uint i = 0; i < sums.get_capacity(); ++i) {
+                if (!sums.is_valid_element(i)) continue;
+                auto index = sums.get_multidimensional_index(i);
+                const int row = first_row + index[1];
+                const int column = first_column + index[0];
+                if (row < M && column < N) {
+                    float value = float(sums[i]) * (x_scales[row] * w_scales[column]);
+                    if (HAS_BIAS) value += float(bias[column]);
+                    y[row * N + column] = T(value);
+                }
+            }
+        """,
+    )
+
+
+class _QuantizedLinear(nn.Module):
+    def __init__(self, linear: nn.Linear, mode: PrefillQuant, maxima: mx.array | None, alpha: float):
+        super().__init__()
+        w = linear.weight.astype(mx.float32)
+        if maxima is None:
+            self.inverse = None
+        else:
+            wmax = mx.max(mx.abs(w), axis=0)
+            active = (maxima > 0) & (wmax > 0)
+            scale = mx.where(active, mx.maximum(maxima, 1e-6) ** alpha / mx.maximum(wmax, 1e-6) ** (1 - alpha), 1)
+            self.inverse = mx.reciprocal(scale)
+            w = w * scale
+        self.bias = linear.get("bias")
+        self.mode = mode
+        self.out_width = w.shape[0]
+        self.group_size = {"mxfp8": 32, "metal-int8": 128}.get(mode, 64)
+        self.padded_width = -(-w.shape[-1] // self.group_size) * self.group_size
+        w = _pad_last(w, self.padded_width)
+        if mode == "metal-int8":
+            scale = mx.max(mx.abs(w), axis=-1) / 127
+            self.scales = mx.where(scale > 0, scale, 1)
+            self.weight = mx.clip(mx.round(w / self.scales[:, None]), -127, 127).astype(mx.int8)
+        else:
+            scheme = "mxfp8" if mode == "mxfp8" else "affine"
+            self.weight, self.scales, *biases = mx.quantize(
+                w.astype(linear.weight.dtype), group_size=self.group_size, bits=8, mode=scheme,
+            )
+            self.offset = biases[0] if biases else None
+        mx.eval(self.parameters())
+
+    def __call__(self, x: mx.array) -> mx.array:
+        rows = x.size // x.shape[-1]
+        if self.mode == "metal-int8":
+            y = self._metal(x, rows)
+        else:
+            shape = x.shape
+            if self.inverse is not None:
+                x = (x.astype(mx.float32) * self.inverse).astype(x.dtype)
+            x = _pad_last(x.reshape(rows, shape[-1]), self.padded_width)
+            if self.mode == "mxfp8":
+                y = mx.qqmm(x, self.weight, self.scales, mode="mxfp8")
+            else:
+                kwargs = {"quantize_input": True} if self.mode == "affine-w8a8" else {}
+                y = mx.quantized_matmul(x, self.weight, self.scales, self.offset, group_size=self.group_size,
+                                         bits=8, **kwargs)
+            if self.bias is not None:
+                y = y + self.bias
+            return y.reshape(*shape[:-1], self.out_width)
+        return y.reshape(*x.shape[:-1], self.out_width)
+
+    def _metal(self, x: mx.array, rows: int) -> mx.array:
+        scale_input = self.inverse if self.inverse is not None else mx.array(1.0)
+        threads = 256
+        codes, scales = _quantize_rows()(
+            inputs=[x, scale_input],
+            template=[("K", x.shape[-1]), ("PADDED", self.padded_width), ("THREADS", threads),
+                      ("SMOOTH", self.inverse is not None)],
+            grid=(rows * threads, 1, 1), threadgroup=(threads, 1, 1),
+            output_shapes=[(rows, self.padded_width), (rows,)], output_dtypes=[mx.int8, mx.float32],
+        )
+        tile_rows, tile_cols, groups = 32, 64, 2
+        bias = self.bias if self.bias is not None else mx.array(0.0, dtype=x.dtype)
+        return _int8_matmul()(
+            inputs=[codes, self.weight, scales, self.scales, bias],
+            template=[("T", x.dtype), ("M", rows), ("N", self.out_width), ("K", self.padded_width),
+                      ("TM", tile_rows), ("TN", tile_cols), ("GROUPS", groups), ("HAS_BIAS", self.bias is not None)],
+            grid=(-(-self.out_width // tile_cols) * groups * 32, -(-rows // tile_rows), 1),
+            threadgroup=(groups * 32, 1, 1), output_shapes=[(rows, self.out_width)], output_dtypes=[x.dtype],
+        )[0]
+
+
+def quantize_prefill(model: Pi0, mode: PrefillQuant, calibration: str | Path | None, alpha: float = 0.5) -> None:
+    """Replace eligible prefix linears. SmoothQuant uses independent per-input-channel scales."""
+    if not 0 <= alpha <= 1:
+        raise ValueError("SmoothQuant alpha must be between 0 and 1")
+    if model.dtype != mx.bfloat16:
+        raise ValueError("prefill quantization requires a BF16 model")
+    if mode == "affine-w8a8" and "quantize_input" not in (mx.quantized_matmul.__doc__ or ""):
+        raise ValueError("affine W8A8 requires MLX with the quantize_input keyword")
+    if mode == "metal-int8" and not mx.metal.is_available():
+        raise ValueError("Metal INT8 requires an M5-class GPU and the Metal tensor API")
+    maxima = mx.load(str(calibration)) if calibration is not None else None
+
+    def replace(path, layer):
+        if not _projection(path, layer, len(model.vlm.layers) - 1):
+            return layer
+        observed = None if maxima is None else maxima.get(path)
+        if maxima is not None and (observed is None or observed.shape != (layer.weight.shape[-1],)):
+            raise ValueError(f"calibration is missing a matching input scale for {path}")
+        return _QuantizedLinear(layer, mode, observed, alpha)
+
+    model.update_modules(tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module))

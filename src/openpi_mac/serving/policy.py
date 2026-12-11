@@ -17,9 +17,12 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 import time
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
 
 from openpi_mac.serving.norm import NormStats
 from openpi_mac.serving.norm import load_norm_stats
@@ -128,7 +131,8 @@ def find_norm_stats(path: Path, asset_id: str) -> Path:
 
 def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Path | None = None, *,
                        num_steps: int = 10, dtype: str = "bfloat16", seed: int | None = None,
-                       quant: str | None = None) -> ServedPolicy:
+                       quant: str | None = None, prefill_quant: PrefillQuant | None = None,
+                       prefill_calibration: str | None = None, smooth_alpha: float = 0.5) -> ServedPolicy:
     """checkpoint: MLX-converted dir (or PyTorch safetensors). norm_stats: a norm_stats.json or the
     openpi checkpoint dir (then assets/<asset_id>/norm_stats.json is used)."""
     from openpi_mac.mlx_pi.convert import load_pretrained
@@ -143,5 +147,8 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
     if quant:
         scope, bits = quant.split(":")
         quantize(model, bits=int(bits), scope=scope)
-    pol = Policy(model, cfg=PolicyConfig(num_steps=num_steps, discrete_state_input=cfg.discrete_state_input))
+    pol = Policy(model, cfg=PolicyConfig(
+        num_steps=num_steps, discrete_state_input=cfg.discrete_state_input,
+        prefill_quant=prefill_quant, prefill_calibration=prefill_calibration, smooth_alpha=smooth_alpha,
+    ))
     return ServedPolicy(cfg, pol, stats, seed=seed)

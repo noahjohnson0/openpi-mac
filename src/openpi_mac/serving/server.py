@@ -86,10 +86,14 @@ def main() -> None:
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--log-timing", action="store_true", help="log policy timing for every request")
+    from openpi_mac.mlx_pi.prefill_quant import add_prefill_quant_args
+
+    add_prefill_quant_args(ap)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     policy = load_served_policy(args.config, args.checkpoint, args.norm_stats, num_steps=args.steps,
-                                dtype=args.dtype, seed=args.seed, quant=args.quant)
+                                dtype=args.dtype, seed=args.seed, quant=args.quant, prefill_quant=args.prefill_quant,
+                                prefill_calibration=args.prefill_calibration, smooth_alpha=args.smooth_alpha)
     asyncio.run(PolicyServer(policy, args.host, args.port, args.log_timing).serve())
 
 

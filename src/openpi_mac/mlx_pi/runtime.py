@@ -21,6 +21,8 @@ from openpi_mac.mlx_pi.model import Prefix
 from openpi_mac.mlx_pi.model import PrefixCache
 from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
+from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
+from openpi_mac.mlx_pi.prefill_quant import quantize_prefill
 from openpi_mac.tokenizer import PaligemmaTokenizer
 
 
@@ -130,6 +132,9 @@ class PolicyConfig:
     discrete_state_input: bool | None = None
     expert_attention: AttentionLayout = "plain"
     vlm_array_mask: bool = False
+    prefill_quant: PrefillQuant | None = None
+    prefill_calibration: str | None = None
+    smooth_alpha: float = 0.5
     siglip_pad_heads: bool = False
     # SigLIP GELU in float32 (as PyTorch computes it). False = bf16 GELU, used for the published LIBERO run.
     siglip_gelu_fp32: bool = True
@@ -152,6 +157,12 @@ class Policy:
         self.model = model
         self.cfg = cfg or PolicyConfig()
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
+        if self.cfg.prefill_calibration is not None and self.cfg.prefill_quant is None:
+            raise ValueError("prefill_calibration requires prefill_quant")
+        if self.cfg.prefill_quant is not None:
+            if self.cfg.ane_model is not None or self.cfg.ane_gemma is not None:
+                raise ValueError("prefill quantization requires MLX vision and Gemma")
+            quantize_prefill(model, self.cfg.prefill_quant, self.cfg.prefill_calibration, self.cfg.smooth_alpha)
         self._ane = None
         self._gemma = None
         if self.cfg.ane_cameras is not None and (self.cfg.ane_model is None or self.cfg.ane_cameras < 1):

@@ -38,14 +38,14 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     from openpi_mac.mlx_pi.runtime import quantize
 
     src = MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
-    model = load_pretrained(src, dtype=args.dtype, action_horizon=action_horizon)
+    model = load_pretrained(args.checkpoint or src, dtype=args.dtype, action_horizon=action_horizon)
     if args.fuse:
         fuse_projections(model, parts=tuple(args.fuse.split("+")))
     if args.quant:
         scope, bits = args.quant.split(":")
         quantize(model, bits=int(bits), scope=scope)
     if args.kn:
-        kn_layout(model, parts=tuple(args.kn.split("+")))
+        kn_layout(model, parts=tuple(p for p in args.kn.split("+") if p != "vlm" or args.prefill_quant is None))
     ane_model = args.ane_model if args.vision == "ane" else None
     return Policy(model, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
@@ -53,6 +53,7 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
         expert_attention=args.expert_attention, vlm_array_mask=args.vlm_array_mask, siglip_pad_heads=args.siglip_pad_heads,
         siglip_gelu_fp32=args.siglip_gelu_fp32,
         fused_vlm_norm=args.fused_vlm_norm, fused_expert_residual=args.fused_expert_residual, evaluation=args.evaluation,
+        prefill_quant=args.prefill_quant, prefill_calibration=args.prefill_calibration, smooth_alpha=args.smooth_alpha,
         ane_model=ane_model, ane_cameras=args.ane_cameras, ane_gemma=args.ane_gemma,
     ))
 
@@ -63,6 +64,35 @@ def bench_mlx(args) -> tuple[str, dict]:
     pol = build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)
     images, state, noise = fixed_inputs(cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
     splits: dict[str, list[float]] = {}
+
+    if args.boundary == "prepared":
+        from openpi_mac.mlx_pi.runtime import to_model_pixels
+        import numpy as np
+
+        pixels = np.stack([to_model_pixels(image) for image in images.values()])
+        tokens, key_mask, length, st = pol._prepare_prompt(len(images), PROMPT, state)
+        lang = np.array(pol._embed_language(tokens).astype(mx.float32))
+        state_host = np.array(st)
+        prefill = mx.compile(pol._prefill_embedded) if pol.cfg.compile else pol._prefill_embedded
+
+        def prepared():
+            t0 = time.perf_counter()
+            args = mx.array(pixels), mx.array(lang, dtype=pol.model.dtype), key_mask
+            kv = prefill(*args)
+            overlap = pol.cfg.evaluation == "overlap"
+            if overlap:
+                mx.async_eval(kv)
+                actions = pol._denoise(kv, key_mask, length, mx.array(state_host), mx.array(noise))
+            mx.eval(kv)
+            t1 = time.perf_counter()
+            if not overlap:
+                actions = pol._denoise(kv, key_mask, length, mx.array(state_host), mx.array(noise))
+            mx.eval(actions)
+            t2 = time.perf_counter()
+            pol.last_timing = {"prefill_ms": (t1 - t0) * 1e3, "denoise_ms": (t2 - t1) * 1e3}
+            return np.array(actions[0])
+
+        np.testing.assert_array_equal(prepared(), pol(images, PROMPT, state, noise))
 
     pending = None
     submitted = 0.0
@@ -79,6 +109,8 @@ def bench_mlx(args) -> tuple[str, dict]:
             pending = pol.submit_vision(images)
             pol(current, PROMPT, state, noise)
             latencies.append((time.perf_counter() - started) * 1e3)
+        elif args.boundary == "prepared":
+            prepared()
         else:
             pol(images, PROMPT, state, noise)
         for k, value in pol.last_timing.items():
@@ -101,7 +133,8 @@ def bench_mlx(args) -> tuple[str, dict]:
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
          "quant": args.quant, "kn": args.kn,
          "compile": not args.no_compile, "token_bucket": args.bucket,
-         "horizon": pol.model.cfg.action_horizon, **dataclasses.asdict(pol.cfg)}
+         "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary, "checkpoint": args.checkpoint,
+         **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
@@ -157,7 +190,11 @@ def bench_torch(args) -> tuple[str, dict]:
 
 
 def add_mlx_args(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--checkpoint", help="MLX checkpoint directory or safetensors (default: pi05_base)")
     ap.add_argument("--dtype", default="bfloat16")
+    from openpi_mac.mlx_pi.prefill_quant import add_prefill_quant_args
+
+    add_prefill_quant_args(ap)
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
                     help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
@@ -197,6 +234,7 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--idle-before", type=float, default=0, help="seconds to stay idle first (cold run)")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--boundary", choices=["end-to-end", "prepared"], default="end-to-end")
     ap.add_argument("--pipeline", action="store_true", help="submit the next observation's ANE frames one chunk ahead")
     ap.add_argument("--out", type=Path, help="JSONL output path (default: results/bench.jsonl)")
     args = ap.parse_args()
@@ -204,6 +242,8 @@ def main():
         ap.error("--horizon must be positive")
     if args.target != "mlx" and args.discrete_state_input is not None:
         ap.error("--discrete-state-input is only supported for MLX")
+    if args.boundary == "prepared" and (args.target != "mlx" or args.vision != "mlx" or args.ane_gemma):
+        ap.error("prepared boundary requires MLX-only inference")
     if args.pipeline and (args.target != "mlx" or args.vision != "ane"):
         ap.error("--pipeline requires the MLX policy with --vision ane")
     if args.ane_cameras is not None and (args.vision != "ane" or args.ane_cameras < 1):
