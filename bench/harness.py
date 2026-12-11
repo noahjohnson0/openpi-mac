@@ -138,8 +138,13 @@ def time_it(fn: Callable[[], None], warmup: int = 5, iters: int = 30) -> dict:
         t0 = time.perf_counter()
         fn()
         ts.append((time.perf_counter() - t0) * 1000)
+    return timing_stats(ts, warmup)
+
+
+def timing_stats(ts: list[float], warmup: int) -> dict:
+    """Summarize timed samples in milliseconds."""
     return {
-        "iters": iters,
+        "iters": len(ts),
         "warmup": warmup,
         "median_ms": round(statistics.median(ts), 2),
         "p90_ms": round(pct(ts, 90), 2),
