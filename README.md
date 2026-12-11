@@ -50,18 +50,31 @@ To reproduce: `bash scripts/libero_env.sh` (LIBERO client environment for macOS 
 
 ## Latency
 
-π0.5, bf16, 10 flow-matching steps, MLX 0.32.4, end-to-end latency per action chunk (median of 30 after 5 warm-up
-iterations, `bench/run.py mlx`):
+π0.5 in bf16 with 10 flow-matching steps on a Mac Studio (M5 Max, 40-core GPU), MLX 0.32.4. Each value is the median
+of three "official" runs (harness-verified idle machine, AC power), each 5 warm-up and 30 timed action chunks.
+"Tuned" is an opt-in configuration (fused norms and residuals, exact prompt length, packed expert attention,
+asynchronous prefill submission); it passes the same bf16 accuracy test as the plain path. Details, every
+experiment including the ones that lost, and reproduction commands: [docs/PERF.md](docs/PERF.md).
 
-| machine | cameras | median | prefill | denoising (10 steps) | harness label |
-|---|---|---|---|---|---|
-| Mac Studio, M5 Max (40-core GPU) | 3 | 112.0 ms | 80.2 ms | 31.3 ms | contended (11% other CPU before the run) |
-| Mac Studio, M5 Max (40-core GPU) | 2 | 90.4 ms | 59.2 ms | 30.7 ms | contended |
-| MacBook Pro, M4 Max (40-core GPU), earlier commit | 3 | 380.5 ms | 298.6 ms | 81.3 ms | contended |
+| input | plain MLX | tuned MLX | prefill (tuned) | denoising (tuned) |
+|---|---|---|---|---|
+| 3 cameras, horizon 50 | 112.1 ms | **104.1 ms** | 77.7 ms | 25.9 ms |
+| 2 cameras, horizon 50 | 90.3 ms | **83.5 ms** | 57.6 ms | 25.5 ms |
+| 2 cameras, horizon 10 (LIBERO's shape) | 85.0 ms | **79.3 ms** | 56.7 ms | 22.2 ms |
 
-For comparison, openpi's own PyTorch model on the same Mac through MPS takes 698 ms on the M4 Max, and on an
-RTX 4070 SUPER with `torch.compile` (max-autotune) 123.4 ms (`results/bench_cuda_4070s.jsonl`). Runs labelled
-"official", an M4 Pro, and a same-machine comparison with other Apple Silicon π0.5 implementations are in progress.
+**Same machine, same weights, against [FlashRT](https://github.com/flashrt-project/FlashRT)'s fixed-shape Metal
+pipeline** (BF16, commit `b774cc11`): both start from the same checkpoint, take the same two images, token ids and
+noise, and return the raw action chunk to the CPU. End-to-end includes preprocessing; "prepared" starts from
+normalized pixels and prompt embeddings.
+
+| horizon | tuned MLX, end-to-end | FlashRT, end-to-end | tuned MLX, prepared | FlashRT, prepared |
+|---|---|---|---|---|
+| 10 | **79.0 ms** | 89.3 ms | **78.8 ms** | 89.0 ms |
+| 50 | **83.4 ms** | 115.3 ms | **83.2 ms** | 114.9 ms |
+
+Their actions agree to cosine 0.99998 (horizon 10). FlashRT also has an INT8 configuration (104.5 ms prepared on an
+M5 Pro in its own report), not compared here. openpi's own PyTorch model takes 698 ms on an M4 Max through MPS and
+123.4 ms on an RTX 4070 SUPER with `torch.compile` (`results/bench_cuda_4070s.jsonl`).
 
 ## Running it
 
