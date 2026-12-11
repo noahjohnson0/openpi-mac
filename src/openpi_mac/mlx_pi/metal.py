@@ -113,16 +113,16 @@ def _thin_matmul_kernel():
             const int part = int(threadgroup_position_in_grid.z);
             const int offset = part * (K / PARTS);
 
-            const auto left = metal::tensor<device const T, Shape, metal::tensor_inline>(
-                x + offset, Shape(K / PARTS, M), metal::array<int, 2>{1, K});
-            const auto right = metal::tensor<device const T, Shape, metal::tensor_inline>(
-                weight + offset, Shape(K / PARTS, N), metal::array<int, 2>{1, K});
+            const auto left = metal::tensor<device T, Shape, metal::tensor_inline>(
+                const_cast<device T*>(x) + offset, Shape(K / PARTS, M), metal::array<int, 2>{1, K});
+            const auto right = metal::tensor<device T, Shape, metal::tensor_inline>(
+                const_cast<device T*>(weight) + offset, Shape(K / PARTS, N), metal::array<int, 2>{1, K});
             auto a = left.slice(0, row);
             auto b = right.slice(0, column);
             constexpr auto descriptor = matmul2d_descriptor(
                 TM, TN, int(metal::dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
             matmul2d<descriptor, metal::execution_simdgroups<GROUPS>> op;
-            auto tile = op.get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+            auto tile = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
             op.run(a, b, tile);
 
             for (uint i = 0; i < tile.get_capacity(); ++i) {

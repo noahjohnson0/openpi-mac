@@ -11,10 +11,8 @@ from openpi_mac.mlx_pi.prefill_quant import _QuantizedLinear
 from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
 
 
-@pytest.mark.parametrize("mode", ["affine8", "affine-w8a8", "mxfp8", "metal-int8"])
+@pytest.mark.parametrize("mode", ["affine8", "mxfp8", "metal-int8"])
 def test_prefill_linear_near_bf16(mode):
-    if mode == "affine-w8a8" and "quantize_input" not in (mx.quantized_matmul.__doc__ or ""):
-        pytest.skip("requires the MLX affine activation quantization API")
     if mode == "metal-int8" and not has_tensor_units():
         pytest.skip("requires Metal tensor units")
     rng = np.random.default_rng(17)

@@ -14,7 +14,7 @@ from mlx.utils import tree_map_with_path
 
 from openpi_mac.mlx_pi.model import Pi0
 
-PrefillQuant = Literal["affine8", "affine-w8a8", "mxfp8", "metal-int8"]
+PrefillQuant = Literal["affine8", "mxfp8", "metal-int8"]
 
 
 def add_prefill_quant_args(parser):
@@ -134,16 +134,16 @@ def _int8_matmul():
             const int first_row = int(threadgroup_position_in_grid.y) * TM;
             const int first_column = int(threadgroup_position_in_grid.x) * TN;
             auto matrix_x = metal::tensor<device int8_t, Shape, metal::tensor_inline>(
-                const_cast<device int8_t*>(reinterpret_cast<device const int8_t*>(x)), Shape(K, M), metal::array<int, 2>{1, K});
+                const_cast<device int8_t*>(x), Shape(K, M), metal::array<int, 2>{1, K});
             auto matrix_w = metal::tensor<device int8_t, Shape, metal::tensor_inline>(
-                const_cast<device int8_t*>(reinterpret_cast<device const int8_t*>(w)), Shape(K, N), metal::array<int, 2>{1, K});
+                const_cast<device int8_t*>(w), Shape(K, N), metal::array<int, 2>{1, K});
             auto a = matrix_x.slice(0, first_row);
             auto b = matrix_w.slice(0, first_column);
 
             constexpr auto descriptor = matmul2d_descriptor(
                 TM, TN, int(metal::dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
             matmul2d<descriptor, metal::execution_simdgroups<GROUPS>> gemm;
-            auto sums = gemm.get_destination_cooperative_tensor<decltype(a), decltype(b), int>();
+            auto sums = gemm.template get_destination_cooperative_tensor<decltype(a), decltype(b), int>();
             gemm.run(a, b, sums);
 
             for (uint i = 0; i < sums.get_capacity(); ++i) {
@@ -203,9 +203,7 @@ class _QuantizedLinear(nn.Module):
             if self.mode == "mxfp8":
                 y = mx.qqmm(x, self.weight, self.scales, mode="mxfp8")
             else:
-                kwargs = {"quantize_input": True} if self.mode == "affine-w8a8" else {}
-                y = mx.quantized_matmul(x, self.weight, self.scales, self.offset, group_size=self.group_size,
-                                         bits=8, **kwargs)
+                y = mx.quantized_matmul(x, self.weight, self.scales, self.offset, group_size=self.group_size, bits=8)
             if self.bias is not None:
                 y = y + self.bias
             return y.reshape(*shape[:-1], self.out_width)
@@ -238,8 +236,6 @@ def quantize_prefill(model: Pi0, mode: PrefillQuant, calibration: str | Path | N
         raise ValueError("SmoothQuant alpha must be between 0 and 1")
     if model.dtype != mx.bfloat16:
         raise ValueError("prefill quantization requires a BF16 model")
-    if mode == "affine-w8a8" and "quantize_input" not in (mx.quantized_matmul.__doc__ or ""):
-        raise ValueError("affine W8A8 requires MLX with the quantize_input keyword")
     if mode == "metal-int8" and not has_tensor_units():
         raise ValueError("Metal INT8 requires an M5-class GPU and the Metal tensor API")
     maxima = mx.load(str(calibration)) if calibration is not None else None
