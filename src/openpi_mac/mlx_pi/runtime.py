@@ -137,7 +137,7 @@ class PolicyConfig:
     fused_vlm_norm: bool = False
     fused_expert_norm: bool = False
     fused_expert_residual: bool = False
-    update_kv: bool = False
+    update_kv: str | None = None
     evaluation: str = "separate"
 
 

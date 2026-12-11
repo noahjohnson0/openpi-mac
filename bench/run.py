@@ -141,7 +141,8 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--fused-vlm-norm", action="store_true")
     ap.add_argument("--fused-expert-norm", action="store_true")
     ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
-    ap.add_argument("--update-kv", action="store_true", help="allocate suffix space once and update it each step")
+    ap.add_argument("--update-kv", nargs="?", const="static", choices=["static", "dynamic"],
+                    help="allocate suffix space once and replace it with static or dynamic slice updates")
     ap.add_argument("--evaluation", choices=["separate", "overlap", "joint"], default="separate")
 
 

@@ -195,8 +195,9 @@ def test_kn_layout_and_fusion_match_plain_model(parts, layout):
     (True, {"fused_vlm_norm": True}),
     (True, {"fused_expert_norm": True}),
     (True, {"fused_expert_residual": True}),
-    (True, {"update_kv": True}),
-    (False, {"update_kv": True}),
+    (True, {"update_kv": "dynamic"}),
+    (True, {"update_kv": "static"}),
+    (False, {"update_kv": "static"}),
     (True, {"evaluation": "overlap"}),
     (True, {"evaluation": "joint"}),
 ])

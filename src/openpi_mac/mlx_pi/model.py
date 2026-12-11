@@ -188,7 +188,7 @@ class Pi0(nn.Module):
     def velocity(
         self, cache: PrefixCache, state: mx.array, x_t: mx.array, time_emb: mx.array, mods: list | None = None,
         *, suffix_inputs: tuple[mx.array | int, mx.array | None] | None = None,
-        attention: str = "plain", fused_norm: bool = False, update_cache: bool = False, fused_residual: bool = False,
+        attention: str = "plain", fused_norm: bool = False, update_cache: str | None = None, fused_residual: bool = False,
     ) -> mx.array:
         if mods is not None:
             embs = self.action_in_proj(x_t.astype(mx.float32)).astype(self.dtype)

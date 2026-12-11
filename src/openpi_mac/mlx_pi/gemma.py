@@ -110,7 +110,7 @@ class GemmaLayer(nn.Module):
         mods: tuple[mx.array, mx.array] | None = None,
         attention: str = "plain",
         fused_norm: bool = False,
-        update_cache: bool = False,
+        update_cache: str | None = None,
     ) -> tuple[mx.array | None, KV]:
         """Returns (new hidden, this layer's own K/V). With `past`, queries also attend to it.
         `mods`: precomputed adaRMS modulations (input, post-attention) replacing `cond`."""
@@ -131,13 +131,21 @@ class GemmaLayer(nn.Module):
 
     def attention(
         self, h: mx.array, positions, mask: mx.array | None, past: KV | None,
-        mode: str, *, update_cache: bool,
+        mode: str, *, update_cache: str | None,
     ) -> tuple[mx.array, KV]:
         q, k, v = self.self_attn.qkv(h, positions)
         if update_cache:
             assert past is not None
-            start = mx.array([past[0].shape[2] - k.shape[2]], dtype=mx.int32)
-            k, v = (mx.slice_update(buf, suffix, start, (2,)) for buf, suffix in zip(past, (k, v), strict=True))
+            if update_cache == "dynamic":
+                start = mx.array([past[0].shape[2] - k.shape[2]], dtype=mx.int32)
+                k, v = (mx.slice_update(buf, suffix, start, (2,)) for buf, suffix in zip(past, (k, v), strict=True))
+            else:
+                # Clone the array descriptors so assignment can build a static
+                # slice update without changing the previous step's inputs.
+                keys, values = map(mx.array, past)
+                keys[:, :, -k.shape[2] :, :] = k
+                values[:, :, -v.shape[2] :, :] = v
+                k, v = keys, values
             past = None
         return self.self_attn.attend(q, k, v, mask, mode, past), (k, v)
 
@@ -181,7 +189,7 @@ class GemmaStack(nn.Module):
 
     def decode(
         self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], cond: mx.array | None,
-        mods: list | None = None, *, attention: str = "plain", fused_norm: bool = False, update_cache: bool = False,
+        mods: list | None = None, *, attention: str = "plain", fused_norm: bool = False, update_cache: str | None = None,
         fused_residual: bool = False,
     ) -> mx.array:
         """Run suffix tokens through all layers, attending to the cached prefix K/V."""
@@ -209,7 +217,7 @@ class GemmaStack(nn.Module):
 
     def _decode_fused_residual(
         self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], mods: list,
-        attention: str, *, update_cache: bool,
+        attention: str, *, update_cache: str | None,
     ) -> mx.array:
         """Carry each normalized activation forward alongside the rounded residual."""
         h, _ = self.layers[0].input_layernorm.apply(x, mods[0][0], fused=True)
