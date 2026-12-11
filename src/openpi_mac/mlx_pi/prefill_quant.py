@@ -176,13 +176,15 @@ class _Int8Linear(nn.Module):
         self.bias = linear.get("bias")
         self.out_width = w.shape[0]
         self.padded_width = -(-w.shape[-1] // 128) * 128
+        if self.padded_width * 127**2 >= 2**31:
+            raise ValueError("INT8 projection exceeds the INT32 accumulator range")
         w = _pad_last(w, self.padded_width)
         scale = mx.max(mx.abs(w), axis=-1) / 127
         self.scales = mx.where(scale > 0, scale, 1)
         self.weight = mx.clip(mx.round(w / self.scales[:, None]), -127, 127).astype(mx.int8)
         mx.eval(self.parameters())
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def _quantize(self, x: mx.array) -> tuple[mx.array, mx.array]:
         rows = x.size // x.shape[-1]
         scale_input = self.inverse if self.inverse is not None else mx.ones((2,), dtype=mx.float32)
         threads = 256
@@ -193,15 +195,24 @@ class _Int8Linear(nn.Module):
             grid=(rows * threads, 1, 1), threadgroup=(threads, 1, 1),
             output_shapes=[(rows, self.padded_width), (rows,)], output_dtypes=[mx.int8, mx.float32],
         )
+        return codes, scales
+
+    def _multiply(self, codes: mx.array, scales: mx.array, dtype: mx.Dtype) -> mx.array:
+        rows = codes.shape[0]
         tile_rows, tile_cols, groups = 32, 64, 2
-        bias = self.bias if self.bias is not None else mx.zeros((2,), dtype=x.dtype)
+        bias = self.bias if self.bias is not None else mx.zeros((2,), dtype=dtype)
         return _int8_matmul()(
             inputs=[codes, self.weight, scales, self.scales, bias],
-            template=[("T", x.dtype), ("M", rows), ("N", self.out_width), ("K", self.padded_width),
+            template=[("T", dtype), ("M", rows), ("N", self.out_width), ("K", self.padded_width),
                       ("TM", tile_rows), ("TN", tile_cols), ("GROUPS", groups), ("HAS_BIAS", self.bias is not None)],
             grid=(-(-self.out_width // tile_cols) * groups * 32, -(-rows // tile_rows), 1),
-            threadgroup=(groups * 32, 1, 1), output_shapes=[(rows, self.out_width)], output_dtypes=[x.dtype],
-        )[0].reshape(*x.shape[:-1], self.out_width)
+            threadgroup=(groups * 32, 1, 1), output_shapes=[(rows, self.out_width)], output_dtypes=[dtype],
+        )[0]
+
+    def __call__(self, x: mx.array) -> mx.array:
+        codes, scales = self._quantize(x)
+        y = self._multiply(codes, scales, x.dtype)
+        return y.reshape(*x.shape[:-1], self.out_width)
 
 
 def quantize_prefill(model: Pi0, calibration: str | Path | None, alpha: float = 0.5) -> None:
