@@ -154,3 +154,131 @@ def bf16_policy_case():
     model = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
     images, state, noise = fixed_inputs()
     return model, (images, state, noise), Policy(model)(images, PROMPT, state, noise)
+
+
+def test_ane_vision_and_actions_within_bf16_noise(model_fp32):
+    from openpi_mac.ane.export import DEFAULT_MODEL
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.parity import prefix_from_ref
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.sample import PROMPT
+    from openpi_mac.sample import fixed_inputs
+
+    package = Path(os.environ.get("OPENPI_MAC_ANE_MODEL", DEFAULT_MODEL)).expanduser()
+    if not (TRAJ_BF16.exists() and package.exists()):
+        pytest.skip("needs an exported ANE model and scripts/dump_trajectory.py output")
+    pytest.importorskip("coremltools")
+
+    b16 = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
+    policy = Policy(b16, cfg=PolicyConfig(ane_model=package))
+    samples = _seeds(np.load(TRAJ_BF16))
+    assert len(samples) >= 16
+    vision, vision_noise, actions, gpu_error, ane_error, torch_error = [], [], [], [], [], []
+    for ref in samples:
+        prefix = prefix_from_ref(ref, dense=True)
+        pixels = mx.concatenate(prefix.images, axis=0)
+        state, noise = mx.array(ref["state"]), mx.array(ref["noise"])
+        pending = policy._ane.submit(np.concatenate([ref[f"pixels{i}"] for i in range(3)]), None)
+        vis_gpu = np.array(b16.vision(pixels).astype(mx.float32))
+        vis_fp32 = np.array(model_fp32.vision(pixels))
+        vis_ane = np.array(mx.array(pending.result.result()).astype(mx.bfloat16).astype(mx.float32))
+        vision.extend(metrics(a, g) for a, g in zip(vis_ane, vis_gpu, strict=True))
+        vision_noise.extend(metrics(g, f) for g, f in zip(vis_gpu, vis_fp32, strict=True))
+
+        truth = np.array(model_fp32.sample_actions(prefix, state, noise, dense=True))
+        length = prefix.tokens.shape[1] + len(prefix.images) * b16.cfg.vision.num_patches
+        gpu = np.array(policy._denoise(policy._prefill(pixels, prefix.tokens, None), None, length, state, noise))
+        ane = np.array(policy._denoise(policy._prefill_pending(pending, prefix.tokens, None), None, length, state, noise))
+        actions.append(metrics(ane, gpu))
+        gpu_error.append(metrics(gpu, truth))
+        ane_error.append(metrics(ane, truth))
+        torch_error.append(metrics(ref["actions"], truth))
+
+    def summary(rows):
+        return {key: float(np.mean([r[key] for r in rows])) for key in ("cos", "rel_rms")}
+
+    results = {name: summary(rows) for name, rows in (
+        ("vision_ane_vs_gpu", vision), ("vision_gpu_vs_fp32", vision_noise), ("actions_ane_vs_gpu", actions),
+        ("actions_gpu_vs_fp32", gpu_error), ("actions_ane_vs_fp32", ane_error), ("actions_torch_vs_fp32", torch_error),
+    )}
+    print(json.dumps(results, indent=2))
+    for pair, noise_floor in ((vision, vision_noise), (actions, gpu_error)):
+        pair, noise_floor = summary(pair), summary(noise_floor)
+        assert pair["rel_rms"] <= 1.25 * noise_floor["rel_rms"]
+        assert pair["cos"] >= noise_floor["cos"] - 1e-4
+    assert summary(ane_error)["rel_rms"] <= 1.25 * summary(torch_error)["rel_rms"]
+    assert summary(ane_error)["cos"] >= summary(torch_error)["cos"] - 1e-4
+
+    # The split also has to preserve camera order with a missing camera and a padded prompt.
+    hybrid = Policy(b16, cfg=PolicyConfig(ane_model=package, ane_cameras=1))
+    plain = Policy(b16)
+    images, state, noise = fixed_inputs()
+    del images["left_wrist_0_rgb"]
+    split = hybrid(images, PROMPT, state, noise)
+    queued = hybrid(hybrid.submit_vision(images), PROMPT, state, noise)
+    np.testing.assert_array_equal(split, queued)
+    mixed = metrics(split, plain(images, PROMPT, state, noise))
+    print({"hybrid_actions_vs_gpu": mixed})
+    assert mixed["rel_rms"] <= 1.25 * max(r["rel_rms"] for r in gpu_error)
+    assert mixed["cos"] >= min(r["cos"] for r in gpu_error) - 1e-4
+
+
+def test_ane_gemma_within_bf16_noise(model_fp32):
+    from openpi_mac.ane.export import DEFAULT_MODEL
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.parity import prefix_from_ref
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+
+    directory = Path(os.environ.get(
+        "OPENPI_MAC_ANE_GEMMA", DEFAULT_MODEL.parent / "pi05_base_gemma_t832",
+    )).expanduser()
+    if not (TRAJ_BF16.exists() and (directory / "config.json").exists()):
+        pytest.skip("needs an exported ANE Gemma program and scripts/dump_trajectory.py output")
+    pytest.importorskip("coremltools")
+    b16 = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
+    package = Path(os.environ.get("OPENPI_MAC_ANE_MODEL", DEFAULT_MODEL)).expanduser()
+    vision = package if package.exists() else None
+    policy = Policy(b16, cfg=PolicyConfig(ane_gemma=directory, ane_model=vision, ane_cameras=1 if vision else None))
+    results = {name: [] for name in ("ane_gpu", "gpu_fp32", "ane_fp32", "torch_fp32")}
+    if vision:
+        results.update({"combined_gpu": [], "combined_fp32": []})
+    samples = _seeds(np.load(TRAJ_BF16))
+    assert len(samples) >= 16
+    for ref in samples:
+        prefix = prefix_from_ref(ref, dense=True)
+        state, noise = mx.array(ref["state"]), mx.array(ref["noise"])
+        pixels = mx.concatenate(prefix.images, axis=0)
+        n_img = len(prefix.images) * b16.cfg.vision.num_patches
+        valid = n_img + prefix.tokens.shape[1]
+        pad = policy._gemma.tokens - valid
+        assert pad >= 0
+        tokens = mx.pad(prefix.tokens, [(0, 0), (0, pad)])
+        key_mask = (mx.arange(policy._gemma.tokens) < valid)[None]
+        length = mx.array([valid], dtype=mx.int32)
+        truth = np.array(model_fp32.sample_actions(prefix, state, noise, dense=True))
+        plain = policy._prefill(pixels, tokens, key_mask)
+        mixed = policy._prefill_selected(policy._vision(pixels), policy._language(tokens), key_mask)
+        gpu = np.array(policy._denoise(plain, key_mask, length, state, noise))
+        ane = np.array(policy._denoise(mixed, key_mask, length, state, noise))
+        for label, a, b in (("ane_gpu", ane, gpu), ("gpu_fp32", gpu, truth),
+                            ("ane_fp32", ane, truth), ("torch_fp32", ref["actions"], truth)):
+            results[label].append(metrics(a, b))
+        if vision:
+            pending = policy._ane.submit(np.array(pixels), 1)
+            mixed = policy._prefill_pending(pending, tokens, key_mask)
+            actions = np.array(policy._denoise(mixed, key_mask, length, state, noise))
+            results["combined_gpu"].append(metrics(actions, gpu))
+            results["combined_fp32"].append(metrics(actions, truth))
+    means = {name: {k: float(np.mean([r[k] for r in rows])) for k in ("rel_rms", "cos")}
+             for name, rows in results.items()}
+    print(json.dumps(means, indent=2))
+    checks = [("ane_gpu", "gpu_fp32"), ("ane_fp32", "torch_fp32")]
+    if vision:
+        checks.extend((("combined_gpu", "gpu_fp32"), ("combined_fp32", "torch_fp32")))
+    for pair, reference in checks:
+        assert means[pair]["rel_rms"] <= 1.25 * means[reference]["rel_rms"]
+        assert means[pair]["cos"] >= means[reference]["cos"] - 1e-4

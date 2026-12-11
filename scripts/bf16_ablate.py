@@ -40,7 +40,7 @@ def ada_apply(self, x, mod):
     scale, shift, gate = mx.split(mod, 3, axis=-1)
     normed = mx.fast.rms_norm(x.astype(F32), None, self.eps)
     out = normed * (1.0 + scale) + shift
-    out_dtype = BF16 if x.dtype == F32 else x.dtype  # an fp32 residual still feeds bf16 matmuls
+    out_dtype = BF16 if "residual_fp32" in FLAGS else x.dtype
     if "final_fp32" in FLAGS and getattr(self, "is_final", False):
         out_dtype = F32
     gate_dtype = F32 if FLAGS & {"gate_fp32", "residual_fp32", "gate_fp32_round"} else x.dtype
@@ -49,7 +49,7 @@ def ada_apply(self, x, mod):
 
 def rms_norm(self, x, cond=None):
     out = mx.fast.rms_norm(x.astype(F32), 1.0 + self.weight, self.eps)
-    return out.astype(BF16 if x.dtype == F32 else x.dtype), None
+    return out.astype(BF16 if "residual_fp32" in FLAGS else x.dtype), None
 
 
 def gated_residual(x, y, gate):
@@ -112,6 +112,18 @@ def siglip_attn(self, x):
     return self.out_proj(o.transpose(0, 2, 1, 3).reshape(b, n, -1))
 
 
+def siglip_vision(self, pixels):
+    if "vision_residual_fp32" not in FLAGS:
+        return _original_vision(self, pixels)
+    x = self.embeddings(pixels)
+    for layer in self.layers:
+        x = x + layer.self_attn(layer.layer_norm1(x).astype(self.dtype)).astype(F32)
+        x = x + layer.mlp(layer.layer_norm2(x).astype(self.dtype)).astype(F32)
+    return self.projector(self.post_layernorm(x).astype(self.dtype))
+
+
+_original_vision = S.SiglipVision.__call__
+S.SiglipVision.__call__ = siglip_vision
 L.AdaRMSNorm.apply = ada_apply
 L.RMSNorm.__call__ = rms_norm
 G.gated_residual = gated_residual
@@ -199,6 +211,8 @@ def main() -> None:
         # single roundings, VLM side
         "exact sqrt(width) language scale": dict(exact_scale=True),
         "SigLIP gelu fp32": dict(vision_flags={"gelu_fp32"}),
+        "SigLIP residual fp32": dict(vision_flags={"vision_residual_fp32"}),
+        "SigLIP residual fp32 with gelu fp32": dict(vision_flags={"vision_residual_fp32", "gelu_fp32"}),
         "SigLIP gelu erf (fp32)": dict(vision_flags={"gelu_erf"}),
         "SigLIP attention fp32": dict(vision_flags={"attn_fp32"}),
         "SigLIP attention eager (openpi order)": dict(vision_flags={"attn_eager"}),
@@ -232,6 +246,7 @@ def main() -> None:
             "actions_rel_rms_median": round(float(np.median(a)), 5),
             "actions_rel_rms_max": round(float(a.max()), 5),
             "actions_cos_min": round(float(min(p[2] for p in per)), 6),
+            "actions_cos_mean": round(float(np.mean([p[2] for p in per])), 7),
             "seed0": [round(per[0][0], 5), round(per[0][1], 5), round(per[0][2], 6)],
             "x_err_mean_per_step": [round(float(np.mean([p[3][i] for p in per])), 4) for i in range(args.steps)],
             "per_seed": [round(float(x), 4) for x in a],

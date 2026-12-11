@@ -46,11 +46,14 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
         quantize(model, bits=int(bits), scope=scope)
     if args.kn:
         kn_layout(model, parts=tuple(args.kn.split("+")))
+    ane_model = args.ane_model if args.vision == "ane" else None
     return Policy(model, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
         discrete_state_input=discrete_state_input,
         expert_attention=args.expert_attention, siglip_pad_heads=args.siglip_pad_heads,
+        siglip_gelu_fp32=args.siglip_gelu_fp32,
         fused_vlm_norm=args.fused_vlm_norm, fused_expert_residual=args.fused_expert_residual, evaluation=args.evaluation,
+        ane_model=ane_model, ane_cameras=args.ane_cameras, ane_gemma=args.ane_gemma,
     ))
 
 
@@ -61,14 +64,35 @@ def bench_mlx(args) -> tuple[str, dict]:
     images, state, noise = fixed_inputs(cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
     splits: dict[str, list[float]] = {}
 
+    pending = None
+    submitted = 0.0
+    latencies = []
+
     def run():
-        pol(images, PROMPT, state, noise)
+        nonlocal pending, submitted
+        if args.pipeline:
+            if pending is None:
+                submitted = time.perf_counter()
+                pending = pol.submit_vision(images)
+            current, started = pending, submitted
+            submitted = time.perf_counter()
+            pending = pol.submit_vision(images)
+            pol(current, PROMPT, state, noise)
+            latencies.append((time.perf_counter() - started) * 1e3)
+        else:
+            pol(images, PROMPT, state, noise)
         for k, value in pol.last_timing.items():
             splits.setdefault(k, []).append(value)
 
     mx.reset_peak_memory()
     res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
     timed = slice(args.warmup, None)
+    if pending is not None:
+        pending.result.result()
+        res["latency_median_ms"] = round(statistics.median(latencies[timed]), 2)
+        res["latency_p90_ms"] = round(harness.pct(latencies[timed], 90), 2)
+    res["chunks_per_s"] = round(1000 / res["mean_ms"], 3)
+
     for k, v in splits.items():
         res[k.replace("_ms", "_median_ms")] = round(statistics.median(v[timed]), 2)
     res["peak_mem_gb"] = round(mx.get_peak_memory() / 1e9, 2)
@@ -82,6 +106,13 @@ def bench_mlx(args) -> tuple[str, dict]:
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
     ) + (f"_kn{args.kn.replace('+', '')}" if args.kn else "")
+    if args.vision == "ane":
+        name += f"_ane{args.ane_cameras or 'all'}" + ("_pipeline" if args.pipeline else "")
+        res.update({"vision": "ane", "ane_cameras": args.ane_cameras, "ane_model": str(args.ane_model),
+                    "pipeline": args.pipeline})
+    if args.ane_gemma:
+        name += "_gemma-ane"
+        res["ane_gemma"] = str(args.ane_gemma)
     return name, res
 
 
@@ -138,9 +169,16 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--expert-attention", choices=["plain", "packed"], default="plain",
                     help="pack expert heads that share one K/V head and mask into one query matrix")
     ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
+    ap.add_argument("--siglip-gelu-fp32", action="store_true", help="evaluate SigLIP's GELU in float32")
     ap.add_argument("--fused-vlm-norm", action="store_true")
     ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
     ap.add_argument("--evaluation", choices=["separate", "overlap"], default="separate")
+    from openpi_mac.ane.export import DEFAULT_MODEL
+
+    ap.add_argument("--vision", choices=["mlx", "ane"], default="mlx")
+    ap.add_argument("--ane-model", type=Path, default=DEFAULT_MODEL)
+    ap.add_argument("--ane-cameras", type=int, help="number of cameras to offload (default: all)")
+    ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
 
 
 def main():
@@ -157,12 +195,17 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--idle-before", type=float, default=0, help="seconds to stay idle first (cold run)")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--pipeline", action="store_true", help="submit the next observation's ANE frames one chunk ahead")
     ap.add_argument("--out", type=Path, help="JSONL output path (default: results/bench.jsonl)")
     args = ap.parse_args()
     if args.horizon is not None and args.horizon < 1:
         ap.error("--horizon must be positive")
     if args.target != "mlx" and args.discrete_state_input is not None:
         ap.error("--discrete-state-input is only supported for MLX")
+    if args.pipeline and (args.target != "mlx" or args.vision != "ane"):
+        ap.error("--pipeline requires the MLX policy with --vision ane")
+    if args.ane_cameras is not None and (args.vision != "ane" or args.ane_cameras < 1):
+        ap.error("--ane-cameras requires --vision ane and a positive count")
     if args.idle_before:
         time.sleep(args.idle_before)
     before = harness.system_snapshot()

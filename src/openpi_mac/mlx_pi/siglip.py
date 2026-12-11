@@ -38,8 +38,13 @@ class SiglipMLP(nn.Module):
         self.fc1 = nn.Linear(cfg.width, cfg.mlp_dim)
         self.fc2 = nn.Linear(cfg.mlp_dim, cfg.width)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        return self.fc2(nn.gelu_approx(self.fc1(x)))
+    def __call__(self, x: mx.array, *, gelu_fp32: bool = False) -> mx.array:
+        h = self.fc1(x)
+        if gelu_fp32:
+            # Evaluate GELU in float32 and round once: less bf16 error against fp32, but no longer the
+            # activation-dtype GELU that openpi computes (and that the LIBERO results were measured with).
+            return self.fc2(nn.gelu_approx(h.astype(mx.float32)).astype(h.dtype))
+        return self.fc2(nn.gelu_approx(h))
 
 
 class SiglipLayer(nn.Module):
@@ -50,9 +55,9 @@ class SiglipLayer(nn.Module):
         self.layer_norm2 = nn.LayerNorm(cfg.width, eps=cfg.eps)
         self.mlp = SiglipMLP(cfg)
 
-    def __call__(self, x: mx.array, *, pad_heads: bool = False) -> mx.array:
+    def __call__(self, x: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = False) -> mx.array:
         x = x + self.self_attn(self.layer_norm1(x), pad_heads=pad_heads)
-        return x + self.mlp(self.layer_norm2(x))
+        return x + self.mlp(self.layer_norm2(x), gelu_fp32=gelu_fp32)
 
 
 class SiglipEmbeddings(nn.Module):
@@ -78,11 +83,11 @@ class SiglipVision(nn.Module):
         self.checkpoint = False
         self.dtype = mx.bfloat16  # compute dtype for the encoder; set by Pi0
 
-    def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False) -> mx.array:
+    def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = False) -> mx.array:
         """pixels in [-1, 1], [N, 224, 224, 3] -> [N, 256, out_width] (no 1/sqrt(d) scaling, as openpi)."""
         x = self.embeddings(pixels_nhwc)
         x = x.astype(self.dtype)
         for layer in self.layers:
-            x = mx.checkpoint(layer)(x) if self.checkpoint else layer(x, pad_heads=pad_heads)
+            x = mx.checkpoint(layer)(x) if self.checkpoint else layer(x, pad_heads=pad_heads, gelu_fp32=gelu_fp32)
         x = self.post_layernorm(x)
         return self.projector(x)
