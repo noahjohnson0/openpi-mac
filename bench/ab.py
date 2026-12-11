@@ -1,12 +1,14 @@
 """A/B driver: run several MLX configs (benchmark + fidelity), interleaved over rounds, under the GPU lock.
 
-  python bench/ab.py --rounds 2 base="" fuse-expert="--fuse expert" q8="--fuse expert --quant expert:8"
+  python bench/ab.py --rounds=3 --official --no-fidelity --out=.scratch/bench.jsonl \
+      base="" fuse-expert="--fuse expert" kn="--kn expert"
 
 Interleaving rounds spreads background drift across configs. Prints a summary table.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -28,37 +30,57 @@ def run(cmd: list[str]) -> str:
 
 
 def main():
-    rounds, fid, configs = 1, True, []
-    for a in sys.argv[1:]:
-        if a.startswith("--rounds"):
-            rounds = int(a.split("=")[1])
-        elif a == "--no-fidelity":
-            fid = False
-        else:
-            name, _, flags = a.partition("=")
-            configs.append((name, shlex.split(flags)))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rounds", type=int, default=1)
+    ap.add_argument("--no-fidelity", action="store_true")
+    ap.add_argument("--official", action="store_true", help="retry contended runs until each round is official")
+    ap.add_argument("--idle-before", type=float, default=3, help="seconds before each official run's system snapshot")
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("configs", nargs="+", metavar="NAME=FLAGS")
+    args = ap.parse_args()
+    configs = []
+    for config in args.configs:
+        name, sep, flags = config.partition("=")
+        if not sep or not name or any(name == n for n, _ in configs):
+            ap.error(f"expected a unique NAME=FLAGS, got {config!r}")
+        configs.append((name, shlex.split(flags)))
+    if args.rounds < 1:
+        ap.error("--rounds must be positive")
+    common = ["--out", str(args.out)] if args.out else []
+    if args.official:
+        common.extend(["--idle-before", str(args.idle_before)])
     bench: dict[str, list[dict]] = {n: [] for n, _ in configs}
-    for r in range(rounds):
-        for name, flags in configs:
-            out = run([str(HERE / "run.py"), "mlx", *flags, "--tag", f"ab-{name}"])
-            rec = next(json.loads(l) for l in out.splitlines() if l.startswith("{"))
-            bench[name].append(rec)
-            print(f"[round {r}] {name:22s} {rec['median_ms']:6.1f} ms  ({rec['label']})", flush=True)
+    for r in range(args.rounds):
+        offset = r % len(configs)
+        pending = configs[offset:] + configs[:offset]
+        while pending:
+            name, flags = pending.pop(0)
+            out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}"])
+            rec = next(json.loads(line) for line in out.splitlines() if line.startswith("{"))
+            print(f"[round {r + 1}] {name:22s} {rec['median_ms']:6.2f} ms  ({rec['label']})", flush=True)
+            if args.official and rec["label"] != "official":
+                print(out.splitlines()[-1], flush=True)
+                pending.append((name, flags))
+            else:
+                bench[name].append(rec)
     fidelity = {}
-    if fid:
+    if not args.no_fidelity:
         for name, flags in configs:
             out = run([str(HERE / "fidelity.py"), "check", "--name", name, *flags])
             fidelity[name] = json.loads(out[out.index("{"):])
-    print(f"\n{'config':22s} {'median':>7s} {'p90':>7s} {'prefill':>8s} {'denoise':>8s}  {'cos_min/base':>12s} {'maxabs/base':>11s} {'cos_min/fp32':>12s} {'maxabs/fp32':>11s}")
+    print(f"\n{'config':22s} {'median':>7s} {'range':>17s} {'p90':>7s} {'prefill':>8s} {'denoise':>8s}  "
+          f"{'cos_min/base':>12s} {'maxabs/base':>11s} {'cos_min/fp32':>12s} {'maxabs/fp32':>11s}")
     for name, _ in configs:
         rs = bench[name]
-        med = statistics.median(r["median_ms"] for r in rs)
+        medians = [r["median_ms"] for r in rs]
+        med = statistics.median(medians)
+        spread = f"{min(medians):.2f}–{max(medians):.2f}"
         p90 = statistics.median(r["p90_ms"] for r in rs)
         pre = statistics.median(r["prefill_median_ms"] for r in rs)
         den = statistics.median(r["denoise_median_ms"] for r in rs)
         f = fidelity.get(name, {})
         b, t = f.get("vs_baseline", {}), f.get("vs_torch_fp32", {})
-        print(f"{name:22s} {med:7.1f} {p90:7.1f} {pre:8.1f} {den:8.1f}  {b.get('cos_min', float('nan')):12.6f} "
+        print(f"{name:22s} {med:7.2f} {spread:>17s} {p90:7.2f} {pre:8.2f} {den:8.2f}  {b.get('cos_min', float('nan')):12.6f} "
               f"{b.get('max_abs', float('nan')):11.4f} {t.get('cos_min', float('nan')):12.6f} {t.get('max_abs', float('nan')):11.4f}")
 
 
