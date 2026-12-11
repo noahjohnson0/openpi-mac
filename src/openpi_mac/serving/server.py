@@ -25,8 +25,8 @@ log = logging.getLogger("openpi_mac.serve")
 
 
 class PolicyServer:
-    def __init__(self, policy, host: str = "0.0.0.0", port: int = 8000):
-        self.policy, self.host, self.port = policy, host, port
+    def __init__(self, policy, host: str = "0.0.0.0", port: int = 8000, log_timing: bool = False):
+        self.policy, self.host, self.port, self.log_timing = policy, host, port, log_timing
 
     async def _handler(self, ws):
         import websockets
@@ -45,6 +45,8 @@ class PolicyServer:
                 if prev_total is not None:
                     action["server_timing"]["prev_total_ms"] = prev_total * 1000
                 await ws.send(packer.pack(action))
+                if self.log_timing:
+                    log.info(" ".join(f"{k}={v:.2f}" for k, v in action["policy_timing"].items()))
                 prev_total = time.monotonic() - start
             except websockets.ConnectionClosed:
                 log.info("connection from %s closed", ws.remote_address)
@@ -83,11 +85,12 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--log-timing", action="store_true", help="log policy timing for every request")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     policy = load_served_policy(args.config, args.checkpoint, args.norm_stats, num_steps=args.steps,
                                 dtype=args.dtype, seed=args.seed, quant=args.quant)
-    asyncio.run(PolicyServer(policy, args.host, args.port).serve())
+    asyncio.run(PolicyServer(policy, args.host, args.port, args.log_timing).serve())
 
 
 if __name__ == "__main__":

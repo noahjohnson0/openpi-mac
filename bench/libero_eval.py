@@ -1,0 +1,145 @@
+"""Closed-loop LIBERO evaluation of pi0.5 served from this Mac.
+
+For each suite it starts `openpi_mac.serving.server` (MLX) and runs openpi's own, unmodified
+LIBERO client (examples/libero/main.py, through mac/scripts/libero_main_mac.py for headless
+rendering on macOS), then parses the client's log into one JSON record per suite in
+results/libero.jsonl with per-task success, latency, versions and the exact commands.
+
+The protocol is openpi's (examples/libero/README.md): 10 tasks per suite, 50 trials per task,
+replan every 5 steps, seed 7. Setup: bash mac/scripts/libero_env.sh
+
+  uv run python bench/libero_eval.py --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 \
+      --norm-stats ~/.cache/openpi-mac/pi05_libero_jax/assets --suites libero_spatial libero_object \
+      libero_goal libero_10 --parallel 4
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+
+MAC = Path(__file__).resolve().parents[1]
+REPO = MAC.parent
+CLIENT_PY = REPO / "examples/libero/.venv/bin/python"
+WRAPPER = MAC / "scripts/libero_main_mac.py"
+SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
+
+
+def _wait_port(port: int, proc: subprocess.Popen, timeout: float = 600) -> None:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited with {proc.returncode}")
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(1)
+    raise TimeoutError(f"server on {port} not up after {timeout}s")
+
+
+def parse_client_log(text: str) -> dict:
+    tasks, cur = [], None
+    for line in text.splitlines():
+        if m := re.search(r"Task: (.+)$", line):
+            cur = m.group(1).strip()
+        elif (m := re.search(r"Current task success rate: ([\d.]+)", line)) and cur:
+            tasks.append({"task": cur, "success_rate": float(m.group(1))})
+    total = re.findall(r"Total success rate: ([\d.]+)", text)
+    episodes = re.findall(r"Total episodes: (\d+)", text)
+    return {"success_rate": float(total[-1]) if total else None,
+            "episodes": int(episodes[-1]) if episodes else None, "tasks": tasks}
+
+
+def parse_server_log(text: str) -> dict:
+    ms = [float(x) for x in re.findall(r"infer_ms=([\d.]+)", text)]
+    if not ms:
+        return {}
+    return {"calls": len(ms), "infer_median_ms": round(statistics.median(ms), 2),
+            "infer_p90_ms": round(harness.pct(ms, 90), 2)}
+
+
+def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
+    log_dir = out_dir / suite
+    log_dir.mkdir(parents=True, exist_ok=True)
+    server_cmd = [sys.executable, "-m", "openpi_mac.serving.server", "--config", args.config,
+                  "--checkpoint", args.checkpoint, "--steps", str(args.steps), "--port", str(port),
+                  "--host", "127.0.0.1", "--seed", str(args.seed), "--log-timing"]
+    if args.norm_stats:
+        server_cmd += ["--norm-stats", args.norm_stats]
+    if args.quant:
+        server_cmd += ["--quant", args.quant]
+    client_cmd = [str(CLIENT_PY), str(WRAPPER), "--args.host", "127.0.0.1", "--args.port", str(port),
+                  "--args.task-suite-name", suite, "--args.num-trials-per-task", str(args.trials),
+                  "--args.video-out-path", str(log_dir / "videos")]
+    env = dict(os.environ)
+    if args.max_tasks:
+        env["LIBERO_MAX_TASKS"] = str(args.max_tasks)
+    t0 = time.time()
+    with open(log_dir / "server.log", "w") as slog:
+        server = subprocess.Popen(server_cmd, stdout=slog, stderr=subprocess.STDOUT, cwd=MAC)
+        try:
+            _wait_port(port, server)
+            with open(log_dir / "client.log", "w") as clog:
+                rc = subprocess.run(client_cmd, stdout=clog, stderr=subprocess.STDOUT, cwd=REPO, env=env).returncode
+        finally:
+            server.terminate()
+            server.wait(30)
+    res = parse_client_log((log_dir / "client.log").read_text())
+    res.update({"suite": suite, "client_rc": rc, "wall_s": round(time.time() - t0, 1),
+                "latency": parse_server_log((log_dir / "server.log").read_text()),
+                "server_cmd": " ".join(server_cmd), "client_cmd": " ".join(client_cmd), "logs": str(log_dir)})
+    print(json.dumps({k: res[k] for k in ("suite", "success_rate", "episodes", "wall_s", "client_rc")}), flush=True)
+    return res
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default="pi05_libero")
+    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--norm-stats", default=None)
+    ap.add_argument("--suites", nargs="+", default=list(SUITES))
+    ap.add_argument("--trials", type=int, default=50)
+    ap.add_argument("--max-tasks", type=int, default=0, help="first N tasks per suite only (smoke test)")
+    ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--quant", default=None)
+    ap.add_argument("--seed", type=int, default=0, help="server noise seed")
+    ap.add_argument("--parallel", type=int, default=1, help="suites run at once, one server each")
+    ap.add_argument("--port", type=int, default=8100)
+    ap.add_argument("--out", default=str(MAC / "runs/libero"))
+    ap.add_argument("--tag", default="")
+    args = ap.parse_args()
+
+    out_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
+    before = harness.system_snapshot()
+    with cf.ThreadPoolExecutor(args.parallel) as ex:
+        futs = [ex.submit(run_suite, s, args.port + i, args, out_dir) for i, s in enumerate(args.suites)]
+        results = [f.result() for f in futs]
+    env = harness.environment()
+    rec_path = harness.RESULTS / "libero.jsonl"
+    with open(rec_path, "a") as f:
+        for r in results:
+            rec = {"name": f"libero_{r['suite']}" + (f"_{args.tag}" if args.tag else ""), "result": r,
+                   "protocol": {"trials_per_task": args.trials, "max_tasks": args.max_tasks or None,
+                                "num_steps": args.steps, "quant": args.quant, "parallel": args.parallel,
+                                "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
+                   "env": env, "system_before": before}
+            f.write(json.dumps(rec) + "\n")
+    rates = [r["success_rate"] for r in results if r["success_rate"] is not None]
+    if rates:
+        print(f"mean success over {len(rates)} suites: {100 * statistics.fmean(rates):.2f}%")
+
+
+if __name__ == "__main__":
+    main()
