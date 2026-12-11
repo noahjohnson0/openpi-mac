@@ -41,7 +41,8 @@ per suite, replanning every 5 steps, seed 7, 10 flow-matching steps in bf16. 2,0
 | LIBERO-10 | 456 / 500 | 91.2% | 88.4 – 93.4 | 92.4% |
 | mean | | 96.75% | | 96.85% |
 
-The results are consistent with PI's numbers; every published value lies inside our interval. Records:
+The results are consistent with PI's numbers; every published value lies inside our interval. This run used
+SigLIP's GELU in bf16 (`--siglip-bf16-gelu` today; the default is now float32, see below). Records:
 `results/libero.jsonl`. The client waits for each action chunk, so latency does not affect these results.
 
 To reproduce: `bash scripts/libero_env.sh` (LIBERO client environment for macOS arm64), convert the checkpoint with
@@ -75,6 +76,14 @@ normalized pixels and prompt embeddings.
 Their actions agree to cosine 0.99998 (horizon 10). FlashRT also has an INT8 configuration (104.5 ms prepared on an
 M5 Pro in its own report), not compared here. openpi's own PyTorch model takes 698 ms on an M4 Max through MPS and
 123.4 ms on an RTX 4070 SUPER with `torch.compile` (`results/bench_cuda_4070s.jsonl`).
+
+### Neural Engine (M4 Max)
+
+On M4-generation chips the GPU has no matrix units, so the Neural Engine is worth a share of the work. With one
+camera's SigLIP and part of Gemma's MLP channels on the Neural Engine, running concurrently with the GPU, median
+latency on an M4 Max fell from 498.5 ms to 422.3 ms (3 cameras, 10 steps, official runs); encoding the next
+observation on the Neural Engine one chunk ahead raises sustained throughput from 2.2 to 2.8 chunks/s. Design,
+per-engine measurements, accuracy and reproduction: [docs/ANE.md](docs/ANE.md). Requires `uv sync --extra ane`.
 
 ## Running it
 
