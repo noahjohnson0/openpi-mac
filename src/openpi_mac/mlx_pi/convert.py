@@ -81,8 +81,14 @@ def _resolve(path: str | Path) -> Path:
     return p / "model.safetensors" if p.is_dir() else p
 
 
-def load_pretrained(path: str | Path, cfg: Pi0Config | None = None, dtype: str = "bfloat16") -> Pi0:
-    """Load from an MLX-converted dir (config.json + model.safetensors) or a PyTorch-format file."""
+def load_pretrained(
+    path: str | Path, cfg: Pi0Config | None = None, dtype: str = "bfloat16", action_horizon: int | None = None
+) -> Pi0:
+    """Load from an MLX-converted dir (config.json + model.safetensors) or a PyTorch-format file.
+
+    action_horizon: number of action tokens to denoise (openpi: 50 for the base models, 10 for
+    pi05_libero, 15 for pi05_droid). It changes no weights: action tokens only get RoPE positions.
+    """
     t0 = time.perf_counter()
     file = _resolve(path)
     cfg_file = file.parent / "openpi_mac_config.json"
@@ -93,6 +99,8 @@ def load_pretrained(path: str | Path, cfg: Pi0Config | None = None, dtype: str =
             cfg = (pi05_config if meta["pi05"] else pi0_config)(dtype=meta.get("dtype", dtype))
         else:
             cfg = (pi05_config if detect_pi05(raw) else pi0_config)(dtype=dtype)
+    if action_horizon is not None:
+        cfg = dataclasses.replace(cfg, action_horizon=action_horizon)
     tensors = raw if cfg_file.exists() else convert_tensors(raw, _DTYPES[cfg.dtype])
     model = Pi0(cfg)
     model.load_weights(list(tensors.items()), strict=True)

@@ -4,16 +4,24 @@ version = "0.1.0"
 description = "Apple Silicon (MPS + MLX) runtime for openpi pi0.5"
 requires-python = ">=3.11,<3.13"
 dependencies = [
+    "mlx>=0.29",
+    "numpy>=1.26",
+    "pillow>=11.0",
+    "sentencepiece>=0.2.0",
+    "msgpack>=1.0.5",
+    "websockets>=14.0",
+]
+
+[project.optional-dependencies]
+# openpi's PyTorch model on MPS, the fp32 reference dumps and the parity tests.
+torch = [
     "torch>=2.8",
     "transformers==4.53.2",
     "safetensors>=0.4",
-    "sentencepiece>=0.2.0",
-    "numpy>=1.26",
-    "pillow>=11.0",
     "peft>=0.13",
-    "pyarrow>=17",
-    "mlx>=0.29",
 ]
+# bench/fidelity.py (LIBERO parquet frames).
+bench = ["pyarrow>=17"]
 
 [build-system]
 requires = ["hatchling"]

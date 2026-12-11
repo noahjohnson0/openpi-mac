@@ -86,6 +86,10 @@ class PolicyConfig:
     # Pad prompt tokens up to a multiple of this (masked) so compiled graphs see few shapes;
     # pi0.5 prompts change length with the discretized state. 0 = trim exactly (no mask).
     token_bucket: int = 32
+    # pi0.5 puts the discretized state in the prompt ("Task: ..., State: ...;\nAction: ").
+    # openpi's pi05_libero is trained with discrete_state_input=False: prompt only, state unused.
+    # None = the openpi default for the model (True for pi0.5).
+    discrete_state_input: bool | None = None
 
 
 class Policy:
@@ -134,7 +138,8 @@ class Policy:
         padded = np.zeros(self.model.cfg.action_dim, dtype=np.float32)
         padded[: len(state)] = state
         # openpi tokenizes the *unpadded* state (TokenizePrompt runs before PadStatesAndActions).
-        tokens, mask = self.tok.tokenize(prompt, state if self.model.cfg.pi05 else None)
+        state_in_prompt = self.model.cfg.pi05 if self.cfg.discrete_state_input is None else self.cfg.discrete_state_input
+        tokens, mask = self.tok.tokenize(prompt, state if state_in_prompt else None)
         tokens = tokens[mask.astype(bool)].astype(np.int32)
         n_tok = len(tokens)
         b = self.cfg.token_bucket
