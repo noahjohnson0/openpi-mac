@@ -146,9 +146,8 @@ Pipeline prefill includes any time still spent waiting for the ANE when the GPU 
 
 ## Numerical fidelity
 
-These measurements were made with SigLIP's GELU evaluated in float32 on the GPU, now the opt-in
-`PolicyConfig(siglip_gelu_fp32=True)` (`bench/run.py --siglip-gelu-fp32`); the default keeps openpi's
-activation-dtype GELU, which the LIBERO results used.
+SigLIP's GELU is evaluated in float32 and rounded once (the default, `PolicyConfig.siglip_gelu_fp32`);
+`bench/run.py --siglip-bf16-gelu` selects the bf16 GELU used for the published LIBERO run.
 
 The 16-trajectory comparison uses MLX fp32 actions as the reference. The existing threshold
 allows mean relative RMS up to 1.25 times the PyTorch MPS bf16 error, and mean cosine at most

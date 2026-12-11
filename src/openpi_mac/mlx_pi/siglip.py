@@ -38,11 +38,12 @@ class SiglipMLP(nn.Module):
         self.fc1 = nn.Linear(cfg.width, cfg.mlp_dim)
         self.fc2 = nn.Linear(cfg.mlp_dim, cfg.width)
 
-    def __call__(self, x: mx.array, *, gelu_fp32: bool = False) -> mx.array:
+    def __call__(self, x: mx.array, *, gelu_fp32: bool = True) -> mx.array:
         h = self.fc1(x)
         if gelu_fp32:
-            # Evaluate GELU in float32 and round once: less bf16 error against fp32, but no longer the
-            # activation-dtype GELU that openpi computes (and that the LIBERO results were measured with).
+            # GELU in float32, rounded once to the activation dtype, as PyTorch evaluates elementwise ops on
+            # bf16 tensors. In bf16 MLX's tanh-approximate GELU adds error: on an M4 Max the bf16 policy
+            # missed the parity gate (mean rel RMS vs fp32 0.0368 against PyTorch MPS bf16's 0.0269).
             return self.fc2(nn.gelu_approx(h.astype(mx.float32)).astype(h.dtype))
         return self.fc2(nn.gelu_approx(h))
 
@@ -55,7 +56,7 @@ class SiglipLayer(nn.Module):
         self.layer_norm2 = nn.LayerNorm(cfg.width, eps=cfg.eps)
         self.mlp = SiglipMLP(cfg)
 
-    def __call__(self, x: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = False) -> mx.array:
+    def __call__(self, x: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True) -> mx.array:
         x = x + self.self_attn(self.layer_norm1(x), pad_heads=pad_heads)
         return x + self.mlp(self.layer_norm2(x), gelu_fp32=gelu_fp32)
 
@@ -83,7 +84,7 @@ class SiglipVision(nn.Module):
         self.checkpoint = False
         self.dtype = mx.bfloat16  # compute dtype for the encoder; set by Pi0
 
-    def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = False) -> mx.array:
+    def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True) -> mx.array:
         """pixels in [-1, 1], [N, 224, 224, 3] -> [N, 256, out_width] (no 1/sqrt(d) scaling, as openpi)."""
         x = self.embeddings(pixels_nhwc)
         x = x.astype(self.dtype)

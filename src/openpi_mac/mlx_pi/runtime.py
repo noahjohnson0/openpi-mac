@@ -129,7 +129,8 @@ class PolicyConfig:
     discrete_state_input: bool | None = None
     expert_attention: Literal["plain", "packed"] = "plain"
     siglip_pad_heads: bool = False
-    siglip_gelu_fp32: bool = False  # float32 GELU in SigLIP (closer to fp32; not openpi's numerics)
+    # SigLIP GELU in float32 (as PyTorch computes it). False = bf16 GELU, used for the published LIBERO run.
+    siglip_gelu_fp32: bool = True
     fused_vlm_norm: bool = False
     fused_expert_residual: bool = False
     evaluation: Literal["separate", "overlap"] = "separate"
