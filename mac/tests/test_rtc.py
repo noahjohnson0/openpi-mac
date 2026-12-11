@@ -15,7 +15,7 @@ from test_serving import _libero_obs
 from test_serving import _served
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import libero_realtime  # noqa: E402
+import libero_realtime
 
 
 def test_paper_mask_and_clipped_scale():

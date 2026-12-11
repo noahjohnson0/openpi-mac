@@ -14,6 +14,7 @@ Environment defaults set here (an existing value wins):
 Optional:
   LIBERO_MAX_TASKS=N   evaluate only the first N tasks of the suite (smoke tests);
                        unset = the full suite, as upstream.
+  LIBERO_ACTION_TRACE=1   log a SHA-256 of the applied actions for parity checks.
 
 At exit it logs a timing summary: env.step calls and seconds (MuJoCo physics plus camera
 rendering), policy calls and seconds (round trip to the policy server), and wall time.
@@ -29,6 +30,7 @@ import logging
 import os
 import pathlib
 import runpy
+import struct
 import sys
 import time
 import types
@@ -44,7 +46,7 @@ def configure_headless():
         os.environ.setdefault("IMAGEIO_FFMPEG_EXE", str(VENV / "bin" / "ffmpeg"))
 
     if sys.platform == "darwin" and os.environ["MUJOCO_GL"] == "cgl":
-        import mujoco.cgl
+        import mujoco.cgl  # noqa: PLC0415
 
         shim = types.ModuleType("mujoco.glfw")
         shim.GLContext = mujoco.cgl.GLContext
@@ -53,9 +55,9 @@ def configure_headless():
 
 def main():
     configure_headless()
-    from libero.libero import benchmark
-    from libero.libero.envs import OffScreenRenderEnv
-    from openpi_client import websocket_client_policy
+    from libero.libero import benchmark  # noqa: PLC0415
+    from libero.libero.envs import OffScreenRenderEnv  # noqa: PLC0415
+    from openpi_client import websocket_client_policy  # noqa: PLC0415
 
     max_tasks = os.environ.get("LIBERO_MAX_TASKS")
     if max_tasks:
@@ -114,8 +116,6 @@ def main():
 
 
 def action_bytes(action):
-    import struct
-
     return struct.pack("<7d", *action)
 
 

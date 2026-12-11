@@ -13,15 +13,19 @@ import sys
 import time
 
 import harness
-from libero_eval import CLIENT_PY, MAC, REPO, WRAPPER, _wait_port
+from libero_eval import CLIENT_PY
+from libero_eval import MAC
+from libero_eval import REPO
+from libero_eval import WRAPPER
+from libero_eval import _wait_port
+import numpy as np
+from openpi_mac.sample import fixed_inputs
+from openpi_mac.serving.policy import load_served_policy
 
 SUITES = ("libero_10", "libero_spatial")
 
 
 def time_policy(args):
-    from openpi_mac.sample import fixed_inputs
-    from openpi_mac.serving.policy import load_served_policy
-
     policy = load_served_policy("pi05_libero", args.checkpoint, args.norm_stats, seed=0)
     images, state, noise = fixed_inputs(cams=2, action_horizon=10)
     obs = {"observation/image": images["base_0_rgb"], "observation/wrist_image": images["left_wrist_0_rgb"],
@@ -34,8 +38,6 @@ def time_policy(args):
         for name in order:
             out = policy.infer(obs if name == "plain" else guided, noise=noise)
             if name == "rtc":
-                import numpy as np
-
                 np.testing.assert_array_equal(out["actions"][:2], prior[:2])
                 if not np.isfinite(out["actions"]).all():
                     raise ValueError("nonfinite guided action")
@@ -79,7 +81,7 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
             _wait_port(port, server)
             with (directory / "client.log").open("w") as clog:
                 result["returncode"] = subprocess.run(
-                    cmd, stdout=clog, stderr=subprocess.STDOUT, cwd=REPO, env=client_env, timeout=3600
+                    cmd, check=False, stdout=clog, stderr=subprocess.STDOUT, cwd=REPO, env=client_env, timeout=3600
                 ).returncode
         except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
             result["error"] = str(exc)
@@ -114,6 +116,7 @@ def check_parity(args, suite):
     )
     (args.out / f"{suite}-parity.json").write_text(json.dumps(check, indent=2) + "\n")
     print(json.dumps(check), flush=True)
+    return check["match"]
 
 
 def main():
@@ -134,9 +137,8 @@ def main():
         return
     (args.out / "environment.json").write_text(json.dumps(harness.environment(), indent=2) + "\n")
     if args.phase == "parity":
-        for suite in args.suites:
-            check_parity(args, suite)
-        return
+        matches = [check_parity(args, suite) for suite in args.suites]
+        raise SystemExit(0 if all(matches) else 1)
     if args.phase == "smoke":
         args.max_tasks, args.trials = 1, 1
         conditions = [("rtc", 2)]

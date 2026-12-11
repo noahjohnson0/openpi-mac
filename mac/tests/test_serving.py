@@ -156,13 +156,18 @@ def test_server_speaks_openpi_protocol():
                 meta = wire.unpackb(await ws.recv())
                 await ws.send(wire.packb(_libero_obs()))
                 reply = wire.unpackb(await ws.recv())
-        return meta, reply
+                previous = reply["actions"][5:]
+                await ws.send(wire.packb({**_libero_obs(), "rtc": {"previous_actions": previous, "delay": 2}}))
+                guided = wire.unpackb(await ws.recv())
+        return meta, reply, guided
 
-    meta, reply = asyncio.run(run())
+    meta, reply, guided = asyncio.run(run())
     assert meta["config"] == "pi05_libero" and meta["action_horizon"] == 10
+    assert meta["rtc"]
     assert reply["actions"].shape == (10, 7)
     assert {"infer_ms", "prefill_ms", "denoise_ms"} <= set(reply["policy_timing"])
     assert "infer_ms" in reply["server_timing"]
+    np.testing.assert_array_equal(guided["actions"][:2], reply["actions"][5:7])
     del websockets
 
 

@@ -5,7 +5,6 @@ import math
 import mlx.core as mx
 import numpy as np
 
-
 DEFAULT_GUIDANCE_WEIGHT = 5.0  # Appendix A.5
 
 
@@ -25,7 +24,7 @@ def guidance_scale(t: float, beta: float) -> float:
 
 
 def guided_velocity(velocity, x, t, target, weights, scale):
-    """Eqs. (2)–(4) and Alg. 1 with openpi's reversed flow direction.
+    """Eqs. (2), (3) and (4) and Alg. 1 with openpi's reversed flow direction.
 
     The endpoint estimate is x - t*v. The VJP of its negative weighted squared
     error gives J.T @ (weights * (target - endpoint)) in one expert forward and

@@ -2,7 +2,8 @@
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError
 import hashlib
 import json
 import logging
@@ -10,9 +11,10 @@ from pathlib import Path
 import runpy
 import time
 
+from libero_main_mac import MAIN
+from libero_main_mac import action_bytes
+from libero_main_mac import configure_headless
 import numpy as np
-
-from libero_main_mac import MAIN, action_bytes, configure_headless
 
 CONTROL_PERIOD = 0.05
 MAX_STEPS = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520, "libero_90": 400}
@@ -111,15 +113,59 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
             stats["stale_chunks"] += 1
 
 
+def evaluate_episode(env, initial_state, description, infer, executor, args, upstream, image_tools):
+    defaults = upstream["Args"]()
+    env.reset()
+    obs = env.set_init_state(initial_state)
+    stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0}
+    digest = hashlib.sha256()
+    steps = 0
+    done = False
+
+    def observe():
+        images = {}
+        for key, camera in (("image", "agentview_image"), ("wrist_image", "robot0_eye_in_hand_image")):
+            image = np.ascontiguousarray(obs[camera][::-1, ::-1])
+            images["observation/" + key] = image_tools.convert_to_uint8(
+                image_tools.resize_with_pad(image, defaults.resize_size, defaults.resize_size)
+            )
+        state = np.concatenate((
+            obs["robot0_eef_pos"],
+            upstream["_quat2axisangle"](obs["robot0_eef_quat"]),
+            obs["robot0_gripper_qpos"],
+        ))
+        return {**images, "observation/state": state, "prompt": str(description)}
+
+    def step(action):
+        nonlocal obs, steps, done
+        digest.update(action_bytes(action))
+        obs, _, done, _ = env.step(action)
+        steps += 1
+        return done or steps >= defaults.num_steps_wait + MAX_STEPS[args.suite]
+
+    error = None
+    try:
+        for _ in range(defaults.num_steps_wait):
+            step(upstream["LIBERO_DUMMY_ACTION"])
+        rollout(infer, observe, step, executor, strategy=args.strategy, delay=args.delay,
+                replan_steps=args.replan_steps, stats=stats, guidance_weight=args.guidance_weight)
+    except Exception as exc:
+        logging.exception("LIBERO episode failed")
+        error = f"{type(exc).__name__}: {exc}"
+
+    return {"success": bool(done and error is None), "steps": steps, "error": error,
+            "action_sha256": digest.hexdigest(), **stats}
+
+
 def evaluate(args):
     configure_headless()
-    from libero.libero import benchmark
-    from openpi_client import image_tools, websocket_client_policy
+    from libero.libero import benchmark  # noqa: PLC0415
+    from openpi_client import image_tools  # noqa: PLC0415
+    from openpi_client import websocket_client_policy  # noqa: PLC0415
 
     upstream = runpy.run_path(str(MAIN))
-    defaults = upstream["Args"]()
-    suite = benchmark.get_benchmark_dict()[args.suite]()
     np.random.seed(args.seed)
+    suite = benchmark.get_benchmark_dict()[args.suite]()
     client = websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
     if args.strategy == "rtc" and not client.get_server_metadata().get("rtc"):
         raise RuntimeError("server does not advertise RTC support")
@@ -132,52 +178,15 @@ def evaluate(args):
             env, description = upstream["_get_libero_env"](task, upstream["LIBERO_ENV_RESOLUTION"], args.seed)
             try:
                 for idx in range(args.trials):
-                    env.reset()
-                    obs = env.set_init_state(states[idx])
-                    stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0}
-                    digest = hashlib.sha256()
-                    steps = 0
-                    done = False
-
-                    def observe():
-                        images = {}
-                        for key, camera in (("image", "agentview_image"), ("wrist_image", "robot0_eye_in_hand_image")):
-                            image = np.ascontiguousarray(obs[camera][::-1, ::-1])
-                            images["observation/" + key] = image_tools.convert_to_uint8(
-                                image_tools.resize_with_pad(image, defaults.resize_size, defaults.resize_size)
-                            )
-                        state = np.concatenate((
-                            obs["robot0_eef_pos"],
-                            upstream["_quat2axisangle"](obs["robot0_eef_quat"]),
-                            obs["robot0_gripper_qpos"],
-                        ))
-                        return {**images, "observation/state": state, "prompt": str(description)}
-
-                    def step(action):
-                        nonlocal obs, steps, done
-                        digest.update(action_bytes(action))
-                        obs, _, done, _ = env.step(action)
-                        steps += 1
-                        return done or steps >= defaults.num_steps_wait + MAX_STEPS[args.suite]
-
-                    error = None
-                    try:
-                        for _ in range(defaults.num_steps_wait):
-                            step(upstream["LIBERO_DUMMY_ACTION"])
-                        rollout(client.infer, observe, step, executor, strategy=args.strategy, delay=args.delay,
-                                replan_steps=args.replan_steps, stats=stats, guidance_weight=args.guidance_weight)
-                    except Exception as exc:
-                        logging.exception("task %d episode %d failed", task_id, idx)
-                        error = f"{type(exc).__name__}: {exc}"
-
                     row = {"suite": args.suite, "strategy": args.strategy, "delay": args.delay,
-                           "task": task_id, "episode": idx, "success": bool(done and error is None),
-                           "steps": steps, "error": error, "action_sha256": digest.hexdigest(), **stats}
+                           "task": task_id, "episode": idx}
+                    row.update(evaluate_episode(env, states[idx], description, client.infer, executor,
+                                                args, upstream, image_tools))
                     print(json.dumps(row), file=output)
                     logging.info("task=%d episode=%d success=%s steps=%d hold=%d stale=%d",
-                                 task_id, idx, row["success"], steps, stats["hold_steps"], stats["stale_chunks"])
-                    if error is not None:
-                        raise RuntimeError(error)
+                                 task_id, idx, row["success"], row["steps"], row["hold_steps"], row["stale_chunks"])
+                    if row["error"] is not None:
+                        raise RuntimeError(row["error"])
             finally:
                 env.close()
 
