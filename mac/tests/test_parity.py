@@ -1,0 +1,80 @@
+"""Parity of the MLX pi0.5 against the openpi PyTorch reference.
+
+Needs the reference dumps from scripts/dump_reference.py and the pi05_base checkpoint;
+skipped otherwise. Run: uv run pytest tests/test_parity.py -s
+"""
+
+import json
+import os
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+from openpi_mac.config import CHECKPOINT_DIR
+import pytest
+
+PARITY_DIR = Path(os.environ.get("OPENPI_MAC_PARITY", Path.home() / ".cache/openpi-mac/parity"))
+REF_FP32 = PARITY_DIR / "ref_pi05_fp32.npz"
+CKPT = CHECKPOINT_DIR / "model.safetensors"
+
+pytestmark = pytest.mark.skipif(not (CKPT.exists() and REF_FP32.exists()), reason="needs checkpoint + reference dump")
+
+# (metric, tolerance) per activation group. fp32 vs fp32 CPU reference.
+FP32_TOL = {"vision": 2e-4, "prefix": 2e-4, "expert": 2e-4, "velocity": 2e-4, "actions": 2e-4}
+
+
+def _group(name):
+    return name.split("_")[0]
+
+
+@pytest.fixture(scope="module")
+def model_fp32():
+    from openpi_mac.mlx_pi.convert import load_pretrained
+
+    return load_pretrained(CHECKPOINT_DIR, dtype="float32")
+
+
+@pytest.mark.parametrize("dense", [True, False])
+def test_fp32_layerwise(model_fp32, dense):
+    from openpi_mac.mlx_pi.parity import compare
+
+    res = compare(model_fp32, np.load(REF_FP32), dense=dense)
+    print(json.dumps({k: round(v["rel_rms"], 7) for k, v in res.items()}, indent=0))
+    bad = {k: v for k, v in res.items() if v["rel_rms"] > FP32_TOL[_group(k)]}
+    assert not bad, bad
+    assert res["actions"]["max_abs"] < 1e-3
+
+
+TRAJ_BF16 = PARITY_DIR / "traj_pi05_bf16_mps.npz"
+
+
+def _seeds(traj):
+    n = 1 + max(int(k.split("_")[0][1:]) for k in traj.files)
+    return [{k.split("_", 1)[1]: traj[k] for k in traj.files if k.startswith(f"s{i}_")} for i in range(n)]
+
+
+@pytest.mark.skipif(not TRAJ_BF16.exists(), reason="needs scripts/dump_trajectory.py output")
+def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
+    """bf16 MLX and bf16 PyTorch-MPS round differently (openpi applies RoPE in bf16, we in
+    fp32; different GEMM and attention kernels), so neither matches the other: both are scored
+    against the fp32 truth, averaged over many inputs. One input is not enough: on the first
+    sample torch bf16 is 6x closer to fp32 than MLX; over 16 inputs they are about equal."""
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.parity import prefix_from_ref
+
+    samples = _seeds(np.load(TRAJ_BF16))
+    b16 = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
+    ours, torch_err = [], []
+    for ref in samples:
+        prefix = prefix_from_ref(ref, dense=True)
+        state, noise = mx.array(ref["state"]), mx.array(ref["noise"])
+        truth = np.array(model_fp32.sample_actions(prefix, state, noise, dense=True))
+        ours.append(metrics(np.array(b16.sample_actions(prefix, state, noise, dense=True)), truth))
+        torch_err.append(metrics(ref["actions"], truth))
+    mean = lambda rs, k: float(np.mean([r[k] for r in rs]))  # noqa: E731
+    print({"samples": len(samples), "mlx_bf16_rel_rms": mean(ours, "rel_rms"),
+           "torch_bf16_rel_rms": mean(torch_err, "rel_rms"), "mlx_cos_min": min(r["cos"] for r in ours),
+           "torch_cos_min": min(r["cos"] for r in torch_err)})
+    assert mean(ours, "rel_rms") <= 1.25 * mean(torch_err, "rel_rms")
+    assert mean(ours, "cos") >= mean(torch_err, "cos") - 1e-4

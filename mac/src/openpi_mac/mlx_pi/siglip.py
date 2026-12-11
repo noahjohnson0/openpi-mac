@@ -1,0 +1,85 @@
+"""SigLIP vision tower (So400m/14) + PaliGemma multimodal projector."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from openpi_mac.mlx_pi.config import SiglipConfig
+
+
+class SiglipAttention(nn.Module):
+    def __init__(self, cfg: SiglipConfig):
+        super().__init__()
+        self.num_heads = cfg.num_heads
+        self.head_dim = cfg.width // cfg.num_heads
+        self.q_proj = nn.Linear(cfg.width, cfg.width)
+        self.k_proj = nn.Linear(cfg.width, cfg.width)
+        self.v_proj = nn.Linear(cfg.width, cfg.width)
+        self.out_proj = nn.Linear(cfg.width, cfg.width)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        b, n, _ = x.shape
+
+        def heads(t):
+            return t.reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+
+        q, k, v = heads(self.q_proj(x)), heads(self.k_proj(x)), heads(self.v_proj(x))
+        o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5)
+        return self.out_proj(o.transpose(0, 2, 1, 3).reshape(b, n, -1))
+
+
+class SiglipMLP(nn.Module):
+    def __init__(self, cfg: SiglipConfig):
+        super().__init__()
+        self.fc1 = nn.Linear(cfg.width, cfg.mlp_dim)
+        self.fc2 = nn.Linear(cfg.mlp_dim, cfg.width)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.fc2(nn.gelu_approx(self.fc1(x)))
+
+
+class SiglipLayer(nn.Module):
+    def __init__(self, cfg: SiglipConfig):
+        super().__init__()
+        self.layer_norm1 = nn.LayerNorm(cfg.width, eps=cfg.eps)
+        self.self_attn = SiglipAttention(cfg)
+        self.layer_norm2 = nn.LayerNorm(cfg.width, eps=cfg.eps)
+        self.mlp = SiglipMLP(cfg)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        x = x + self.self_attn(self.layer_norm1(x))
+        return x + self.mlp(self.layer_norm2(x))
+
+
+class SiglipEmbeddings(nn.Module):
+    def __init__(self, cfg: SiglipConfig):
+        super().__init__()
+        # MLX conv weights are [out, kh, kw, in] (NHWC); the converter transposes.
+        self.patch_embedding = nn.Conv2d(3, cfg.width, kernel_size=cfg.patch_size, stride=cfg.patch_size)
+        self.position_embedding = nn.Embedding(cfg.num_patches, cfg.width)
+
+    def __call__(self, pixels_nhwc: mx.array) -> mx.array:
+        x = self.patch_embedding(pixels_nhwc.astype(self.patch_embedding.weight.dtype))
+        b, h, w, c = x.shape
+        return x.reshape(b, h * w, c) + self.position_embedding.weight[None]
+
+
+class SiglipVision(nn.Module):
+    def __init__(self, cfg: SiglipConfig, out_width: int):
+        super().__init__()
+        self.embeddings = SiglipEmbeddings(cfg)
+        self.layers = [SiglipLayer(cfg) for _ in range(cfg.depth)]
+        self.post_layernorm = nn.LayerNorm(cfg.width, eps=cfg.eps)
+        self.projector = nn.Linear(cfg.width, out_width)  # PaliGemma multi_modal_projector.linear
+        self.checkpoint = False
+        self.dtype = mx.bfloat16  # compute dtype for the encoder; set by Pi0
+
+    def __call__(self, pixels_nhwc: mx.array) -> mx.array:
+        """pixels in [-1, 1], [N, 224, 224, 3] -> [N, 256, out_width] (no 1/sqrt(d) scaling, as openpi)."""
+        x = self.embeddings(pixels_nhwc)
+        x = x.astype(self.dtype)
+        for layer in self.layers:
+            x = mx.checkpoint(layer)(x) if self.checkpoint else layer(x)
+        x = self.post_layernorm(x)
+        return self.projector(x)
