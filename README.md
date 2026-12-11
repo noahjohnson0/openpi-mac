@@ -47,10 +47,18 @@ To reproduce: `bash scripts/libero_env.sh` (LIBERO client environment for macOS 
 
 ## Latency
 
-Measurements on an M5 Max and an M4 Pro, with a comparison against other Apple Silicon π0.5 implementations on the
-same machine, are in progress and will be added here. The earlier M4 Max numbers (π0.5 base, bf16, 10 flow steps,
-3 cameras; labelled "contended" by the harness) are in `results/bench.jsonl`: MLX 380 ms per action chunk (prefill
-299 ms, denoising 81 ms), PyTorch MPS 698 ms.
+π0.5, bf16, 10 flow-matching steps, MLX 0.32.4, end-to-end latency per action chunk (median of 30 after 5 warm-up
+iterations, `bench/run.py mlx`):
+
+| machine | cameras | median | prefill | denoising (10 steps) | harness label |
+|---|---|---|---|---|---|
+| Mac Studio, M5 Max (40-core GPU) | 3 | 112.0 ms | 80.2 ms | 31.3 ms | contended (11% other CPU before the run) |
+| Mac Studio, M5 Max (40-core GPU) | 2 | 90.4 ms | 59.2 ms | 30.7 ms | contended |
+| MacBook Pro, M4 Max (40-core GPU), earlier commit | 3 | 380.5 ms | 298.6 ms | 81.3 ms | contended |
+
+For comparison, openpi's own PyTorch model on the same Mac through MPS takes 698 ms on the M4 Max, and on an
+RTX 4070 SUPER with `torch.compile` (max-autotune) 123.4 ms (`results/bench_cuda_4070s.jsonl`). Runs labelled
+"official", an M4 Pro, and a same-machine comparison with other Apple Silicon π0.5 implementations are in progress.
 
 ## Running it
 
