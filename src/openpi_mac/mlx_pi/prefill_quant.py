@@ -12,9 +12,10 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_map_with_path
 
+from openpi_mac.mlx_pi.grouped_int8 import grouped_int8_matmul
 from openpi_mac.mlx_pi.model import Pi0
 
-PrefillQuant = Literal["metal-int8"]
+PrefillQuant = Literal["metal-int8", "metal-int8-selective"]
 
 
 def add_prefill_quant_args(parser):
@@ -162,7 +163,7 @@ def _int8_matmul():
 
 
 class _Int8Linear(nn.Module):
-    def __init__(self, linear: nn.Linear, maxima: mx.array | None, alpha: float):
+    def __init__(self, linear: nn.Linear, maxima: mx.array | None, alpha: float, block_size: int | None = None):
         super().__init__()
         w = linear.weight.astype(mx.float32)
         if maxima is None:
@@ -170,7 +171,9 @@ class _Int8Linear(nn.Module):
         else:
             wmax = mx.max(mx.abs(w), axis=0)
             active = (maxima > 0) & (wmax > 0)
-            scale = mx.where(active, mx.maximum(maxima, 1e-6) ** alpha / mx.maximum(wmax, 1e-6) ** (1 - alpha), 1)
+            a, b = mx.maximum(maxima, 1e-6), mx.maximum(wmax, 1e-6)
+            scale = mx.sqrt(a / b) if block_size is not None and alpha == 0.5 else a**alpha / b**(1 - alpha)
+            scale = mx.where(active, scale, 1)
             self.inverse = mx.reciprocal(scale)
             w = w * scale
         self.bias = linear.get("bias")
@@ -178,26 +181,43 @@ class _Int8Linear(nn.Module):
         self.padded_width = -(-w.shape[-1] // 128) * 128
         if self.padded_width * 127**2 >= 2**31:
             raise ValueError("INT8 projection exceeds the INT32 accumulator range")
-        w = _pad_last(w, self.padded_width)
+        self.block_size = block_size
+        if block_size is not None and (self.bias is not None or w.shape[-1] % block_size or block_size % 128):
+            raise ValueError("grouped INT8 requires bias-free projections with aligned input width")
+        widths = self.padded_width if block_size is None else block_size
+        w = _pad_last(w, self.padded_width).reshape(self.out_width, -1, widths)
         scale = mx.max(mx.abs(w), axis=-1) / 127
-        self.scales = mx.where(scale > 0, scale, 1)
-        self.weight = mx.clip(mx.round(w / self.scales[:, None]), -127, 127).astype(mx.int8)
+        scales = mx.where(scale > 0, scale, 1)
+        self.scales = scales[:, 0] if block_size is None else scales
+        codes = mx.clip(mx.round(w / scales[..., None]), -127, 127).astype(mx.int8)
+        self.weight = codes.reshape(self.out_width, self.padded_width)
         mx.eval(self.parameters())
 
     def _quantize(self, x: mx.array) -> tuple[mx.array, mx.array]:
         rows = x.size // x.shape[-1]
         scale_input = self.inverse if self.inverse is not None else mx.ones((2,), dtype=mx.float32)
-        threads = 256
+        width, threads = self.padded_width, 256
+        smooth = self.inverse is not None
+        if self.block_size is not None:
+            # Consecutive blocks in a token row keep their original storage
+            # order. The GEMM reads the scale of each block independently.
+            x = x.astype(mx.float32)
+            if smooth:
+                x = x * scale_input
+            width, threads, smooth = self.block_size, 128, False
+            x = x.reshape(-1, width)
+        scale_count = x.size // x.shape[-1]
         codes, scales = _quantize_rows()(
             inputs=[x, scale_input],
-            template=[("K", x.shape[-1]), ("PADDED", self.padded_width), ("THREADS", threads),
-                      ("SMOOTH", self.inverse is not None)],
-            grid=(rows * threads, 1, 1), threadgroup=(threads, 1, 1),
-            output_shapes=[(rows, self.padded_width), (rows,)], output_dtypes=[mx.int8, mx.float32],
+            template=[("K", x.shape[-1]), ("PADDED", width), ("THREADS", threads), ("SMOOTH", smooth)],
+            grid=(scale_count * threads, 1, 1), threadgroup=(threads, 1, 1),
+            output_shapes=[(rows, self.padded_width), (scale_count,)], output_dtypes=[mx.int8, mx.float32],
         )
         return codes, scales
 
     def _multiply(self, codes: mx.array, scales: mx.array, dtype: mx.Dtype) -> mx.array:
+        if self.block_size is not None:
+            return grouped_int8_matmul(codes, self.weight, scales, self.scales, self.block_size, dtype)
         rows = codes.shape[0]
         tile_rows, tile_cols, groups = 32, 128, 4
         bias = self.bias if self.bias is not None else mx.zeros((2,), dtype=dtype)
@@ -215,11 +235,14 @@ class _Int8Linear(nn.Module):
         return y.reshape(*x.shape[:-1], self.out_width)
 
 
-def quantize_prefill(model: Pi0, calibration: str | Path | None, alpha: float = 0.5) -> None:
-    """Quantize Gemma prefix attention and gate/up projections.
+def quantize_prefill(
+    model: Pi0, calibration: str | Path | None, alpha: float = 0.5, *, grouped_down: bool = True,
+) -> None:
+    """Quantize Gemma prefix projections while preserving BF16 vision.
 
-    SigLIP and the Gemma down projections keep BF16. These projections were
-    sensitive to outliers in the fixed observation and unseen LIBERO frames.
+    Gemma down projections use independently scaled input-channel blocks
+    when their width supports the grouped kernel. The selective mode keeps
+    the down projections in BF16.
     """
     if not 0 <= alpha <= 1:
         raise ValueError("SmoothQuant alpha must be between 0 and 1")
@@ -232,13 +255,19 @@ def quantize_prefill(model: Pi0, calibration: str | Path | None, alpha: float = 
     def replace(path, layer):
         if not _projection(path, layer, len(model.vlm.layers) - 1):
             return layer
-        if path.startswith("vision.") or path.endswith(".down_proj"):
+        if path.startswith("vision."):
             return layer
+        block_size = None
+        if path.endswith(".down_proj"):
+            width = layer.weight.shape[-1]
+            if not grouped_down or width <= 4096 or width % 4096:
+                return layer
+            block_size = 4096
         # These projections share one activation before fusion.
         source = path.replace(".qkv_proj", ".k_proj").replace(".gate_up_proj", ".gate_proj")
         observed = None if maxima is None else maxima.get(source)
         if maxima is not None and (observed is None or observed.shape != (layer.weight.shape[-1],)):
             raise ValueError(f"calibration is missing a matching input scale for {path}")
-        return _Int8Linear(layer, observed, alpha)
+        return _Int8Linear(layer, observed, alpha, block_size)
 
     model.update_modules(tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module))

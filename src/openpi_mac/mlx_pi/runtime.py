@@ -161,7 +161,10 @@ class Policy:
         if self.cfg.prefill_quant is not None:
             if self.cfg.ane_model is not None or self.cfg.ane_gemma is not None:
                 raise ValueError("prefill quantization requires MLX vision and Gemma")
-            quantize_prefill(model, self.cfg.prefill_calibration, self.cfg.smooth_alpha)
+            quantize_prefill(
+                model, self.cfg.prefill_calibration, self.cfg.smooth_alpha,
+                grouped_down=self.cfg.prefill_quant == "metal-int8",
+            )
             kn_layout(model, parts=("vlm",))  # The remaining BF16 linears.
         self._ane = None
         self._gemma = None

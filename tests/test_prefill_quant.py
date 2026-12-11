@@ -29,8 +29,8 @@ def test_prefill_linear_near_bf16(smooth, bias):
     assert error["rel_rms"] < 0.05 and error["cos"] > 0.998, error
 
 
-@pytest.mark.parametrize("width", [4304, 16384])
-def test_metal_int8_matches_integer_reference_for_model_width(width):
+@pytest.mark.parametrize("width,block", [(4304, None), (16384, None), (16384, 4096)])
+def test_metal_int8_matches_integer_reference_for_model_width(width, block):
     if not has_tensor_units():
         pytest.skip("requires Metal tensor units")
     # Both the activation and weight come from transposed storage. One row
@@ -43,13 +43,23 @@ def test_metal_int8_matches_integer_reference_for_model_width(width):
     activation = mx.array(np.ascontiguousarray(x.T), mx.bfloat16).T
     linear = nn.Linear(width, 80, bias=False)
     linear.weight = mx.array(np.ascontiguousarray(w.T), mx.bfloat16).T
-    projection = _Int8Linear(linear, None, 0.5)
+    projection = _Int8Linear(linear, None, 0.5, block)
     codes, scales = projection._quantize(activation)
     actual = np.array(projection._multiply(codes, scales, mx.bfloat16).astype(mx.float32))
     a, b = np.array(codes), np.array(projection.weight)
     assert np.all(a[:, width:] == 0) and np.all(b[:, width:] == 0)
-    product = a.astype(np.int32) @ b.astype(np.int32).T
-    assert product[0, 0] == width * 127**2
-    dequant = product.astype(np.float32) * (np.array(scales)[:, None] * np.array(projection.scales))
+    block_width = block or a.shape[1]
+    groups = a.shape[1] // block_width
+    row_scales = np.array(scales).reshape(len(a), groups)
+    weight_scales = np.array(projection.scales).reshape(len(b), groups)
+    dequant = np.zeros((len(a), len(b)), np.float32)
+    for group in range(groups):
+        start, end = group * block_width, (group + 1) * block_width
+        product = a[:, start:end].astype(np.int32) @ b[:, start:end].astype(np.int32).T
+        assert product[0, 0] == (min(end, width) - start) * 127**2
+        dequant += product.astype(np.float32) * (row_scales[:, group, None] * weight_scales[:, group])
     expected = np.array(mx.array(dequant).astype(mx.bfloat16).astype(mx.float32))
-    np.testing.assert_array_equal(actual, expected)
+    if groups == 1:
+        np.testing.assert_array_equal(actual, expected)
+    else:
+        np.testing.assert_allclose(actual, expected, rtol=0.008, atol=2e-5)
