@@ -23,6 +23,10 @@ from openpi_mac.sample import fixed_inputs
 from openpi_mac.serving.policy import load_served_policy
 
 SUITES = ("libero_10", "libero_spatial")
+PAPER_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
+
+sys.path.insert(0, str(MAC / "scripts"))
+from libero_realtime import PAPER_PROTOCOLS  # noqa: E402
 
 
 def time_policy(args):
@@ -55,9 +59,11 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server_cmd = [sys.executable, "-m", "openpi_mac.serving.server", "--config", "pi05_libero",
-                  "--checkpoint", args.checkpoint, "--norm-stats", args.norm_stats, "--port", str(port),
+    server_cmd = [sys.executable, "-m", "openpi_mac.serving.server", "--config", args.config,
+                  "--checkpoint", args.checkpoint, "--port", str(port),
                   "--host", "127.0.0.1", "--seed", "0"]
+    if args.norm_stats:
+        server_cmd += ["--norm-stats", args.norm_stats]
     client_env = dict(os.environ)
     if upstream:
         cmd = [str(CLIENT_PY), str(WRAPPER), "--args.port", str(port), "--args.task-suite-name", suite,
@@ -67,6 +73,8 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
         cmd = [str(CLIENT_PY), str(MAC / "scripts/libero_realtime.py"), "--port", str(port), "--suite", suite,
                "--strategy", strategy, "--trials", str(1 if parity else args.trials),
                "--output", str(directory / "episodes.jsonl")]
+        if args.phase == "literature":
+            cmd += ["--protocol", args.protocol]
         if delay is not None:
             cmd += ["--delay", str(delay)]
         if parity or args.max_tasks:
@@ -81,7 +89,8 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
             _wait_port(port, server)
             with (directory / "client.log").open("w") as clog:
                 result["returncode"] = subprocess.run(
-                    cmd, check=False, stdout=clog, stderr=subprocess.STDOUT, cwd=REPO, env=client_env, timeout=3600
+                    cmd, check=False, stdout=clog, stderr=subprocess.STDOUT, cwd=REPO, env=client_env,
+                    timeout=max(3600, args.trials * (args.max_tasks or 10) * 90),
                 ).returncode
         except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
             result["error"] = str(exc)
@@ -121,15 +130,29 @@ def check_parity(args, suite):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke"))
+    parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke", "literature"))
     parser.add_argument("--out", type=Path, required=True)
     cache = Path.home() / ".cache/openpi-mac"
-    parser.add_argument("--checkpoint", default=str(cache / "pi05_libero_mlx_bf16"))
-    parser.add_argument("--norm-stats", default=str(cache / "pi05_libero_jax/assets"))
-    parser.add_argument("--trials", type=int, default=2)
+    parser.add_argument("--checkpoint")
+    parser.add_argument("--norm-stats")
+    parser.add_argument("--trials", type=int)
     parser.add_argument("--max-tasks", type=int)
-    parser.add_argument("--suites", choices=SUITES, nargs="+", default=SUITES)
+    parser.add_argument("--suites", choices=PAPER_SUITES, nargs="+")
+    parser.add_argument("--protocol", choices=PAPER_PROTOCOLS, default="futurertc")
+    parser.add_argument("--delays", type=int, nargs="+", help="subset of the literature sweep")
     args = parser.parse_args()
+    paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
+    args.config = paper.config if paper else "pi05_libero"
+    if args.config == "pi05_libero_lerobot":
+        args.checkpoint = args.checkpoint or str(cache / "pi05_libero_lerobot_v044")
+    else:
+        args.checkpoint = args.checkpoint or str(cache / "pi05_libero_mlx_bf16")
+        args.norm_stats = args.norm_stats or str(cache / "pi05_libero_jax/assets")
+    args.suites = args.suites or (PAPER_SUITES if paper else SUITES)
+    if args.trials is None:
+        args.trials = 50 if paper else 2
+    if args.delays and (not paper or not set(args.delays).issubset(paper.delays)):
+        parser.error("--delays must be a subset of the selected literature protocol's delays")
     args.out = args.out.resolve()
     args.out.mkdir(parents=True)
     if args.phase == "timing":
@@ -144,6 +167,8 @@ def main():
         conditions = [("rtc", 2)]
     elif args.phase == "fixed":
         conditions = [("sync", 0)] + [(s, d) for d in (0, 2, 4, 6, 8) for s in ("naive", "rtc")]
+    elif paper:
+        conditions = [("rtc", d) for d in args.delays or paper.delays]
     else:
         conditions = [(s, None) for s in ("sync", "naive", "rtc")]
     for strategy, delay in conditions:

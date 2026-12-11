@@ -66,15 +66,15 @@ def test_served_rtc_controls_overlap_and_preserves_committed_robot_actions():
         infer(previous, 2, -1)
 
 
-def run_controller(strategy, delay, stop_after, latency=None):
+def run_controller(strategy, delay, stop_after, latency=None, *, horizon=10, stride=5, fixed_handoffs=False):
     actions, observations = [], []
     stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0}
 
     def infer(obs):
         observations.append(obs)
         first = 100 * (len(observations) - 1)
-        chunk = np.zeros((10, 7))
-        chunk[:, 0] = np.arange(first, first + 10)
+        chunk = np.zeros((horizon, 7))
+        chunk[:, 0] = np.arange(first, first + horizon)
         chunk[:, -1] = 1
         return {"actions": chunk}
 
@@ -95,7 +95,7 @@ def run_controller(strategy, delay, stop_after, latency=None):
     with ThreadPoolExecutor(max_workers=1) as pool:
         executor = pool if latency is None else MeasuredExecutor()
         libero_realtime.rollout(infer, observe, step, executor, strategy=strategy, delay=delay,
-                               replan_steps=5, stats=stats)
+                               replan_steps=stride, stats=stats, fixed_handoffs=fixed_handoffs)
     return np.asarray(actions), observations, stats
 
 
@@ -104,6 +104,16 @@ def test_zero_delay_naive_matches_sync():
     naive, naive_obs, _ = run_controller("naive", 0, 12)
     np.testing.assert_array_equal(naive, sync)
     assert naive_obs == sync_obs == [{"step": 0}, {"step": 5}, {"step": 10}]
+
+
+@pytest.mark.parametrize("delay", [5, 10, 15, 20])
+def test_futurertc_fixed_handoffs_include_startup(delay):
+    actions, obs, stats = run_controller("rtc", delay, 51, horizon=50, stride=25, fixed_handoffs=True)
+    np.testing.assert_array_equal(actions[:, 0], [*range(25), *range(100 + delay, 125 + delay), 200 + delay])
+    assert [o["step"] for o in obs] == [0, 25 - delay, 50 - delay]
+    np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"][:, 0], np.arange(25 - delay, 50))
+    np.testing.assert_array_equal(obs[2]["rtc"]["previous_actions"][:, 0], np.arange(125, 150))
+    assert stats["hold_steps"] == stats["stale_chunks"] == 0
 
 
 def test_alignment_and_measured_delay(monkeypatch):

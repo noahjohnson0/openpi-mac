@@ -22,6 +22,7 @@ from typing import Callable
 import numpy as np
 
 from openpi_mac.serving.norm import NormStats
+from openpi_mac.serving.norm import load_lerobot_norm_stats
 from openpi_mac.serving.norm import load_norm_stats
 from openpi_mac.serving.norm import normalize
 from openpi_mac.serving.norm import unnormalize
@@ -75,12 +76,16 @@ class ServeConfig:
     asset_id: str  # openpi checkpoints keep stats at assets/<asset_id>/norm_stats.json
     use_quantile_norm: bool = True
     default_prompt: str | None = None
+    lerobot_preprocessing: bool = False
 
 
 # Values from openpi src/openpi/training/config.py.
 CONFIGS = {
     "pi05_libero": ServeConfig("pi05_libero", libero_inputs, 7, action_horizon=10, discrete_state_input=False,
                                asset_id="physical-intelligence/libero"),
+    "pi05_libero_lerobot": ServeConfig("pi05_libero_lerobot", libero_inputs, 7, action_horizon=50,
+                                      discrete_state_input=True, asset_id="libero", use_quantile_norm=False,
+                                      lerobot_preprocessing=True),
     "pi05_droid": ServeConfig("pi05_droid", droid_inputs, 8, action_horizon=15, discrete_state_input=True,
                               asset_id="droid"),
 }
@@ -110,7 +115,11 @@ class ServedPolicy:
         `rtc.guidance_weight` optionally overrides the paper's cap.
         """
         images, state = self.cfg.inputs(obs)
-        state_n = normalize(state, self.norm["state"], self.cfg.use_quantile_norm) if "state" in self.norm else state
+        norm_eps = 1e-8 if self.cfg.lerobot_preprocessing else 1e-6
+        action_eps = 0.0 if self.cfg.lerobot_preprocessing else 1e-6
+        state_n = normalize(state, self.norm["state"], self.cfg.use_quantile_norm, eps=norm_eps) if (
+            "state" in self.norm
+        ) else state
         stats = self.norm["actions"]
         quantile = self.cfg.use_quantile_norm
         kwargs = {}
@@ -118,7 +127,7 @@ class ServedPolicy:
             prior = np.asarray(rtc["previous_actions"], dtype=np.float32)
             if prior.ndim != 2 or prior.shape[1] != self.cfg.output_dims:
                 raise ValueError("RTC previous_actions must have shape [overlap, robot action dimensions]")
-            kwargs = {"previous_actions": normalize(prior, stats, quantile), "delay": rtc["delay"]}
+            kwargs = {"previous_actions": normalize(prior, stats, quantile, eps=action_eps), "delay": rtc["delay"]}
             if "guidance_weight" in rtc:
                 kwargs["guidance_weight"] = rtc["guidance_weight"]
         if noise is None:
@@ -126,7 +135,7 @@ class ServedPolicy:
         t0 = time.monotonic()
         actions = self.policy(images, _prompt(obs, self.cfg.default_prompt), state_n, noise=noise, **kwargs)
         infer_ms = (time.monotonic() - t0) * 1000
-        actions = unnormalize(actions, stats, quantile)[..., : self.cfg.output_dims]
+        actions = unnormalize(actions, stats, quantile, eps=action_eps)[..., : self.cfg.output_dims]
         if kwargs:
             # The floating-point normalization round trip can round committed actions.
             frozen = min(len(prior), kwargs["delay"])
@@ -159,10 +168,13 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
 
     cfg = CONFIGS[config]
     ckpt = Path(checkpoint).expanduser()
-    stats = load_norm_stats(find_norm_stats(Path(norm_stats or ckpt).expanduser(), cfg.asset_id))
+    stats_path = Path(norm_stats or ckpt).expanduser()
+    stats = (load_lerobot_norm_stats(stats_path) if cfg.lerobot_preprocessing else
+             load_norm_stats(find_norm_stats(stats_path, cfg.asset_id)))
     model = load_pretrained(ckpt, dtype=dtype, action_horizon=cfg.action_horizon)
     if quant:
         scope, bits = quant.split(":")
         quantize(model, bits=int(bits), scope=scope)
-    pol = Policy(model, cfg=PolicyConfig(num_steps=num_steps, discrete_state_input=cfg.discrete_state_input))
+    pol = Policy(model, cfg=PolicyConfig(num_steps=num_steps, discrete_state_input=cfg.discrete_state_input,
+                                        lerobot_preprocessing=cfg.lerobot_preprocessing))
     return ServedPolicy(cfg, pol, stats, seed=seed)

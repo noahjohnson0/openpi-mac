@@ -43,6 +43,28 @@ def to_model_pixels(img: np.ndarray) -> np.ndarray:
     return resize_with_pad(img).astype(np.float32) / 127.5 - 1.0
 
 
+def lerobot_pixels(img: np.ndarray, size: int = 224) -> np.ndarray:
+    """LeRobot π0.5 float bilinear resize, with align_corners=False and no antialiasing."""
+    h, w = img.shape[:2]
+    ratio = max(w / size, h / size)
+    rh, rw = int(h / ratio), int(w / ratio)
+
+    def coordinates(source, dest):
+        points = ((np.arange(dest, dtype=np.float32) + 0.5) * (source / dest) - 0.5).clip(0, source - 1)
+        left = points.astype(np.intp)
+        return left, np.minimum(left + 1, source - 1), points - left.astype(np.float32)
+
+    pixels = img.astype(np.float32) / 255.0
+    i, j, weight = coordinates(w, rw)
+    horizontal = pixels[:, i] * (1 - weight[:, None]) + pixels[:, j] * weight[:, None]
+    i, j, weight = coordinates(h, rh)
+    resized = horizontal[i] * (1 - weight[:, None, None]) + horizontal[j] * weight[:, None, None]
+    out = np.full((size, size, 3), -1, dtype=np.float32)
+    top, left = (size - rh) // 2, (size - rw) // 2
+    out[top : top + rh, left : left + rw] = resized * 2.0 - 1.0
+    return out
+
+
 def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
     """Inference-only: merge q/k/v and gate/up projections into single matmuls (fewer kernels,
     better shapes for the 50-row expert matmuls). Call before quantize()."""
@@ -128,6 +150,7 @@ class PolicyConfig:
     # openpi's pi05_libero is trained with discrete_state_input=False: prompt only, state unused.
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
+    lerobot_preprocessing: bool = False
 
 
 class Policy:
@@ -154,7 +177,11 @@ class Policy:
         m = self.model
         feats = m.vision(images).astype(m.dtype)  # [n_cam, 256, W], cameras batched
         img = feats.reshape(1, -1, feats.shape[-1])
-        lang = scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
+        embeddings = m.vlm.embed_tokens(tokens)
+        if self.cfg.lerobot_preprocessing:
+            lang = (embeddings.astype(mx.float32) * math.sqrt(m.cfg.vlm.width)).astype(m.dtype)
+        else:
+            lang = scale_language(embeddings, m.cfg.vlm.width, m.dtype)
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
         return [t for kv in m.vlm.prefill(x, 0, mask) for t in kv]
@@ -177,7 +204,8 @@ class Policy:
 
     def prepare(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray):
         keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
-        pix = mx.array(np.stack([to_model_pixels(images[k]) for k in keys]))
+        preprocess = lerobot_pixels if self.cfg.lerobot_preprocessing else to_model_pixels
+        pix = mx.array(np.stack([preprocess(images[k]) for k in keys]))
         state = np.asarray(state, dtype=np.float32)
         padded = np.zeros(self.model.cfg.action_dim, dtype=np.float32)
         padded[: len(state)] = state
