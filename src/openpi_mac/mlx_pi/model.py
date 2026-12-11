@@ -58,6 +58,13 @@ def sinusoidal_time_embedding_np(t: np.ndarray, dim: int, min_period=4e-3, max_p
     return mx.array(np.concatenate([np.sin(x), np.cos(x)], axis=-1).astype(np.float32))
 
 
+def scale_language(emb: mx.array, width: int, dtype: mx.Dtype) -> mx.array:
+    """Gemma's input scaling, emb * sqrt(width), done as openpi does it: in float32 with one
+    rounding to `dtype`. A bf16 constant would be 45.25, not 45.2548: a -1.1e-4 bias on every
+    language embedding, which the flow integration turns into a coherent drift of the actions."""
+    return (emb.astype(mx.float32) * math.sqrt(width)).astype(dtype)
+
+
 class Pi0(nn.Module):
     def __init__(self, cfg: Pi0Config):
         super().__init__()
@@ -112,7 +119,7 @@ class Pi0(nn.Module):
                 embs.append(f)
                 masks.append(mx.broadcast_to(prefix.image_masks[c][:, None], f.shape[:2]))
         lang = self.vlm.embed_tokens(prefix.tokens).astype(self.dtype)
-        lang = lang * mx.array(math.sqrt(self.cfg.vlm.width), dtype=self.dtype)
+        lang = scale_language(lang, self.cfg.vlm.width, self.dtype)
         embs.append(lang)
         masks.append(prefix.token_mask)
         return mx.concatenate(embs, axis=1), mx.concatenate(masks, axis=1)

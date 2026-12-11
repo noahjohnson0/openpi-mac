@@ -13,6 +13,7 @@ from PIL import Image
 from openpi_mac.mlx_pi.model import Pi0
 from openpi_mac.mlx_pi.model import Prefix
 from openpi_mac.mlx_pi.model import PrefixCache
+from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
 from openpi_mac.tokenizer import PaligemmaTokenizer
 
@@ -148,7 +149,7 @@ class Policy:
         m = self.model
         feats = m.vision(images).astype(m.dtype)  # [n_cam, 256, W], cameras batched
         img = feats.reshape(1, -1, feats.shape[-1])
-        lang = m.vlm.embed_tokens(tokens).astype(m.dtype) * mx.array(m.cfg.vlm.width**0.5, dtype=m.dtype)
+        lang = scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
         return [t for kv in m.vlm.prefill(x, 0, mask) for t in kv]
