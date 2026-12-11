@@ -68,11 +68,14 @@ def _samples(args):
                                args.horizon, args.episodes))
 
 
-def _summarize(actions, reference):
+def _summarize(actions, reference, ids):
     errors = [metrics(a, b) for a, b in zip(actions, reference, strict=True)]
+    worst = max(range(len(errors)), key=lambda i: errors[i]["rel_rms"])
     return {"aggregate": metrics(actions, reference),
             "mean_rel_rms": statistics.fmean(e["rel_rms"] for e in errors),
-            "worst_rel_rms": max(e["rel_rms"] for e in errors),
+            "worst_rel_rms": errors[worst]["rel_rms"],
+            "worst_sample": {"id": ids[worst], "reference_rms": float(np.sqrt(np.mean(reference[worst] ** 2))),
+                             **errors[worst]},
             "mean_cosine": statistics.fmean(e["cos"] for e in errors),
             "min_cosine": min(e["cos"] for e in errors)}
 
@@ -149,15 +152,15 @@ def main():
     dims = 32 if args.synthetic else 7
     record = {"name": args.name, "sample_ids": ids, "dims": dims, "cams": args.cams, "horizon": args.horizon,
               "policy": dataclasses.asdict(variant.cfg), "fuse_vlm": args.fuse_vlm, "env": harness.environment(),
-              "vs_bf16": _summarize(actions[..., :dims], plain[..., :dims])}
+              "vs_bf16": _summarize(actions[..., :dims], plain[..., :dims], ids)}
     if args.prefill_calibration:
         record["calibration_sha256"] = hashlib.sha256(Path(args.prefill_calibration).read_bytes()).hexdigest()
     if args.reference:
         with np.load(args.reference) as ref:
             np.testing.assert_array_equal(ref["ids"], ids)
             truth = ref["actions"][..., :dims]
-        record["vs_fp32"] = _summarize(actions[..., :dims], truth)
-        record["bf16_vs_fp32"] = _summarize(plain[..., :dims], truth)
+        record["vs_fp32"] = _summarize(actions[..., :dims], truth, ids)
+        record["bf16_vs_fp32"] = _summarize(plain[..., :dims], truth, ids)
     with args.out.open("a") as file:
         file.write(harness.redact(json.dumps(record)) + "\n")
     print(json.dumps(record, indent=2))

@@ -130,7 +130,12 @@ at any horizon. Both options leave the ordinary BF16 policy as the default.
 Grouped down projections were 10.22% and 5.32% from FP32 in the two
 horizon-50 fixtures. The retained horizon-50 policy uses the BF16 down
 path shown in the table. The fixed-input rows compare all 32 action channels.
-The real-observation rows compare the seven channels used by LIBERO.
+The real-observation rows compare the seven channels used by LIBERO. The
+grouped path's largest single-chunk error on `pi05_libero` was 1.01% against
+FP32 across both real-image sets. On the reserved `pi05_base` set the
+largest individual error was 50.85%, with a minimum cosine of 0.947783.
+The BF16-down option's largest error on that set was 11.11%, and tuned BF16's
+largest error was 10.48%.
 [Raw accuracy records](../results/mlx_int8_accuracy.jsonl)
 
 ### Closed-loop acceptance
