@@ -188,7 +188,7 @@ class Pi0(nn.Module):
     def velocity(
         self, cache: PrefixCache, state: mx.array, x_t: mx.array, time_emb: mx.array, mods: list | None = None,
         *, suffix_inputs: tuple[mx.array | int, mx.array | None] | None = None,
-        attention: str = "plain", fused_norm: bool = False, update_cache: bool = False,
+        attention: str = "plain", fused_norm: bool = False, update_cache: bool = False, fused_residual: bool = False,
     ) -> mx.array:
         if mods is not None:
             embs = self.action_in_proj(x_t.astype(mx.float32)).astype(self.dtype)
@@ -197,7 +197,8 @@ class Pi0(nn.Module):
             embs, cond = self.embed_suffix(state, x_t, time_emb)
         positions, mask = suffix_inputs if suffix_inputs is not None else self.suffix_inputs(cache, *embs.shape[:2])
         out = self.expert.decode(embs, positions, mask, cache.kv, cond, mods,
-                                 attention=attention, fused_norm=fused_norm, update_cache=update_cache)
+                                 attention=attention, fused_norm=fused_norm, update_cache=update_cache,
+                                 fused_residual=fused_residual)
         out = out[:, -self.cfg.action_horizon :].astype(mx.float32)
         return self.action_out_proj(out)
 

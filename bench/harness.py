@@ -118,7 +118,8 @@ def environment() -> dict:
         else round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30),
         "os": platform.mac_ver()[0] if MAC else platform.platform(),
         "python": platform.python_version(),
-        "mlx_env": {k: v for k, v in os.environ.items() if k.startswith("MLX_")},
+        "mlx_env": {k: os.environ[k] for k in ("MLX_ENABLE_TF32", "MLX_METAL_GPU_ARCH", "MLX_SDPA_PAD_HEAD_DIM")
+                    if k in os.environ},
     }
     for mod in ("mlx", "torch", "transformers"):
         try:

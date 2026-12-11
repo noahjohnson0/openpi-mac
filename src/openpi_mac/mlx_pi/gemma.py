@@ -19,6 +19,7 @@ from openpi_mac.mlx_pi.layers import AdaRMSNorm
 from openpi_mac.mlx_pi.layers import RMSNorm
 from openpi_mac.mlx_pi.layers import apply_rope
 from openpi_mac.mlx_pi.layers import gated_residual
+from openpi_mac.mlx_pi.metal import residual_adarms
 
 KV = tuple[mx.array, mx.array]
 
@@ -119,18 +120,26 @@ class GemmaLayer(nn.Module):
             h, gate = self.input_layernorm(x, cond, fused=fused_norm)
         if kv_only:
             return None, self.self_attn.kv(h, positions)
-        q, k, v = self.self_attn.qkv(h, positions)
-        if update_cache:
-            start = mx.array([past[0].shape[2] - k.shape[2]], dtype=mx.int32)
-            k, v = (mx.slice_update(buf, suffix, start, (2,)) for buf, suffix in zip(past, (k, v), strict=True))
-            past = None
-        x = gated_residual(x, self.self_attn.attend(q, k, v, mask, attention, past), gate)
+        y, kv = self.attention(h, positions, mask, past, attention, update_cache=update_cache)
+        x = gated_residual(x, y, gate)
         if mods is not None:
             h, gate = self.post_attention_layernorm.apply(x, mods[1], fused=fused_norm)
         else:
             h, gate = self.post_attention_layernorm(x, cond, fused=fused_norm)
         x = gated_residual(x, self.mlp(h), gate)
-        return x, (k, v)
+        return x, kv
+
+    def attention(
+        self, h: mx.array, positions, mask: mx.array | None, past: KV | None,
+        mode: str, *, update_cache: bool,
+    ) -> tuple[mx.array, KV]:
+        q, k, v = self.self_attn.qkv(h, positions)
+        if update_cache:
+            assert past is not None
+            start = mx.array([past[0].shape[2] - k.shape[2]], dtype=mx.int32)
+            k, v = (mx.slice_update(buf, suffix, start, (2,)) for buf, suffix in zip(past, (k, v), strict=True))
+            past = None
+        return self.self_attn.attend(q, k, v, mask, mode, past), (k, v)
 
 
 class GemmaStack(nn.Module):
@@ -173,9 +182,12 @@ class GemmaStack(nn.Module):
     def decode(
         self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], cond: mx.array | None,
         mods: list | None = None, *, attention: str = "plain", fused_norm: bool = False, update_cache: bool = False,
+        fused_residual: bool = False,
     ) -> mx.array:
         """Run suffix tokens through all layers, attending to the cached prefix K/V."""
         if mods is not None:
+            if fused_residual and x.shape[-1] <= 4096 and mx.default_device() == mx.gpu:
+                return self._decode_fused_residual(x, positions, mask, cache, mods, attention, update_cache=update_cache)
             for i, layer in enumerate(self.layers):
                 x, kv = layer(x, positions, mask, None, cache[i], mods=mods[i], attention=attention,
                               fused_norm=fused_norm, update_cache=update_cache)
@@ -194,3 +206,20 @@ class GemmaStack(nn.Module):
                     cache[i] = kv
         x, _ = self.norm(x, cond, fused=fused_norm)
         return x
+
+    def _decode_fused_residual(
+        self, x: mx.array, positions, mask: mx.array | None, cache: list[KV], mods: list,
+        attention: str, *, update_cache: bool,
+    ) -> mx.array:
+        """Carry each normalized activation forward alongside the rounded residual."""
+        h, _ = self.layers[0].input_layernorm.apply(x, mods[0][0], fused=True)
+        following = [layer.input_layernorm for layer in self.layers[1:]] + [self.norm]
+        next_mods = [pair[0] for pair in mods[1:-1]] + [mods[-1]]
+        for i, (layer, norm, next_mod) in enumerate(zip(self.layers, following, next_mods, strict=True)):
+            y, kv = layer.attention(h, positions, mask, cache[i], attention, update_cache=update_cache)
+            if update_cache:
+                cache[i] = kv
+            pre, post = mods[i]
+            x, h = residual_adarms(x, y, pre, post, layer.post_attention_layernorm.eps)
+            x, h = residual_adarms(x, layer.mlp(h), post, next_mod, norm.eps)
+        return h

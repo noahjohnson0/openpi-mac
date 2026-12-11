@@ -136,6 +136,7 @@ class PolicyConfig:
     siglip_pad_heads: bool = False
     fused_vlm_norm: bool = False
     fused_expert_norm: bool = False
+    fused_expert_residual: bool = False
     update_kv: bool = False
     evaluation: str = "separate"
 
@@ -176,11 +177,12 @@ class Policy:
         m = self.model
         kv = [(kv_flat[2 * i], kv_flat[2 * i + 1]) for i in range(len(kv_flat) // 2)]
         cache = PrefixCache(kv=kv, key_mask=key_mask, length=length, contiguous=True)
-        suffix_tokens = noise.shape[1] + (0 if m.cfg.pi05 else 1)
-        suffix_inputs = m.suffix_inputs(cache, noise.shape[0], suffix_tokens)
+        suffix_inputs = None
         if self.cfg.update_kv:
             # Give each layer a request-local buffer so MLX can reuse its storage
             # when the next step replaces the suffix.
+            suffix_tokens = noise.shape[1] + (0 if m.cfg.pi05 else 1)
+            suffix_inputs = m.suffix_inputs(cache, noise.shape[0], suffix_tokens)
             padding = [(0, 0), (0, 0), (0, suffix_tokens), (0, 0)]
             for i, (k, v) in enumerate(kv):
                 kv[i] = mx.pad(k, padding), mx.pad(v, padding)
@@ -189,7 +191,7 @@ class Policy:
         for i in range(self.cfg.num_steps):
             velocity = m.velocity(cache, state, x_t, self._temb[i], self._mods[i], suffix_inputs=suffix_inputs,
                                   attention=self.cfg.expert_attention, fused_norm=self.cfg.fused_expert_norm,
-                                  update_cache=self.cfg.update_kv)
+                                  update_cache=self.cfg.update_kv, fused_residual=self.cfg.fused_expert_residual)
             x_t = x_t + dt * velocity
         return x_t
 

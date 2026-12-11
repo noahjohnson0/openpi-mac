@@ -51,7 +51,7 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
         discrete_state_input=discrete_state_input, vlm_attention=args.vlm_attention,
         expert_attention=args.expert_attention, siglip_pad_heads=args.siglip_pad_heads,
         fused_vlm_norm=args.fused_vlm_norm, fused_expert_norm=args.fused_expert_norm,
-        update_kv=args.update_kv, evaluation=args.evaluation,
+        fused_expert_residual=args.fused_expert_residual, update_kv=args.update_kv, evaluation=args.evaluation,
     ))
 
 
@@ -140,6 +140,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
     ap.add_argument("--fused-vlm-norm", action="store_true")
     ap.add_argument("--fused-expert-norm", action="store_true")
+    ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
     ap.add_argument("--update-kv", action="store_true", help="allocate suffix space once and update it each step")
     ap.add_argument("--evaluation", choices=["separate", "overlap", "joint"], default="separate")
 

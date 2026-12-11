@@ -83,7 +83,7 @@ def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
 @pytest.mark.parametrize("opts", [
     {"vlm_attention": "packed"}, {"vlm_attention": "fused"},
     {"expert_attention": "packed"}, {"expert_attention": "fused"}, {"expert_attention": "segmented"},
-    {"fused_vlm_norm": True}, {"fused_expert_norm": True}, {"siglip_pad_heads": True},
+    {"fused_vlm_norm": True}, {"fused_expert_norm": True}, {"fused_expert_residual": True}, {"siglip_pad_heads": True},
     {"update_kv": True}, {"evaluation": "overlap"}, {"evaluation": "joint"},
 ])
 def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):

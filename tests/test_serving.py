@@ -194,6 +194,7 @@ def test_kn_layout_and_fusion_match_plain_model(parts, layout):
     (True, {"expert_attention": "segmented"}),
     (True, {"fused_vlm_norm": True}),
     (True, {"fused_expert_norm": True}),
+    (True, {"fused_expert_residual": True}),
     (True, {"update_kv": True}),
     (False, {"update_kv": True}),
     (True, {"evaluation": "overlap"}),
