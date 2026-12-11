@@ -28,15 +28,16 @@ from openpi_mac.sample import fixed_inputs
 from run import MLX_CKPT
 
 
-def cpu_worker(conn, shared, shape, weights):
+def cpu_worker(conn, shared, shape, weights, precision):
     # MLX scheduling is process-local. Use its Accelerate backend in a separate process
     # so a CPU GEMM cannot serialize submission on the GPU stream.
     mx.set_default_device(mx.cpu)
     shared = np.frombuffer(shared, dtype=np.float16).reshape(2, *shape)
-    weights = tuple(mx.array(w, dtype=mx.float32) for w in weights)
+    dtype = mx.float32 if precision == "float32" else mx.float16
+    weights = tuple(mx.array(w, dtype=dtype) for w in weights)
     run = mx.compile(lambda x: mlp(x, weights))
     while conn.recv():
-        shared[1] = np.array(run(mx.array(shared[0], dtype=mx.float32)).astype(mx.float16))
+        shared[1] = np.array(run(mx.array(shared[0], dtype=dtype)).astype(mx.float16))
         conn.send(True)
 
 
@@ -97,7 +98,7 @@ def profile(args):
     pipe, child_pipe = ctx.Pipe()
     raw = ctx.RawArray("h", 2 * rows * width)
     shared = np.frombuffer(raw, dtype=np.float16).reshape(2, 1, rows, width)
-    worker = ctx.Process(target=cpu_worker, args=(child_pipe, raw, x.shape, cpu_weights))
+    worker = ctx.Process(target=cpu_worker, args=(child_pipe, raw, x.shape, cpu_weights, args.cpu_dtype))
     worker.start()
     child_pipe.close()
 
@@ -185,17 +186,25 @@ def profile(args):
                 "mlp_2way": metrics(np.array(hybrid(gpu_after_ane).astype(mx.float32)), ref),
                 "mlp_3way": metrics(np.array(hybrid(gpu_after_both, use_cpu=True).astype(mx.float32)), ref),
             }
-            for _ in range(args.rounds):
+            official = 0
+            for _ in range(args.attempts):
                 time.sleep(args.idle_before)
                 before = harness.system_snapshot()
                 result = {"rows": rows, "width": width, "ane_channels": ane_channels, "cpu_channels": cpu_channels,
-                          "placement": plan, "accuracy": accuracy, "measurements": {}}
+                          "cpu_dtype": args.cpu_dtype, "placement": plan, "accuracy": accuracy, "measurements": {}}
                 for name, (fn, flops) in cases.items():
+                    if args.mlp_only and not name.startswith("mlp_") and name != "handoff":
+                        continue
                     row = harness.time_it(fn)
                     if flops:
                         row["tflops"] = round(flops / (row["median_ms"] * 1e9), 2)
                     result["measurements"][name] = row
-                harness.record("mlx_pi05_engine_profile", result, before, harness.system_snapshot(), out=args.out)
+                rec = harness.record("mlx_pi05_engine_profile", result, before, harness.system_snapshot(), out=args.out)
+                official += rec["label"] == "official"
+                if official == args.rounds:
+                    break
+            if official != args.rounds:
+                raise SystemExit(f"{official}/{args.rounds} official rounds")
         finally:
             pipe.send(False)
             pipe.close()
@@ -209,7 +218,10 @@ def main():
     ap.add_argument("--out", type=Path, default=Path(".scratch/ane-profile.jsonl"))
     ap.add_argument("--ane-channels", type=int, default=4096)
     ap.add_argument("--cpu-channels", type=int, default=1024)
-    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--cpu-dtype", choices=("float32", "float16"), default="float32")
+    ap.add_argument("--mlp-only", action="store_true", help="time the channel split and handoff")
+    ap.add_argument("--rounds", type=int, default=3, help="official rounds required")
+    ap.add_argument("--attempts", type=int, default=9)
     ap.add_argument("--idle-before", type=float, default=7)
     args = ap.parse_args()
     if min(args.ane_channels, args.cpu_channels) < 1 or args.ane_channels + args.cpu_channels >= 16384:
