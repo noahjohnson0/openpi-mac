@@ -44,7 +44,8 @@ Median of three official runs (idle machine verified by the harness), each 30 ti
 | 2 cameras, horizon 50 | 90.3 ms | **83.5 ms** | 115.3 ms |
 | 3 cameras, horizon 50 | 112.1 ms | **104.1 ms** | |
 
-FlashRT: BF16 build `b774cc11`, same checkpoint, images, tokens and noise, end-to-end; its INT8 mode is not compared.
+FlashRT: BF16 build `b774cc11`, same checkpoint, images, tokens and noise, end-to-end. FlashRT's INT8 SmoothQuant
+mode is faster at the LIBERO shape (67.6 ms) and slower at horizon 50; details in docs/PERF.md.
 "Tuned" is opt-in and passes the same accuracy test. Every experiment, including the ones that lost:
 [docs/PERF.md](docs/PERF.md). Neural Engine: [docs/ANE.md](docs/ANE.md).
 
