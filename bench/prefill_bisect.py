@@ -84,12 +84,39 @@ def _relative(actual, expected):
     return {name: val.item() for name, val in results.items()}
 
 
+def _coverage_cases(checkpoint_linears, calibration):
+    vision = {p: _Int8Linear(m, None, 0.5) for p, m in checkpoint_linears.items()
+              if p.startswith("vision.layers.") and not p.endswith(".fc2")}
+    vision_attention = {p: m for p, m in vision.items() if ".self_attn." in p}
+    gemma = {p: _Int8Linear(m, calibration[p], 0.5) for p, m in checkpoint_linears.items() if p.startswith("vlm.")}
+    gemma_no_down = {p: m for p, m in gemma.items() if not p.endswith(".down_proj")}
+    risk_layers = {3, 6, 7, 11, 12, 13, 14, 15}
+    gemma_selective = {p: m for p, m in gemma.items()
+                       if not (p.endswith(".down_proj") and int(p.split(".")[2]) in risk_layers)}
+    return {
+        "gemma": gemma,
+        "gemma-no-down": gemma_no_down,
+        "gemma-selective": gemma_selective,
+        "repaired": gemma | vision,
+        "repaired-no-gemma-down": gemma_no_down | vision,
+        "repaired-selective": gemma_selective | vision,
+        "vision-attention-gemma": vision_attention | gemma,
+        "vision-attention-gemma-no-down": vision_attention | gemma_no_down,
+        "vision-attention-gemma-selective": vision_attention | gemma_selective,
+        "gemma-gate-up-only": {p: m for p, m in gemma.items() if p.endswith((".gate_proj", ".up_proj"))},
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--calibration", type=Path, required=True)
     ap.add_argument("--reference", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--coverage", action="store_true", help="score alternative BF16 coverage on held-out data")
+    ap.add_argument("--dataset", type=Path)
+    ap.add_argument("--stats", type=Path)
+    ap.add_argument("--fixed-reference", type=Path)
     ap.add_argument("--recovery", action="store_true", help="screen the selective quantization candidates")
     ap.add_argument("--cams", type=int, choices=[2, 3], default=2)
     ap.add_argument("--horizon", type=int, choices=[10, 50], default=10)
@@ -112,6 +139,42 @@ def main():
     with np.load(args.reference) as data:
         ref = data["actions"]
     calibration = mx.load(str(args.calibration))
+    if args.coverage:
+        from prefill_accuracy import libero_samples
+
+        if args.dataset is None or args.stats is None or args.fixed_reference is None:
+            ap.error("--coverage requires --dataset, --stats, and --fixed-reference")
+        observations = list(libero_samples(args.dataset, args.stats, "held-out", args.horizon))
+        ids = [row[0] for row in observations]
+        with np.load(args.reference) as data:
+            np.testing.assert_array_equal(ids, data["ids"])
+        with np.load(args.fixed_reference) as data:
+            fixed_reference = data["actions"]
+
+        def score(overrides):
+            model.update_modules(tree_unflatten([(p, overrides.get(p, baseline_leaves[p])) for p in checkpoint_linears]))
+            fixed = np.array(_prefill(policy, inputs)[1])
+            outputs = []
+            for _, images, prompt, state, noise in observations:
+                px, ids, mask, length, st = policy.prepare(images, prompt, state)
+                kv = policy._prefill_impl(px, ids, mask)
+                outputs.append(np.array(policy._denoise(kv, mask, length, st, mx.array(noise))[0]))
+            return fixed, np.stack(outputs)
+
+        fixed_bf16, heldout_bf16 = score({})
+        env = harness.environment()
+        for name, variants in _coverage_cases(checkpoint_linears, calibration).items():
+            fixed, heldout = score(variants)
+            record = {"kind": "coverage", "name": name, "sample_ids": [row[0] for row in observations],
+                      "fixed_bf16": metrics(fixed, fixed_bf16), "fixed_fp32": metrics(fixed, fixed_reference),
+                      "heldout_bf16": metrics(heldout[..., :7], heldout_bf16[..., :7]),
+                      "heldout_fp32": metrics(heldout[..., :7], ref[..., :7]),
+                      "env": env}
+            with args.out.open("a") as out:
+                out.write(harness.redact(json.dumps(record)) + "\n")
+            print(name, f"fixed {record['fixed_fp32']['rel_rms']:.2%}", f"held-out {record['heldout_fp32']['rel_rms']:.2%}", flush=True)
+        return
+
     samples = {}
     model.update_modules(tree_unflatten([(p, _Tap(baseline_leaves[p], p, samples)) for p in checkpoint_linears]))
     expected, bf16 = _prefill(policy, inputs)
