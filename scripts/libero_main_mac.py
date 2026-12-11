@@ -14,6 +14,11 @@ Environment defaults set here (an existing value wins):
 Optional:
   LIBERO_MAX_TASKS=N   evaluate only the first N tasks of the suite (smoke tests);
                        unset = the full suite, as upstream.
+  LIBERO_TASK_IDS=a,b  evaluate only these task ids of the suite (e.g. to record videos).
+  LIBERO_VIDEO_FULL=1  videos for showing, not scoring: main.py saves each frame before its action and stops at
+                       success, so the last 50 ms (the moment of success) are never shown; this appends the
+                       frame after the final action, held for 1 s, and names files per episode instead of
+                       overwriting one file per task. Episodes and scoring are unchanged.
 
 At exit it logs a timing summary: env.step calls and seconds (MuJoCo physics plus camera
 rendering), policy calls and seconds (round trip to the policy server), and wall time.
@@ -69,6 +74,58 @@ if _max_tasks:
         return out
 
     benchmark.get_benchmark_dict = _limited_benchmark_dict
+
+_task_ids = os.environ.get("LIBERO_TASK_IDS")
+if _task_ids:
+    _ids = [int(i) for i in _task_ids.split(",")]
+    _get_dict2 = benchmark.get_benchmark_dict
+
+    def _selected_benchmark_dict():
+        out = {}
+        for name, make_suite in _get_dict2().items():
+
+            def make(make_suite=make_suite):
+                suite = make_suite()
+                get_task, get_init = suite.get_task, suite.get_task_init_states
+                suite.n_tasks = len(_ids)
+                suite.get_task = lambda i: get_task(_ids[i])
+                suite.get_task_init_states = lambda i: get_init(_ids[i])
+                return suite
+
+            out[name] = make
+        return out
+
+    benchmark.get_benchmark_dict = _selected_benchmark_dict
+
+if os.environ.get("LIBERO_VIDEO_FULL"):
+    import imageio
+    import numpy as np
+    from openpi_client import image_tools
+
+    _last = {"obs": None, "n": 0}
+    _step = OffScreenRenderEnv.step
+
+    def _step_keep(self, *a, **kw):
+        out = _step(self, *a, **kw)
+        _last["obs"] = out[0]
+        return out
+
+    OffScreenRenderEnv.step = _step_keep
+    _mimwrite = imageio.mimwrite
+
+    def _mimwrite_full(uri, frames, *a, **kw):
+        frames = list(frames)
+        if _last["obs"] is not None and frames:
+            img = np.ascontiguousarray(_last["obs"]["agentview_image"][::-1, ::-1])  # as main.py: rotate 180
+            size = frames[-1].shape[0]
+            img = image_tools.convert_to_uint8(image_tools.resize_with_pad(img, size, size))
+            frames += [img] * int(kw.get("fps", 10))
+        _last["n"] += 1
+        uri = pathlib.Path(uri)
+        uri = uri.with_name(f"{uri.stem}_ep{_last['n']:03d}{uri.suffix}")
+        return _mimwrite(uri, frames, *a, **kw)
+
+    imageio.mimwrite = _mimwrite_full
 
 _stats = {"steps": 0, "step_s": 0.0, "infers": 0, "infer_s": 0.0, "t0": time.perf_counter()}
 
