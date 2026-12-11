@@ -1,6 +1,6 @@
 """Time representative blocks and operators with the inference checkpoint.
 
-Run under the GPU lock from mac/. Each probe times a compiled graph and an
+Run under the GPU lock from the repository root. Each probe times a compiled graph and an
 evaluation boundary, so the isolated times are not additive.
 """
 

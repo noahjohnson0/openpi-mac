@@ -1,6 +1,6 @@
 """Compare MLX with a separately built FlashRT BF16 Metal ICB.
 
-Run from mac/ with the GPU lock and a Python environment containing both packages.
+Run from the repository root with the GPU lock and a Python environment containing both packages.
 """
 
 from __future__ import annotations
