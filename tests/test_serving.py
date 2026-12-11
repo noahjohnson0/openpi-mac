@@ -8,8 +8,6 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
-import pytest
-
 from openpi_mac.mlx_pi.config import dummy_config
 from openpi_mac.mlx_pi.model import Pi0
 from openpi_mac.mlx_pi.runtime import Policy
@@ -21,6 +19,7 @@ from openpi_mac.serving.norm import normalize
 from openpi_mac.serving.norm import unnormalize
 from openpi_mac.serving.policy import CONFIGS
 from openpi_mac.serving.policy import ServedPolicy
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -142,9 +141,8 @@ def test_fixed_noise_is_deterministic():
 
 def test_server_speaks_openpi_protocol():
     websockets = pytest.importorskip("websockets")
-    from websockets.asyncio.client import connect
-
     from openpi_mac.serving.server import PolicyServer
+    from websockets.asyncio.client import connect
 
     sp, _ = _served()
 
