@@ -147,3 +147,49 @@ def test_ane_vision_and_actions_within_bf16_noise(model_fp32):
     print({"hybrid_actions_vs_gpu": mixed})
     assert mixed["rel_rms"] <= 1.25 * max(r["rel_rms"] for r in gpu_error)
     assert mixed["cos"] >= min(r["cos"] for r in gpu_error) - 1e-4
+
+
+def test_ane_gemma_within_bf16_noise(model_fp32):
+    from openpi_mac.ane.export import DEFAULT_MODEL
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.parity import prefix_from_ref
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+
+    directory = Path(os.environ.get(
+        "OPENPI_MAC_ANE_GEMMA", DEFAULT_MODEL.parent / "pi05_base_gemma_t832",
+    )).expanduser()
+    if not (TRAJ_BF16.exists() and (directory / "config.json").exists()):
+        pytest.skip("needs an exported ANE Gemma program and scripts/dump_trajectory.py output")
+    pytest.importorskip("coremltools")
+    b16 = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
+    policy = Policy(b16, cfg=PolicyConfig(ane_gemma=directory))
+    results = {name: [] for name in ("ane_gpu", "gpu_fp32", "ane_fp32", "torch_fp32")}
+    samples = _seeds(np.load(TRAJ_BF16))
+    assert len(samples) >= 16
+    for ref in samples:
+        prefix = prefix_from_ref(ref, dense=True)
+        state, noise = mx.array(ref["state"]), mx.array(ref["noise"])
+        pixels = mx.concatenate(prefix.images, axis=0)
+        n_img = len(prefix.images) * b16.cfg.vision.num_patches
+        valid = n_img + prefix.tokens.shape[1]
+        pad = policy._gemma.tokens - valid
+        assert pad >= 0
+        tokens = mx.pad(prefix.tokens, [(0, 0), (0, pad)])
+        key_mask = (mx.arange(policy._gemma.tokens) < valid)[None]
+        length = mx.array([valid], dtype=mx.int32)
+        truth = np.array(model_fp32.sample_actions(prefix, state, noise, dense=True))
+        plain = policy._prefill(pixels, tokens, key_mask)
+        mixed = policy._prefill_selected(policy._vision(pixels), policy._language(tokens), key_mask)
+        gpu = np.array(policy._denoise(plain, key_mask, length, state, noise))
+        ane = np.array(policy._denoise(mixed, key_mask, length, state, noise))
+        for label, a, b in (("ane_gpu", ane, gpu), ("gpu_fp32", gpu, truth),
+                            ("ane_fp32", ane, truth), ("torch_fp32", ref["actions"], truth)):
+            results[label].append(metrics(a, b))
+    means = {name: {k: float(np.mean([r[k] for r in rows])) for k in ("rel_rms", "cos")}
+             for name, rows in results.items()}
+    print(json.dumps(means, indent=2))
+    for pair, reference in (("ane_gpu", "gpu_fp32"), ("ane_fp32", "torch_fp32")):
+        assert means[pair]["rel_rms"] <= 1.25 * means[reference]["rel_rms"]
+        assert means[pair]["cos"] >= means[reference]["cos"] - 1e-4
