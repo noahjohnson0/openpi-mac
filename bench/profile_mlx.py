@@ -34,11 +34,12 @@ def main():
     ap.add_argument("--cams", type=int, default=3)
     ap.add_argument("--capture", type=Path, help="capture one warmed policy call (set MTL_CAPTURE_ENABLED=1)")
     args = ap.parse_args()
+    before = harness.system_snapshot()
     model = load_pretrained(MLX_CKPT)
     pol = Policy(model)
     images, state, noise = fixed_inputs(cams=args.cams)
     pixels, tokens, key_mask, length, _ = pol.prepare(images, PROMPT, state)
-    print(json.dumps({"env": harness.environment(), "start": harness.system_snapshot()}), flush=True)
+    print(json.dumps({"env": harness.environment(), "start": before}), flush=True)
 
     if args.capture:
         for _ in range(5):

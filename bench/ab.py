@@ -21,9 +21,11 @@ HERE = Path(__file__).resolve().parent
 LOCK = Path("~/.cache/openpi-mac/gpu.lock").expanduser()
 
 
-def run(cmd: list[str]) -> str:
-    full = ["flock", str(LOCK), sys.executable, *cmd]
-    p = subprocess.run(full, capture_output=True, text=True, env=os.environ)
+def run(cmd: list[str], *, lock_held: bool) -> str:
+    full = [sys.executable, *cmd]
+    if not lock_held:
+        full = ["flock", str(LOCK), *full]
+    p = subprocess.run(full, check=False, capture_output=True, text=True, env=os.environ)
     if p.returncode:
         raise RuntimeError(f"{' '.join(cmd)} failed:\n{p.stderr[-2000:]}")
     return p.stdout
@@ -34,6 +36,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--no-fidelity", action="store_true")
     ap.add_argument("--official", action="store_true", help="retry contended runs until each round is official")
+    ap.add_argument("--lock-held", action="store_true", help="use only when the driver itself is running under flock")
     ap.add_argument("--idle-before", type=float, default=3, help="seconds before each official run's system snapshot")
     ap.add_argument("--out", type=Path)
     ap.add_argument("configs", nargs="+", metavar="NAME=FLAGS")
@@ -55,7 +58,7 @@ def main():
         pending = configs[offset:] + configs[:offset]
         while pending:
             name, flags = pending.pop(0)
-            out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}"])
+            out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}"], lock_held=args.lock_held)
             rec = next(json.loads(line) for line in out.splitlines() if line.startswith("{"))
             print(f"[round {r + 1}] {name:22s} {rec['median_ms']:6.2f} ms  ({rec['label']})", flush=True)
             if args.official and rec["label"] != "official":
@@ -66,7 +69,7 @@ def main():
     fidelity = {}
     if not args.no_fidelity:
         for name, flags in configs:
-            out = run([str(HERE / "fidelity.py"), "check", "--name", name, *flags])
+            out = run([str(HERE / "fidelity.py"), "check", "--name", name, *flags], lock_held=args.lock_held)
             fidelity[name] = json.loads(out[out.index("{"):])
     print(f"\n{'config':22s} {'median':>7s} {'range':>17s} {'p90':>7s} {'prefill':>8s} {'denoise':>8s}  "
           f"{'cos_min/base':>12s} {'maxabs/base':>11s} {'cos_min/fp32':>12s} {'maxabs/fp32':>11s}")
@@ -74,7 +77,7 @@ def main():
         rs = bench[name]
         medians = [r["median_ms"] for r in rs]
         med = statistics.median(medians)
-        spread = f"{min(medians):.2f}–{max(medians):.2f}"
+        spread = f"{min(medians):.2f}-{max(medians):.2f}"
         p90 = statistics.median(r["p90_ms"] for r in rs)
         pre = statistics.median(r.get("prefill_median_ms", float("nan")) for r in rs)
         den = statistics.median(r.get("denoise_median_ms", float("nan")) for r in rs)
