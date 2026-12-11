@@ -4,8 +4,6 @@
   uv run python bench/run.py mlx --fuse --quant expert:8
   uv run python bench/run.py mps --dtype bfloat16 --attn sdpa
   uv run python bench/run.py cuda --attn sdpa [--torch-compile max-autotune]   (Linux/WSL + NVIDIA)
-  uv run python bench/run.py train-mlx --lora      (see openpi_mac.mlx_pi.train)
-  <other venv>/bin/python bench/pi0mlx_bench.py   (tokimoa/pi0-mlx baseline)
 
 Add --idle-before 120 for the cold (post-idle) thermal check.
 """
@@ -25,36 +23,18 @@ import harness  # noqa: E402
 from openpi_mac.sample import PROMPT  # noqa: E402
 from openpi_mac.sample import fixed_inputs  # noqa: E402
 
-MLX_CKPT = Path("~/.cache/openpi-mac/pi05_base_mlx_bf16").expanduser()
+from openpi_mac.config import CHECKPOINT_DIR, DATA_HOME
+from openpi_mac.inference_options import add_mlx_args, policy_from_options
+
+MLX_CKPT = DATA_HOME / "pi05_base_mlx_bf16"
 
 
 def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     """MLX policy from CLI args; shared by the benchmark and bench/fidelity.py."""
     from openpi_mac.mlx_pi.convert import load_pretrained
-    from openpi_mac.mlx_pi.runtime import Policy
-    from openpi_mac.mlx_pi.runtime import PolicyConfig
-    from openpi_mac.mlx_pi.runtime import fuse_projections
-    from openpi_mac.mlx_pi.runtime import kn_layout
-    from openpi_mac.mlx_pi.runtime import quantize
-
-    src = MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
+    src = MLX_CKPT if args.dtype == "bfloat16" else CHECKPOINT_DIR
     model = load_pretrained(src, dtype=args.dtype, action_horizon=action_horizon)
-    if args.fuse:
-        fuse_projections(model, parts=tuple(args.fuse.split("+")))
-    if args.quant:
-        scope, bits = args.quant.split(":")
-        quantize(model, bits=int(bits), scope=scope)
-    if args.kn:
-        kn_layout(model, parts=tuple(args.kn.split("+")))
-    ane_model = args.ane_model if args.vision == "ane" else None
-    return Policy(model, cfg=PolicyConfig(
-        num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
-        discrete_state_input=discrete_state_input,
-        expert_attention=args.expert_attention, siglip_pad_heads=args.siglip_pad_heads,
-        siglip_gelu_fp32=args.siglip_gelu_fp32,
-        fused_vlm_norm=args.fused_vlm_norm, fused_expert_residual=args.fused_expert_residual, evaluation=args.evaluation,
-        ane_model=ane_model, ane_cameras=args.ane_cameras, ane_gemma=args.ane_gemma,
-    ))
+    return policy_from_options(model, args, discrete_state_input)
 
 
 def bench_mlx(args) -> tuple[str, dict]:
@@ -154,32 +134,6 @@ def bench_torch(args) -> tuple[str, dict]:
                 "horizon": cfg.action_horizon})
     name = f"{dev.type}_pi05_{args.dtype}_{args.attn}_s{args.steps}_c{args.cams}"
     return name + (f"_{args.torch_compile}" if args.torch_compile else ""), res
-
-
-def add_mlx_args(ap: argparse.ArgumentParser) -> None:
-    ap.add_argument("--dtype", default="bfloat16")
-    ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
-                    help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
-    ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
-    ap.add_argument("--kn", nargs="?", const="expert", default=None,
-                    help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
-    ap.add_argument("--bucket", type=int, default=32)
-    ap.add_argument("--no-compile", action="store_true")
-    ap.add_argument("--expert-attention", choices=["plain", "packed"], default="plain",
-                    help="pack expert heads that share one K/V head and mask into one query matrix")
-    ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
-    ap.add_argument("--siglip-bf16-gelu", dest="siglip_gelu_fp32", action="store_false",
-                    help="evaluate SigLIP's GELU in bf16 (the LIBERO run's numerics) instead of float32")
-    ap.add_argument("--fused-vlm-norm", action="store_true")
-    ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
-    ap.add_argument("--evaluation", choices=["separate", "overlap"], default="separate")
-    from openpi_mac.ane.export import DEFAULT_MODEL
-
-    ap.add_argument("--vision", choices=["mlx", "ane"], default="mlx")
-    ap.add_argument("--ane-model", type=Path, default=DEFAULT_MODEL)
-    ap.add_argument("--ane-cameras", type=int, help="number of cameras to offload (default: all)")
-    ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
 
 
 def main():

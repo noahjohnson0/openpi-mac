@@ -2,8 +2,7 @@
 
 Same protocol as openpi's scripts/serve_policy.py (src/openpi/serving/websocket_policy_server.py):
 the server sends a metadata dict on connect, then answers each msgpack-numpy observation with
-an action dict carrying `policy_timing` and `server_timing`. Any openpi client works unchanged,
-e.g. examples/libero/main.py or a DROID / ALOHA robot runner.
+an action dict carrying `policy_timing` and `server_timing`. Supported observation schemas are pi05_libero and pi05_droid.
 
   uv run python -m openpi_mac.serving.server --config pi05_libero \
       --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 \
@@ -17,7 +16,8 @@ import asyncio
 import http
 import logging
 import time
-import traceback
+from concurrent.futures import ThreadPoolExecutor
+from openpi_mac.inference_options import add_mlx_args
 
 from openpi_mac.serving import wire
 
@@ -25,8 +25,15 @@ log = logging.getLogger("openpi_mac.serve")
 
 
 class PolicyServer:
-    def __init__(self, policy, host: str = "0.0.0.0", port: int = 8000, log_timing: bool = False):
+    def __init__(self, policy, host: str = "127.0.0.1", port: int = 8000, log_timing: bool = False):
         self.policy, self.host, self.port, self.log_timing = policy, host, port, log_timing
+
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy")
+        self._inflight = 0
+
+    def close(self):
+        self._worker.shutdown(wait=True, cancel_futures=True)
+        self.policy.close()
 
     async def _handler(self, ws):
         import websockets
@@ -40,7 +47,13 @@ class PolicyServer:
                 start = time.monotonic()
                 obs = wire.unpackb(await ws.recv())
                 t = time.monotonic()
-                action = self.policy.infer(obs)
+                if self._inflight >= 8:
+                    await ws.send("Inference queue is full")
+                    continue
+                self._inflight += 1
+                future = asyncio.get_running_loop().run_in_executor(self._worker, self.policy.infer, obs)
+                future.add_done_callback(self._finished)
+                action = await asyncio.shield(future)
                 action["server_timing"] = {"infer_ms": (time.monotonic() - t) * 1000}
                 if prev_total is not None:
                     action["server_timing"]["prev_total_ms"] = prev_total * 1000
@@ -52,9 +65,13 @@ class PolicyServer:
                 log.info("connection from %s closed", ws.remote_address)
                 break
             except Exception:
-                await ws.send(traceback.format_exc())
-                await ws.close(code=1011, reason="Internal server error. Traceback included in previous frame.")
-                raise
+                log.exception("Inference request failed")
+                await ws.send("Inference request failed")
+                await ws.close(code=1011, reason="Inference request failed")
+                break
+
+    def _finished(self, future):
+        self._inflight -= 1
 
     @staticmethod
     def _health(connection, request):
@@ -65,7 +82,7 @@ class PolicyServer:
     async def serve(self) -> None:
         from websockets.asyncio.server import serve
 
-        async with serve(self._handler, self.host, self.port, compression=None, max_size=None,
+        async with serve(self._handler, self.host, self.port, compression=None, max_size=wire.MAX_FRAME,
                          process_request=self._health) as server:
             log.info("serving on %s:%d", self.host, self.port)
             await server.serve_forever()
@@ -79,18 +96,19 @@ def main() -> None:
     ap.add_argument("--config", required=True, choices=sorted(CONFIGS))
     ap.add_argument("--checkpoint", required=True, help="MLX-converted dir (openpi_mac.mlx_pi.convert output)")
     ap.add_argument("--norm-stats", default=None, help="norm_stats.json, or a dir with <asset_id>/norm_stats.json")
-    ap.add_argument("--steps", type=int, default=10, help="flow-matching steps (openpi default 10)")
-    ap.add_argument("--dtype", default="bfloat16")
-    ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
+    add_mlx_args(ap)
     ap.add_argument("--seed", type=int, default=None)
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--log-timing", action="store_true", help="log policy timing for every request")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    policy = load_served_policy(args.config, args.checkpoint, args.norm_stats, num_steps=args.steps,
-                                dtype=args.dtype, seed=args.seed, quant=args.quant)
-    asyncio.run(PolicyServer(policy, args.host, args.port, args.log_timing).serve())
+    policy = load_served_policy(args.config, args.checkpoint, args.norm_stats, seed=args.seed, options=args)
+    server = PolicyServer(policy, args.host, args.port, args.log_timing)
+    try:
+        asyncio.run(server.serve())
+    finally:
+        server.close()
 
 
 if __name__ == "__main__":

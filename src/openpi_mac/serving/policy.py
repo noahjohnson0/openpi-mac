@@ -55,9 +55,9 @@ def libero_inputs(data: dict) -> tuple[dict, np.ndarray]:
 
 def droid_inputs(data: dict) -> tuple[dict, np.ndarray]:
     """openpi DroidInputs for pi0/pi0.5: state = joints (7) + gripper (1)."""
-    grip = np.asarray(data["observation/gripper_position"], dtype=np.float32)
+    grip = np.asarray(data["observation/gripper_position"])
     grip = grip[None] if grip.ndim == 0 else grip
-    state = np.concatenate([np.asarray(data["observation/joint_position"], dtype=np.float32), grip])
+    state = np.concatenate([np.asarray(data["observation/joint_position"]), grip])
     images = {"base_0_rgb": _parse_image(data["observation/exterior_image_1_left"]),
               "left_wrist_0_rgb": _parse_image(data["observation/wrist_image_left"])}
     return images, state
@@ -93,7 +93,21 @@ class ServedPolicy:
         self.norm = norm_stats
         self.rng = np.random.default_rng(seed)
         m = policy.model.cfg
+        if not m.pi05 or cfg.action_horizon != m.action_horizon:
+            raise ValueError("checkpoint does not match the configured pi0.5 policy")
+        for key, dims in (("actions", cfg.output_dims), ("state", 8)):
+            stat = norm_stats.get(key)
+            if stat is None:
+                raise ValueError(f"missing {key} normalization stats")
+            lo, hi = (stat.q01, stat.q99) if cfg.use_quantile_norm else (stat.mean, stat.std)
+            if (lo is None or hi is None or lo.ndim != 1 or lo.shape != hi.shape
+                    or not dims <= lo.size <= m.action_dim or not np.isfinite([lo, hi]).all()
+                    or (cfg.use_quantile_norm and np.any(hi < lo))):
+                raise ValueError(f"invalid {key} normalization stats for {dims} dimensions")
         self._noise_shape = (1, m.action_horizon, m.action_dim)
+
+    def close(self):
+        self.policy.close()
 
     @property
     def metadata(self) -> dict:
@@ -103,16 +117,18 @@ class ServedPolicy:
 
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:
         images, state = self.cfg.inputs(obs)
-        state_n = normalize(state, self.norm["state"], self.cfg.use_quantile_norm) if "state" in self.norm else state
+        if state.shape != (8,):
+            raise ValueError("expected eight state values")
+        state_n = normalize(state, self.norm["state"], self.cfg.use_quantile_norm)
         if noise is None:
             noise = self.rng.standard_normal(self._noise_shape).astype(np.float32)
         t0 = time.monotonic()
-        actions = self.policy(images, _prompt(obs, self.cfg.default_prompt), state_n, noise=noise)
+        actions, timing = self.policy.infer_with_timing(images, _prompt(obs, self.cfg.default_prompt), state_n, noise=noise)
         infer_ms = (time.monotonic() - t0) * 1000
         actions = unnormalize(actions, self.norm["actions"], self.cfg.use_quantile_norm)
         return {
             "actions": np.asarray(actions[..., : self.cfg.output_dims]),
-            "policy_timing": {"infer_ms": infer_ms, **self.policy.last_timing},
+            "policy_timing": {"infer_ms": infer_ms, **timing},
         }
 
 
@@ -128,20 +144,25 @@ def find_norm_stats(path: Path, asset_id: str) -> Path:
 
 def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Path | None = None, *,
                        num_steps: int = 10, dtype: str = "bfloat16", seed: int | None = None,
-                       quant: str | None = None) -> ServedPolicy:
+                       quant: str | None = None, options=None) -> ServedPolicy:
     """checkpoint: MLX-converted dir (or PyTorch safetensors). norm_stats: a norm_stats.json or the
     openpi checkpoint dir (then assets/<asset_id>/norm_stats.json is used)."""
     from openpi_mac.mlx_pi.convert import load_pretrained
-    from openpi_mac.mlx_pi.runtime import Policy
-    from openpi_mac.mlx_pi.runtime import PolicyConfig
-    from openpi_mac.mlx_pi.runtime import quantize
+    from openpi_mac.inference_options import add_mlx_args, policy_from_options
+    import argparse
 
+    if options is None:
+        parser = argparse.ArgumentParser(add_help=False)
+        add_mlx_args(parser)
+        options = parser.parse_args([])
+        options.dtype, options.steps, options.quant = dtype, num_steps, quant
     cfg = CONFIGS[config]
     ckpt = Path(checkpoint).expanduser()
     stats = load_norm_stats(find_norm_stats(Path(norm_stats or ckpt).expanduser(), cfg.asset_id))
-    model = load_pretrained(ckpt, dtype=dtype, action_horizon=cfg.action_horizon)
-    if quant:
-        scope, bits = quant.split(":")
-        quantize(model, bits=int(bits), scope=scope)
-    pol = Policy(model, cfg=PolicyConfig(num_steps=num_steps, discrete_state_input=cfg.discrete_state_input))
-    return ServedPolicy(cfg, pol, stats, seed=seed)
+    model = load_pretrained(ckpt, dtype=options.dtype, action_horizon=cfg.action_horizon)
+    pol = policy_from_options(model, options, cfg.discrete_state_input)
+    try:
+        return ServedPolicy(cfg, pol, stats, seed=seed)
+    except Exception:
+        pol.close()
+        raise
