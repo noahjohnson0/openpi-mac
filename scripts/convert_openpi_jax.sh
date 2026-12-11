@@ -20,28 +20,47 @@ MAC_DIR=$(cd "$(dirname "$0")/.." && pwd); ROOT="$MAC_DIR/third_party/openpi"
 ENV=${5:-$MAC_DIR/.scratch/venv-openpi-jax}
 export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
 
-if [ ! -x "$ENV/bin/python" ]; then
-  uv venv -q -p 3.11 "$ENV"
+# Reject aliases, ancestors and descendants before the upstream converter writes anything.
+python3 - "$CKPT" "$OUT" <<'PYTHON'
+from pathlib import Path
+import sys
+source, destination = (Path(p).resolve() for p in sys.argv[1:])
+if source == destination or source in destination.parents or destination in source.parents:
+    raise SystemExit("checkpoint and output must be separate directories")
+PYTHON
+if [ -e "$OUT" ]; then
+  echo "output already exists: $OUT" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$OUT")"
+STAGE=$(mktemp -d "$(dirname "$OUT")/.openpi-convert.XXXXXXXX")
+trap 'rm -r "$STAGE"' EXIT
+
+if [ ! -f "$ENV/.openpi-ready" ]; then
+  [ -x "$ENV/bin/python" ] || uv venv -q -p 3.11 "$ENV"
   REQ="$ENV/requirements-macos.txt"
   (cd "$ROOT" && uv export --frozen --no-hashes --no-dev --no-emit-project --no-emit-workspace -o "$REQ.all" >/dev/null)
   grep -vE '^(jax-cuda12|nvidia-)' "$REQ.all" > "$REQ"
   VIRTUAL_ENV="$ENV" uv pip install -q -r "$REQ"
   cp -r "$ROOT/src/openpi/models_pytorch/transformers_replace/"* "$ENV/lib/python3.11/site-packages/transformers/"
+  touch "$ENV/.openpi-ready"
 fi
 
 export PYTHONPATH="$ROOT/src:$ROOT/packages/openpi-client/src" JAX_PLATFORMS=cpu
 "$ENV/bin/python" "$ROOT/examples/convert_jax_model_to_pytorch.py" \
-  --checkpoint_dir "$CKPT" --config_name "$CONFIG" --output_path "$OUT" --precision "$PRECISION"
+  --checkpoint_dir "$CKPT" --config_name "$CONFIG" --output_path "$STAGE/model" --precision "$PRECISION"
 if [ -d "$CKPT/assets" ]; then
-  rm -rf "$OUT/assets" && cp -R "$CKPT/assets" "$OUT/assets"
+  [ ! -d "$STAGE/model/assets" ] || rm -r "$STAGE/model/assets"
+  cp -R "$CKPT/assets" "$STAGE/model/assets"
 fi
 
 # Verify: same tensor names as the reference pi0.5 layout and nothing missing.
-"$ENV/bin/python" - "$OUT/model.safetensors" <<'EOF'
+"$ENV/bin/python" - "$STAGE/model/model.safetensors" <<'EOF'
 import sys
 from safetensors import safe_open
 keys = list(safe_open(sys.argv[1], "pt").keys())
 assert any(k.startswith("paligemma_with_expert.gemma_expert.") for k in keys), "no action expert tensors"
 print(f"ok: {len(keys)} tensors in {sys.argv[1]}")
 EOF
+mv "$STAGE/model" "$OUT"
 ls "$OUT"

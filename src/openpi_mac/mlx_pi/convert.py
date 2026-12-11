@@ -7,7 +7,7 @@ Accepted inputs (same tensor names, optional "model." prefix):
 JAX/orbax checkpoints (gs://openpi-assets/...) go through openpi's own JAX->PyTorch converter first.
 
 CLI:
-  python -m openpi_mac.mlx_pi.convert SRC_DIR_OR_FILE OUT_DIR [--pi0] [--dtype bfloat16]
+  python -m openpi_mac.mlx_pi.convert SRC_DIR_OR_FILE OUT_DIR [--dtype bfloat16]
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import time
 import mlx.core as mx
 import mlx.nn as nn
 
+from openpi_mac.mlx_pi.config import GemmaConfig, SiglipConfig
 from openpi_mac.mlx_pi.config import Pi0Config
 from openpi_mac.mlx_pi.config import pi0_config
 from openpi_mac.mlx_pi.config import pi05_config
@@ -82,7 +83,7 @@ def _resolve(path: str | Path) -> Path:
 
 
 def load_pretrained(
-    path: str | Path, cfg: Pi0Config | None = None, dtype: str = "bfloat16", action_horizon: int | None = None
+    path: str | Path, cfg: Pi0Config | None = None, dtype: str | None = None, action_horizon: int | None = None
 ) -> Pi0:
     """Load from an MLX-converted dir (config.json + model.safetensors) or a PyTorch-format file.
 
@@ -96,10 +97,24 @@ def load_pretrained(
     if cfg is None:
         if cfg_file.exists():
             meta = json.loads(cfg_file.read_text())
-            cfg = (pi05_config if meta["pi05"] else pi0_config)(dtype=meta.get("dtype", dtype))
+            if "config" in meta:
+                fields = dict(meta["config"])
+                for name in ("vlm", "expert"):
+                    fields[name] = GemmaConfig(**fields[name])
+                fields["vision"] = SiglipConfig(**fields["vision"])
+                cfg = Pi0Config(**fields)
+            else:
+                cfg = (pi05_config if meta["pi05"] else pi0_config)(dtype=meta.get("dtype", "bfloat16"))
         else:
-            cfg = (pi05_config if detect_pi05(raw) else pi0_config)(dtype=dtype)
+            cfg = (pi05_config if detect_pi05(raw) else pi0_config)(dtype=dtype or "bfloat16")
+            upstream = file.parent / "config.json"
+            if upstream.is_file() and action_horizon is None:
+                action_horizon = json.loads(upstream.read_text()).get("action_horizon")
+    if dtype is not None:
+        cfg = dataclasses.replace(cfg, dtype=dtype)
     if action_horizon is not None:
+        if action_horizon < 1:
+            raise ValueError("action_horizon must be positive")
         cfg = dataclasses.replace(cfg, action_horizon=action_horizon)
     tensors = raw if cfg_file.exists() else convert_tensors(raw, _DTYPES[cfg.dtype])
     model = Pi0(cfg)
