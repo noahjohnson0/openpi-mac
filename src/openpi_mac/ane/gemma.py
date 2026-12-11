@@ -97,6 +97,9 @@ class GemmaPrefill:
             self._layers.append((ane, mx.compile(attention) if compile else attention,
                                  mx.compile(gpu_mlp) if compile else gpu_mlp))
 
+    def close(self):
+        self._worker.shutdown(wait=True, cancel_futures=True)
+
     def __call__(self, hidden: mx.array, mask: mx.array | None) -> list[mx.array]:
         cache = []
         for ane, attention, gpu_mlp in self._layers:

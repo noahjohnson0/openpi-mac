@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 from pathlib import Path
 import time
 from typing import Literal
@@ -25,11 +26,13 @@ from openpi_mac.tokenizer import PaligemmaTokenizer
 
 def resize_with_pad(img: np.ndarray, size: int = 224) -> np.ndarray:
     """openpi image_tools.resize_with_pad: keep aspect, bilinear, center-pad with black. uint8 HWC."""
+    if img.ndim != 3 or img.shape[-1] != 3 or min(img.shape[:2]) < 1:
+        raise ValueError("expected a nonempty HWC RGB image")
     h, w = img.shape[:2]
     if (h, w) == (size, size):
         return img
     ratio = max(w / size, h / size)
-    rh, rw = int(h / ratio), int(w / ratio)
+    rh, rw = max(1, int(h / ratio)), max(1, int(w / ratio))
     small = np.asarray(Image.fromarray(img).resize((rw, rh), Image.BILINEAR))
     out = np.zeros((size, size, 3), dtype=np.uint8)
     top, left = (size - rh) // 2, (size - rw) // 2
@@ -116,7 +119,7 @@ def quantize(model: Pi0, bits: int = 8, group_size: int = 64, scope: str = "vlm"
     mx.eval(model.parameters())
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class PolicyConfig:
     num_steps: int = 10
     compile: bool = True
@@ -139,6 +142,10 @@ class PolicyConfig:
     ane_cameras: int | None = None  # None with ane_model sends every camera to the ANE.
     ane_gemma: str | Path | None = None  # Optional directory of per-layer MLP blocks.
 
+    def __post_init__(self):
+        if self.num_steps < 1 or self.token_bucket < 0:
+            raise ValueError("steps must be positive and token bucket nonnegative")
+
 
 class Policy:
     """Batch-1 robot policy: images + prompt + normalized state -> action chunk [H, action_dim].
@@ -152,6 +159,7 @@ class Policy:
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
         self._ane = None
         self._gemma = None
+        self._reported_fallback = False
         if self.cfg.ane_cameras is not None and (self.cfg.ane_model is None or self.cfg.ane_cameras < 1):
             raise ValueError("ane_cameras requires ane_model and must be positive")
         if self.cfg.ane_model is not None:
@@ -198,7 +206,12 @@ class Policy:
         return [t for kv in self.model.vlm.prefill(x, 0, mask, fused_norm=self.cfg.fused_vlm_norm) for t in kv]
 
     def _prefill_selected(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
-        if self._gemma is None or feats.shape[0] * feats.shape[1] + lang.shape[1] != self._gemma.tokens:
+        if self._gemma is None:
+            return self._feature_prefill(feats, lang, key_mask)
+        if feats.shape[0] * feats.shape[1] + lang.shape[1] != self._gemma.tokens:
+            if not self._reported_fallback:
+                logging.info("Running Gemma prefix on MLX for unmatched ANE token count")
+                self._reported_fallback = True
             return self._feature_prefill(feats, lang, key_mask)
         img = feats.astype(self.model.dtype).reshape(1, -1, feats.shape[-1])
         hidden = mx.concatenate([img, lang], axis=1)
@@ -231,6 +244,8 @@ class Policy:
 
     def _pixels(self, images: dict[str, np.ndarray]) -> np.ndarray:
         keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
+        if not keys:
+            raise ValueError("at least one recognized camera is required")
         return np.stack([to_model_pixels(images[k]) for k in keys])
 
     def submit_vision(self, images: dict[str, np.ndarray]) -> PendingVision:
@@ -244,7 +259,9 @@ class Policy:
         return pix, *self._prepare_prompt(len(pix), prompt, state)
 
     def _prepare_prompt(self, camera_count: int, prompt: str, state: np.ndarray):
-        state = np.asarray(state, dtype=np.float32)
+        state = np.asarray(state)
+        if state.ndim != 1 or state.size > self.model.cfg.action_dim:
+            raise ValueError("expected one state vector within the model action dimension")
         padded = np.zeros(self.model.cfg.action_dim, dtype=np.float32)
         padded[: len(state)] = state
         # openpi tokenizes the *unpadded* state (TokenizePrompt runs before PadStatesAndActions).
@@ -269,7 +286,26 @@ class Policy:
         self, images: dict[str, np.ndarray] | PendingVision, prompt: str, state: np.ndarray,
         noise: np.ndarray | None = None, action_dim: int | None = None,
     ) -> np.ndarray:
+        actions, timing = self.infer_with_timing(images, prompt, state, noise, action_dim)
+        self.last_timing = timing
+        return actions
+
+    def close(self):
+        for encoder in (self._ane, self._gemma):
+            if encoder is not None:
+                encoder.close()
+
+    def infer_with_timing(self, images, prompt, state, noise=None, action_dim=None):
         t0 = time.perf_counter()
+        h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
+        if action_dim is not None and not 1 <= action_dim <= d:
+            raise ValueError("action_dim outside model output dimensions")
+        if noise is not None:
+            noise = np.asarray(noise, dtype=np.float32)
+            if noise.shape == (h, d):
+                noise = noise[None]
+            if noise.shape != (1, h, d):
+                raise ValueError(f"expected noise with shape {(1, h, d)} or {(h, d)}")
         if isinstance(images, PendingVision):
             if self._ane is None or images.encoder is not self._ane:
                 raise ValueError("vision work must come from this policy's submit_vision")
@@ -300,10 +336,10 @@ class Policy:
             actions = self._denoise(kv, key_mask, length, st, nz)
         mx.eval(actions)
         t3 = time.perf_counter()
-        self.last_timing = {
+        timing = {
             "prep_ms": (t1 - t0) * 1e3,
             "prefill_ms": (t2 - t1) * 1e3,
             "denoise_ms": (t3 - t2) * 1e3,
         }
         out = np.array(actions[0])
-        return out[:, :action_dim] if action_dim else out
+        return out[:, :action_dim], timing

@@ -64,6 +64,10 @@ class PaliGemmaWithExpertModel(nn.Module):
         self.gemma_expert.model.embed_tokens = None
 
         self.to_bfloat16_for_selected_params(precision)
+        if precision == "float16":
+            self.paligemma.model.vision_tower.vision_model.embeddings.register_forward_hook(
+                lambda module, inputs, output: output.to(torch.float16)
+            )
 
     def to_bfloat16_for_selected_params(self, precision: Literal["bfloat16", "float16", "float32"] = "bfloat16"):
         if precision in ("bfloat16", "float16"):

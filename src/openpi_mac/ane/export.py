@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
+import tempfile
+import fcntl
 from pathlib import Path
 import time
 
@@ -134,9 +137,18 @@ def compile_model(path: Path) -> Path:
     """Compile an .mlpackage to .mlmodelc next to it (cached); loading the .mlmodelc skips recompiling."""
     import coremltools as ct
 
-    out = path.with_suffix(".mlmodelc")
-    if not out.exists() or out.stat().st_mtime < path.stat().st_mtime:
-        out = Path(ct.utils.compile_model(str(path), str(out)))
+    digest = hashlib.sha256()
+    for child in sorted(p for p in path.rglob("*") if p.is_file()):
+        digest.update(child.relative_to(path).as_posix().encode() + b"\0")
+        with child.open("rb") as source:
+            digest.update(hashlib.file_digest(source, "sha256").digest())
+    out = path.with_name(f"{path.stem}-{digest.hexdigest()[:24]}.mlmodelc")
+    with path.with_suffix(".compile.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not out.is_dir():
+            with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+                built = Path(ct.utils.compile_model(str(path), str(Path(tmp) / "model.mlmodelc")))
+                built.rename(out)
     return out
 
 

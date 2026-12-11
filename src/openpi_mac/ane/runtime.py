@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import BoundedSemaphore
 
 import numpy as np
 
@@ -32,7 +33,11 @@ class AneVision:
             raise FileNotFoundError(f"{path}: export it with python -m openpi_mac.ane.export")
         compiled = compile_model(path) if path.suffix == ".mlpackage" else path
         self._model = CompiledMLModel(str(compiled), compute_units=ComputeUnit.CPU_AND_NE)
+        self._slots = BoundedSemaphore(2)
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="siglip-ane")
+
+    def close(self):
+        self._worker.shutdown(wait=True, cancel_futures=True)
 
     def encode(self, pixels: np.ndarray) -> np.ndarray:
         """Encode NHWC float pixels in [-1, 1], returning camera-major vision tokens."""
@@ -43,5 +48,11 @@ class AneVision:
     def submit(self, pixels: np.ndarray, ane_cameras: int | None) -> PendingVision:
         # The cameras are independent batch entries. Keep their original token order.
         n = len(pixels) if ane_cameras is None else min(ane_cameras, len(pixels))
-        future = self._worker.submit(self.encode, pixels[:n])
+        self._slots.acquire()
+        try:
+            future = self._worker.submit(self.encode, pixels[:n])
+        except BaseException:
+            self._slots.release()
+            raise
+        future.add_done_callback(lambda _: self._slots.release())
         return PendingVision(self, future, pixels[n:], len(pixels))

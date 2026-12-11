@@ -89,6 +89,7 @@ def make_observation(
     device,
     pi05: bool = True,
     action_dim: int = 32,
+    discrete_state_input: bool | None = None,
 ) -> Observation:
     """images: HWC 224x224 uint8 or float in [0,1] (model takes BCHW in [-1,1]); state: normalized to ~[-1, 1]."""
     imgs, masks = {}, {}
@@ -104,7 +105,8 @@ def make_observation(
     padded = np.zeros(action_dim, dtype=np.float32)
     padded[: len(state)] = state
     # openpi tokenizes the unpadded state (TokenizePrompt runs before PadStatesAndActions).
-    tokens, mask = tokenizer.tokenize(prompt, np.asarray(state, dtype=np.float32) if pi05 else None)
+    include_state = pi05 if discrete_state_input is None else discrete_state_input
+    tokens, mask = tokenizer.tokenize(prompt, np.asarray(state) if include_state else None)
     return Observation(
         images=imgs,
         image_masks=masks,
