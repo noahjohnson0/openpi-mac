@@ -134,8 +134,7 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
                        num_steps: int = 10, dtype: str = "bfloat16", seed: int | None = None,
                        quant: str | None = None, prefill_quant: PrefillQuant | None = None,
                        prefill_calibration: str | None = None, smooth_alpha: float = 0.5,
-                       tuned: bool = False, expert_attention: AttentionLayout | None = None,
-                       expert_tensor_matmul: bool = False) -> ServedPolicy:
+                       tuned: bool = False, expert_attention: AttentionLayout | None = None) -> ServedPolicy:
     """checkpoint: MLX-converted dir (or PyTorch safetensors). norm_stats: a norm_stats.json or the
     openpi checkpoint dir (then assets/<asset_id>/norm_stats.json is used)."""
     from openpi_mac.mlx_pi.convert import load_pretrained
@@ -159,7 +158,6 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
     options = PolicyConfig(
         num_steps=num_steps, discrete_state_input=cfg.discrete_state_input,
         prefill_quant=prefill_quant, prefill_calibration=prefill_calibration, smooth_alpha=smooth_alpha,
-        expert_tensor_matmul=expert_tensor_matmul,
     )
     if tuned:
         options = dataclasses.replace(

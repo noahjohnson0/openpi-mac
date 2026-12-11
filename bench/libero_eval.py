@@ -88,8 +88,6 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
         server_cmd.append("--tuned")
     if args.expert_attention:
         server_cmd += ["--expert-attention", args.expert_attention]
-    if args.expert_tensor_matmul:
-        server_cmd.append("--expert-tensor-matmul")
     client_cmd = [str(CLIENT_PY), str(WRAPPER), "--args.host", "127.0.0.1", "--args.port", str(port),
                   "--args.task-suite-name", suite, "--args.num-trials-per-task", str(args.trials),
                   "--args.video-out-path", str(log_dir / "videos")]
@@ -135,7 +133,6 @@ def main() -> None:
     add_prefill_quant_args(ap)
     ap.add_argument("--tuned", action="store_true", help="use the tuned MLX benchmark settings")
     ap.add_argument("--expert-attention", choices=["plain", "packed", "split-kv"])
-    ap.add_argument("--expert-tensor-matmul", action="store_true")
     args = ap.parse_args()
 
     out_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
@@ -153,7 +150,7 @@ def main() -> None:
                                 "num_steps": args.steps, "quant": args.quant, "parallel": args.parallel,
                                 "prefill_quant": args.prefill_quant, "prefill_calibration": args.prefill_calibration,
                                 "smooth_alpha": args.smooth_alpha, "tuned": args.tuned,
-                                "expert_attention": args.expert_attention, "expert_tensor_matmul": args.expert_tensor_matmul,
+                                "expert_attention": args.expert_attention,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
                    "env": env, "system_before": before}
             f.write(harness.redact(json.dumps(rec)) + "\n")

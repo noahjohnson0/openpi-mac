@@ -91,7 +91,6 @@ def main():
     ap.add_argument("--horizon", type=int, default=10)
     ap.add_argument("--name", default="bf16")
     ap.add_argument("--split-kv", action="store_true")
-    ap.add_argument("--vlm-array-mask", action="store_true")
     add_prefill_quant_args(ap)
     args = ap.parse_args()
     if args.synthetic and args.mode == "calibrate":
@@ -142,7 +141,6 @@ def main():
     variant = Policy(model, cfg=dataclasses.replace(
         tuned, prefill_quant=args.prefill_quant, prefill_calibration=args.prefill_calibration,
         smooth_alpha=args.smooth_alpha, expert_attention="split-kv" if args.split_kv else "packed",
-        vlm_array_mask=args.vlm_array_mask,
     ))
     actions = np.stack([variant(im, prompt, st, nz) for _, im, prompt, st, nz in samples])
     dims = 32 if args.synthetic else 7

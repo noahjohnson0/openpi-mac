@@ -207,3 +207,31 @@ def test_inference_options_match_plain_policy(pi05, opts):
         ref = plain(images, "x", state, noise)
         out = variant(images, "x", state, noise)
         np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-5)
+
+
+def test_calibrated_int8_policy_matches_dummy_bf16(tmp_path):
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
+    from openpi_mac.mlx_pi.prefill_quant import observe_prefill
+    from openpi_mac.sample import fixed_inputs
+
+    if not has_tensor_units():
+        pytest.skip("requires Metal tensor units")
+    mx.random.seed(12)
+    model = Pi0(dummy_config(dtype="bfloat16"))
+    images, state, noise = fixed_inputs(seed=2, cams=2, action_horizon=model.cfg.action_horizon)
+    opts = PolicyConfig(num_steps=3, token_bucket=0)
+    expected = Policy(model, _Tok(), opts)(images, "test", state, noise)
+
+    calibration = tmp_path / "maxima.safetensors"
+    with observe_prefill(model) as observers:
+        observer = Policy(model, _Tok(), dataclasses.replace(opts, compile=False))
+        pixels, tokens, mask, _, _ = observer.prepare(images, "test", state)
+        mx.eval(observer._prefill(pixels, tokens, mask))
+        mx.save_safetensors(str(calibration), {path: site.maximum for path, site in observers.items()})
+
+    policy = Policy(model, _Tok(), dataclasses.replace(
+        opts, prefill_quant="metal-int8", prefill_calibration=str(calibration),
+    ))
+    error = metrics(policy(images, "test", state, noise), expected)
+    assert error["rel_rms"] < 0.03 and error["cos"] > 0.999, error

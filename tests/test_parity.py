@@ -102,7 +102,7 @@ def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(fp32_trajectories):
 @pytest.mark.parametrize("opts", [
     {"expert_attention": "packed"}, {"fused_vlm_norm": True}, {"fused_expert_residual": True},
     {"siglip_pad_heads": True}, {"evaluation": "overlap"},
-    {"expert_attention": "split-kv", "token_bucket": 0}, {"vlm_array_mask": True, "token_bucket": 0},
+    {"expert_attention": "split-kv", "token_bucket": 0},
 ])
 def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):
     from openpi_mac.mlx_pi.parity import metrics

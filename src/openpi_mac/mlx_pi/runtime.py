@@ -16,14 +16,12 @@ from openpi_mac.ane.runtime import PendingVision
 from openpi_mac.mlx_pi.config import GEMMA_2B
 from openpi_mac.mlx_pi.config import SiglipConfig
 from openpi_mac.mlx_pi.gemma import AttentionLayout
-from openpi_mac.mlx_pi.metal import thin_matmul
 from openpi_mac.mlx_pi.model import Pi0
 from openpi_mac.mlx_pi.model import Prefix
 from openpi_mac.mlx_pi.model import PrefixCache
 from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
 from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
-from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
 from openpi_mac.mlx_pi.prefill_quant import quantize_prefill
 from openpi_mac.tokenizer import PaligemmaTokenizer
 
@@ -101,28 +99,6 @@ def kn_layout(model: Pi0, parts=("expert",)) -> int:
     return n
 
 
-class _ExpertTensorLinear(nn.Module):
-    def __init__(self, linear: nn.Linear):
-        super().__init__()
-        self.weight = linear.weight
-
-    def __call__(self, x: mx.array) -> mx.array:
-        rows = x.size // x.shape[-1]
-        if x.dtype == self.weight.dtype == mx.bfloat16 and 8 <= rows <= 64 and mx.default_device() == mx.gpu:
-            return thin_matmul(x, self.weight)
-        return x @ self.weight.T
-
-
-def _expert_tensor_matmul(model: Pi0) -> None:
-    if not has_tensor_units():
-        raise ValueError("expert tensor matmul requires a GPU with Metal tensor units")
-    for layer in model.expert.layers:
-        for module in (layer.self_attn, layer.mlp):
-            for name, linear in list(module.children().items()):
-                if type(linear) is nn.Linear and "bias" not in linear:
-                    setattr(module, name, _ExpertTensorLinear(linear))
-
-
 def quantize(model: Pi0, bits: int = 8, group_size: int = 64, scope: str = "vlm") -> None:
     """Quantize Linear layers. scope: 'vlm' (PaliGemma LM), 'vlm+vision', 'expert', or 'all'.
 
@@ -155,8 +131,6 @@ class PolicyConfig:
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
     expert_attention: AttentionLayout = "plain"
-    expert_tensor_matmul: bool = False
-    vlm_array_mask: bool = False
     prefill_quant: PrefillQuant | None = None
     prefill_calibration: str | None = None
     smooth_alpha: float = 0.5
@@ -187,9 +161,7 @@ class Policy:
         if self.cfg.prefill_quant is not None:
             if self.cfg.ane_model is not None or self.cfg.ane_gemma is not None:
                 raise ValueError("prefill quantization requires MLX vision and Gemma")
-            quantize_prefill(model, self.cfg.prefill_quant, self.cfg.prefill_calibration, self.cfg.smooth_alpha)
-        if self.cfg.expert_tensor_matmul:
-            _expert_tensor_matmul(model)
+            quantize_prefill(model, self.cfg.prefill_calibration, self.cfg.smooth_alpha)
         self._ane = None
         self._gemma = None
         if self.cfg.ane_cameras is not None and (self.cfg.ane_model is None or self.cfg.ane_cameras < 1):
@@ -235,9 +207,6 @@ class Policy:
         img = feats.astype(self.model.dtype).reshape(1, -1, feats.shape[-1])
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
-        if mask is None and self.cfg.vlm_array_mask:
-            # An all-valid array mask can select the fused D256 path on M5.
-            mask = mx.ones((1, 1, 1, x.shape[1]), dtype=mx.bool_)
         return [t for kv in self.model.vlm.prefill(x, 0, mask, fused_norm=self.cfg.fused_vlm_norm) for t in kv]
 
     def _prefill_selected(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:

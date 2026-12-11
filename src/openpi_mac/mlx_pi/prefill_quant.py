@@ -14,7 +14,7 @@ from mlx.utils import tree_map_with_path
 
 from openpi_mac.mlx_pi.model import Pi0
 
-PrefillQuant = Literal["affine8", "mxfp8", "metal-int8"]
+PrefillQuant = Literal["metal-int8"]
 
 
 def add_prefill_quant_args(parser):
@@ -161,8 +161,8 @@ def _int8_matmul():
     )
 
 
-class _QuantizedLinear(nn.Module):
-    def __init__(self, linear: nn.Linear, mode: PrefillQuant, maxima: mx.array | None, alpha: float):
+class _Int8Linear(nn.Module):
+    def __init__(self, linear: nn.Linear, maxima: mx.array | None, alpha: float):
         super().__init__()
         w = linear.weight.astype(mx.float32)
         if maxima is None:
@@ -174,42 +174,16 @@ class _QuantizedLinear(nn.Module):
             self.inverse = mx.reciprocal(scale)
             w = w * scale
         self.bias = linear.get("bias")
-        self.mode = mode
         self.out_width = w.shape[0]
-        self.group_size = {"mxfp8": 32, "metal-int8": 128}.get(mode, 64)
-        self.padded_width = -(-w.shape[-1] // self.group_size) * self.group_size
+        self.padded_width = -(-w.shape[-1] // 128) * 128
         w = _pad_last(w, self.padded_width)
-        if mode == "metal-int8":
-            scale = mx.max(mx.abs(w), axis=-1) / 127
-            self.scales = mx.where(scale > 0, scale, 1)
-            self.weight = mx.clip(mx.round(w / self.scales[:, None]), -127, 127).astype(mx.int8)
-        else:
-            scheme = "mxfp8" if mode == "mxfp8" else "affine"
-            self.weight, self.scales, *biases = mx.quantize(
-                w.astype(linear.weight.dtype), group_size=self.group_size, bits=8, mode=scheme,
-            )
-            self.offset = biases[0] if biases else None
+        scale = mx.max(mx.abs(w), axis=-1) / 127
+        self.scales = mx.where(scale > 0, scale, 1)
+        self.weight = mx.clip(mx.round(w / self.scales[:, None]), -127, 127).astype(mx.int8)
         mx.eval(self.parameters())
 
     def __call__(self, x: mx.array) -> mx.array:
         rows = x.size // x.shape[-1]
-        if self.mode == "metal-int8":
-            y = self._metal(x, rows)
-        else:
-            shape = x.shape
-            if self.inverse is not None:
-                x = (x.astype(mx.float32) * self.inverse).astype(x.dtype)
-            x = _pad_last(x.reshape(rows, shape[-1]), self.padded_width)
-            if self.mode == "mxfp8":
-                y = mx.qqmm(x, self.weight, self.scales, mode="mxfp8")
-            else:
-                y = mx.quantized_matmul(x, self.weight, self.scales, self.offset, group_size=self.group_size, bits=8)
-            if self.bias is not None:
-                y = y + self.bias
-            return y.reshape(*shape[:-1], self.out_width)
-        return y.reshape(*x.shape[:-1], self.out_width)
-
-    def _metal(self, x: mx.array, rows: int) -> mx.array:
         scale_input = self.inverse if self.inverse is not None else mx.ones((2,), dtype=mx.float32)
         threads = 256
         codes, scales = _quantize_rows()(
@@ -227,16 +201,16 @@ class _QuantizedLinear(nn.Module):
                       ("TM", tile_rows), ("TN", tile_cols), ("GROUPS", groups), ("HAS_BIAS", self.bias is not None)],
             grid=(-(-self.out_width // tile_cols) * groups * 32, -(-rows // tile_rows), 1),
             threadgroup=(groups * 32, 1, 1), output_shapes=[(rows, self.out_width)], output_dtypes=[x.dtype],
-        )[0]
+        )[0].reshape(*x.shape[:-1], self.out_width)
 
 
-def quantize_prefill(model: Pi0, mode: PrefillQuant, calibration: str | Path | None, alpha: float = 0.5) -> None:
+def quantize_prefill(model: Pi0, calibration: str | Path | None, alpha: float = 0.5) -> None:
     """Replace eligible prefix linears. SmoothQuant uses independent per-input-channel scales."""
     if not 0 <= alpha <= 1:
         raise ValueError("SmoothQuant alpha must be between 0 and 1")
     if model.dtype != mx.bfloat16:
         raise ValueError("prefill quantization requires a BF16 model")
-    if mode == "metal-int8" and not has_tensor_units():
+    if not has_tensor_units():
         raise ValueError("Metal INT8 requires an M5-class GPU and the Metal tensor API")
     maxima = mx.load(str(calibration)) if calibration is not None else None
 
@@ -246,6 +220,6 @@ def quantize_prefill(model: Pi0, mode: PrefillQuant, calibration: str | Path | N
         observed = None if maxima is None else maxima.get(path)
         if maxima is not None and (observed is None or observed.shape != (layer.weight.shape[-1],)):
             raise ValueError(f"calibration is missing a matching input scale for {path}")
-        return _QuantizedLinear(layer, mode, observed, alpha)
+        return _Int8Linear(layer, observed, alpha)
 
     model.update_modules(tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module))
