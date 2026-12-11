@@ -103,7 +103,7 @@ def _quantize_rows():
                     value = float(x[row * K + j]);
                     if (SMOOTH) value *= inverse[j];
                 }
-                codes[row * PADDED + j] = char(clamp(rint(value * reciprocal), -127.0f, 127.0f));
+                codes[row * PADDED + j] = int8_t(clamp(rint(value * reciprocal), -127.0f, 127.0f));
             }
         """,
     )
@@ -124,10 +124,10 @@ def _int8_matmul():
             using Shape = metal::dextents<int, 2>;
             const int first_row = int(threadgroup_position_in_grid.y) * TM;
             const int first_column = int(threadgroup_position_in_grid.x) * TN;
-            auto matrix_x = metal::tensor<device char, Shape, metal::tensor_inline>(
-                const_cast<device char*>(x), Shape(K, M), metal::array<int, 2>{1, K});
-            auto matrix_w = metal::tensor<device char, Shape, metal::tensor_inline>(
-                const_cast<device char*>(w), Shape(K, N), metal::array<int, 2>{1, K});
+            auto matrix_x = metal::tensor<device int8_t, Shape, metal::tensor_inline>(
+                const_cast<device int8_t*>(reinterpret_cast<device const int8_t*>(x)), Shape(K, M), metal::array<int, 2>{1, K});
+            auto matrix_w = metal::tensor<device int8_t, Shape, metal::tensor_inline>(
+                const_cast<device int8_t*>(reinterpret_cast<device const int8_t*>(w)), Shape(K, N), metal::array<int, 2>{1, K});
             auto a = matrix_x.slice(0, first_row);
             auto b = matrix_w.slice(0, first_column);
 
