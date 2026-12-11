@@ -152,9 +152,13 @@ class Policy:
     # Pure functions of arrays so mx.compile can trace them.
     def _prefill_impl(self, images: mx.array, tokens: mx.array, key_mask: mx.array | None) -> list[mx.array]:
         m = self.model
+        lang = scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
+        return self._prefill_embedded(images, lang, key_mask)
+
+    def _prefill_embedded(self, images: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
+        m = self.model
         feats = m.vision(images, pad_heads=self.cfg.siglip_pad_heads).astype(m.dtype)
         img = feats.reshape(1, -1, feats.shape[-1])
-        lang = scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
         kv = m.vlm.prefill(x, 0, mask, fused_norm=self.cfg.fused_vlm_norm)
