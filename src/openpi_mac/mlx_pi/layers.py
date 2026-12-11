@@ -6,6 +6,7 @@ import math
 
 import mlx.core as mx
 import mlx.nn as nn
+from openpi_mac.mlx_pi.metal import rms_affine
 
 
 class RMSNorm(nn.Module):
@@ -16,7 +17,9 @@ class RMSNorm(nn.Module):
         self.weight = mx.zeros((dim,), dtype=mx.float32)
         self.eps = eps
 
-    def __call__(self, x: mx.array, cond: mx.array | None = None) -> tuple[mx.array, None]:
+    def __call__(self, x: mx.array, cond: mx.array | None = None, *, fused: bool = False) -> tuple[mx.array, None]:
+        if fused and x.ndim == 3 and x.shape[-1] <= 4096 and mx.default_device() == mx.gpu:
+            return rms_affine(x, self.weight, self.eps, adaptive=False), None
         # mx.fast.rms_norm accumulates in float32; feeding float32 input keeps the (1 + w)
         # multiply in float32 too, matching openpi before the final cast.
         out = mx.fast.rms_norm(x.astype(mx.float32), 1.0 + self.weight, self.eps)
@@ -39,10 +42,13 @@ class AdaRMSNorm(nn.Module):
         precomputes it once per step of the fixed time grid."""
         return self.dense(cond.astype(self.dense.weight.dtype)).astype(mx.float32)
 
-    def __call__(self, x: mx.array, cond: mx.array) -> tuple[mx.array, mx.array]:
-        return self.apply(x, self.modulation(cond))
+    def __call__(self, x: mx.array, cond: mx.array, *, fused: bool = False) -> tuple[mx.array, mx.array]:
+        return self.apply(x, self.modulation(cond), fused=fused)
 
-    def apply(self, x: mx.array, mod: mx.array) -> tuple[mx.array, mx.array]:
+    def apply(self, x: mx.array, mod: mx.array, *, fused: bool = False) -> tuple[mx.array, mx.array]:
+        if fused and x.ndim == 3 and x.shape[-1] <= 4096 and mx.default_device() == mx.gpu:
+            gate = mod[:, None, 2 * x.shape[-1] :].astype(x.dtype)
+            return rms_affine(x, mod, self.eps, adaptive=True), gate
         if x.ndim == 3:
             mod = mod[:, None, :]
         scale, shift, gate = mx.split(mod, 3, axis=-1)

@@ -76,8 +76,8 @@ def main():
         med = statistics.median(medians)
         spread = f"{min(medians):.2f}–{max(medians):.2f}"
         p90 = statistics.median(r["p90_ms"] for r in rs)
-        pre = statistics.median(r["prefill_median_ms"] for r in rs)
-        den = statistics.median(r["denoise_median_ms"] for r in rs)
+        pre = statistics.median(r.get("prefill_median_ms", float("nan")) for r in rs)
+        den = statistics.median(r.get("denoise_median_ms", float("nan")) for r in rs)
         f = fidelity.get(name, {})
         b, t = f.get("vs_baseline", {}), f.get("vs_torch_fp32", {})
         print(f"{name:22s} {med:7.2f} {spread:>17s} {p90:7.2f} {pre:8.2f} {den:8.2f}  {b.get('cos_min', float('nan')):12.6f} "

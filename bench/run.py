@@ -46,8 +46,13 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
         quantize(model, bits=int(bits), scope=scope)
     if args.kn:
         kn_layout(model, parts=tuple(args.kn.split("+")))
-    return Policy(model, cfg=PolicyConfig(num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
-                                         discrete_state_input=discrete_state_input))
+    return Policy(model, cfg=PolicyConfig(
+        num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
+        discrete_state_input=discrete_state_input, vlm_attention=args.vlm_attention,
+        expert_attention=args.expert_attention, siglip_pad_heads=args.siglip_pad_heads,
+        fused_vlm_norm=args.fused_vlm_norm, fused_expert_norm=args.fused_expert_norm,
+        update_kv=args.update_kv, evaluation=args.evaluation,
+    ))
 
 
 def bench_mlx(args) -> tuple[str, dict]:
@@ -55,12 +60,12 @@ def bench_mlx(args) -> tuple[str, dict]:
 
     pol = build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)
     images, state, noise = fixed_inputs(cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
-    splits: dict[str, list[float]] = {"prefill_ms": [], "denoise_ms": [], "prep_ms": []}
+    splits: dict[str, list[float]] = {}
 
     def run():
         pol(images, PROMPT, state, noise)
-        for k in splits:
-            splits[k].append(pol.last_timing[k])
+        for k, value in pol.last_timing.items():
+            splits.setdefault(k, []).append(value)
 
     mx.reset_peak_memory()
     res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
@@ -72,7 +77,7 @@ def bench_mlx(args) -> tuple[str, dict]:
     res.update(
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
          "quant": args.quant, "kn": args.kn, "compile": not args.no_compile, "token_bucket": args.bucket,
-         "horizon": pol.model.cfg.action_horizon, "discrete_state_input": args.discrete_state_input}
+         "horizon": pol.model.cfg.action_horizon, **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
@@ -124,12 +129,19 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
-                    help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
+                    help="fuse projections in any combination of 'expert', 'vlm' and 'vision'")
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
     ap.add_argument("--kn", nargs="?", const="expert", default=None,
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--vlm-attention", choices=["plain", "packed", "fused"], default="plain")
+    ap.add_argument("--expert-attention", choices=["plain", "packed", "fused", "segmented"], default="plain")
+    ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
+    ap.add_argument("--fused-vlm-norm", action="store_true")
+    ap.add_argument("--fused-expert-norm", action="store_true")
+    ap.add_argument("--update-kv", action="store_true", help="allocate suffix space once and update it each step")
+    ap.add_argument("--evaluation", choices=["separate", "overlap", "joint"], default="separate")
 
 
 def main():

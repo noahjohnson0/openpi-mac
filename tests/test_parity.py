@@ -78,3 +78,33 @@ def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
            "torch_cos_min": min(r["cos"] for r in torch_err)})
     assert mean(ours, "rel_rms") <= 1.25 * mean(torch_err, "rel_rms")
     assert mean(ours, "cos") >= mean(torch_err, "cos") - 1e-4
+
+
+@pytest.mark.parametrize("opts", [
+    {"vlm_attention": "packed"}, {"vlm_attention": "fused"},
+    {"expert_attention": "packed"}, {"expert_attention": "fused"}, {"expert_attention": "segmented"},
+    {"fused_vlm_norm": True}, {"fused_expert_norm": True}, {"siglip_pad_heads": True},
+    {"update_kv": True}, {"evaluation": "overlap"}, {"evaluation": "joint"},
+])
+def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.sample import PROMPT
+
+    model, inputs, ref = bf16_policy_case
+    result = Policy(model, cfg=PolicyConfig(**opts))(inputs[0], PROMPT, inputs[1], inputs[2])
+    error = metrics(result, ref)
+    assert error["rel_rms"] < 0.022 and error["cos"] > 0.9997, error
+
+
+@pytest.fixture(scope="module")
+def bf16_policy_case():
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.sample import PROMPT
+    from openpi_mac.sample import fixed_inputs
+
+    model = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16")
+    images, state, noise = fixed_inputs()
+    return model, (images, state, noise), Policy(model)(images, PROMPT, state, noise)

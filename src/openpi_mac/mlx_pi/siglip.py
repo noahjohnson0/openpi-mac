@@ -18,15 +18,21 @@ class SiglipAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.width, cfg.width)
         self.out_proj = nn.Linear(cfg.width, cfg.width)
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, *, pad_heads: bool = False) -> mx.array:
         b, n, _ = x.shape
 
         def heads(t):
             return t.reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
 
-        q, k, v = heads(self.q_proj(x)), heads(self.k_proj(x)), heads(self.v_proj(x))
+        projections = mx.split(self.qkv_proj(x), 3, axis=-1) if "qkv_proj" in self else (
+            self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        )
+        q, k, v = map(heads, projections)
+        if pad_heads and self.head_dim == 72 and x.dtype in (mx.bfloat16, mx.float16):
+            pad = [(0, 0)] * 3 + [(0, 24)]
+            q, k, v = (mx.pad(t, pad) for t in (q, k, v))
         o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5)
-        return self.out_proj(o.transpose(0, 2, 1, 3).reshape(b, n, -1))
+        return self.out_proj(o[..., : self.head_dim].transpose(0, 2, 1, 3).reshape(b, n, -1))
 
 
 class SiglipMLP(nn.Module):
@@ -47,8 +53,8 @@ class SiglipLayer(nn.Module):
         self.layer_norm2 = nn.LayerNorm(cfg.width, eps=cfg.eps)
         self.mlp = SiglipMLP(cfg)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        x = x + self.self_attn(self.layer_norm1(x))
+    def __call__(self, x: mx.array, *, pad_heads: bool = False) -> mx.array:
+        x = x + self.self_attn(self.layer_norm1(x), pad_heads=pad_heads)
         return x + self.mlp(self.layer_norm2(x))
 
 
@@ -75,11 +81,11 @@ class SiglipVision(nn.Module):
         self.checkpoint = False
         self.dtype = mx.bfloat16  # compute dtype for the encoder; set by Pi0
 
-    def __call__(self, pixels_nhwc: mx.array) -> mx.array:
+    def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False) -> mx.array:
         """pixels in [-1, 1], [N, 224, 224, 3] -> [N, 256, out_width] (no 1/sqrt(d) scaling, as openpi)."""
         x = self.embeddings(pixels_nhwc)
         x = x.astype(self.dtype)
         for layer in self.layers:
-            x = mx.checkpoint(layer)(x) if self.checkpoint else layer(x)
+            x = mx.checkpoint(layer)(x) if self.checkpoint else layer(x, pad_heads=pad_heads)
         x = self.post_layernorm(x)
         return self.projector(x)

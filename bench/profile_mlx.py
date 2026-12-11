@@ -23,7 +23,8 @@ from run import MLX_CKPT
 
 
 def probe(name, fn, *args):
-    compiled = mx.compile(fn)
+    # Use a new function identity after changing a weight layout.
+    compiled = mx.compile(lambda *inputs: fn(*inputs))
     mx.eval(*args)
     print(json.dumps({"probe": name, **harness.time_it(lambda: mx.eval(compiled(*args)))}), flush=True)
 
@@ -62,15 +63,26 @@ def main():
         proj(v).reshape(v.shape[0], v.shape[1], va.num_heads, va.head_dim).transpose(0, 2, 1, 3)
         for proj in (va.q_proj, va.k_proj, va.v_proj)
     )
-    probe("vision_sdpa", lambda q, k, v: mx.fast.scaled_dot_product_attention(q, k, v, scale=va.head_dim**-0.5),
-          vq, vk, vv)
+    def vision_attention(q, k, v):
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=va.head_dim**-0.5)
+
+    def padded_vision_attention(q, k, v):
+        pad = [(0, 0)] * 3 + [(0, 24)]
+        return vision_attention(*(mx.pad(t, pad) for t in (q, k, v)))[..., :72]
+
+    probe("vision_sdpa", vision_attention, vq, vk, vv)
+    probe("vision_sdpa_padded", padded_vision_attention, vq, vk, vv)
 
     vl = model.vlm.layers[0]
     h, _ = vl.input_layernorm(prefix)
     pq, pk, pv = vl.self_attn.qkv(h, 0)
     probe("vlm_rmsnorm", lambda x: [layer.input_layernorm(x)[0] for layer in model.vlm.layers], prefix)
-    probe("vlm_sdpa", lambda q, k, v: mx.fast.scaled_dot_product_attention(q, k, v, scale=vl.self_attn.scale, mask=mask),
-          pq, pk, pv)
+    def vlm_attention(q, k, v, force_fused=False):
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=vl.self_attn.scale, mask=mask,
+                                                     force_fused=force_fused)
+
+    probe("vlm_sdpa", vlm_attention, pq, pk, pv)
+    probe("vlm_sdpa_fused", lambda q, k, v: vlm_attention(q, k, v, True), pq, pk, pv)
 
     ex = model.expert.layers[0]
     suffix = model.action_in_proj(mx.array(noise)).astype(model.dtype)

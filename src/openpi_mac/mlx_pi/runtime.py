@@ -44,16 +44,24 @@ def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
 
     def cat(*lins):
         w = mx.concatenate([l.weight for l in lins], axis=0)
-        out = nn.Linear(w.shape[1], w.shape[0], bias=False)
+        bias = "bias" in lins[0]
+        out = nn.Linear(w.shape[1], w.shape[0], bias=bias)
         out.weight = w
+        if bias:
+            out.bias = mx.concatenate([l.bias for l in lins])
         return out
 
     for p in parts:
         for layer in getattr(model, p).layers:
-            a, m = layer.self_attn, layer.mlp
+            a = layer.self_attn
+            if p == "vlm" and layer is model.vlm.layers[-1]:
+                continue  # only K/V are needed in the final prefix layer
             a.qkv_proj = cat(a.q_proj, a.k_proj, a.v_proj)
             for n in ("q_proj", "k_proj", "v_proj"):
                 delattr(a, n)
+            if p == "vision":
+                continue
+            m = layer.mlp
             m.gate_up_proj = cat(m.gate_proj, m.up_proj)
             for n in ("gate_proj", "up_proj"):
                 delattr(m, n)
@@ -123,6 +131,13 @@ class PolicyConfig:
     # openpi's pi05_libero is trained with discrete_state_input=False: prompt only, state unused.
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
+    vlm_attention: str = "plain"
+    expert_attention: str = "plain"
+    siglip_pad_heads: bool = False
+    fused_vlm_norm: bool = False
+    fused_expert_norm: bool = False
+    update_kv: bool = False
+    evaluation: str = "separate"
 
 
 class Policy:
@@ -142,27 +157,44 @@ class Policy:
         mx.eval(self._mods)
         self._prefill = mx.compile(self._prefill_impl) if self.cfg.compile else self._prefill_impl
         self._denoise = mx.compile(self._denoise_impl) if self.cfg.compile else self._denoise_impl
+        if self.cfg.evaluation == "joint":
+            self._infer = mx.compile(self._infer_impl) if self.cfg.compile else self._infer_impl
         self.last_timing: dict[str, float] = {}
 
     # Pure functions of arrays so mx.compile can trace them.
     def _prefill_impl(self, images: mx.array, tokens: mx.array, key_mask: mx.array | None) -> list[mx.array]:
         m = self.model
-        feats = m.vision(images).astype(m.dtype)  # [n_cam, 256, W], cameras batched
+        feats = m.vision(images, pad_heads=self.cfg.siglip_pad_heads).astype(m.dtype)
         img = feats.reshape(1, -1, feats.shape[-1])
         lang = scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
-        return [t for kv in m.vlm.prefill(x, 0, mask) for t in kv]
+        kv = m.vlm.prefill(x, 0, mask, attention=self.cfg.vlm_attention, fused_norm=self.cfg.fused_vlm_norm)
+        return [t for pair in kv for t in pair]
 
     def _denoise_impl(self, kv_flat, key_mask, length, state, noise):
         m = self.model
         kv = [(kv_flat[2 * i], kv_flat[2 * i + 1]) for i in range(len(kv_flat) // 2)]
         cache = PrefixCache(kv=kv, key_mask=key_mask, length=length, contiguous=True)
+        suffix_tokens = noise.shape[1] + (0 if m.cfg.pi05 else 1)
+        suffix_inputs = m.suffix_inputs(cache, noise.shape[0], suffix_tokens)
+        if self.cfg.update_kv:
+            # Give each layer a request-local buffer so MLX can reuse its storage
+            # when the next step replaces the suffix.
+            padding = [(0, 0), (0, 0), (0, suffix_tokens), (0, 0)]
+            for i, (k, v) in enumerate(kv):
+                kv[i] = mx.pad(k, padding), mx.pad(v, padding)
         dt = -1.0 / self.cfg.num_steps
         x_t = noise
         for i in range(self.cfg.num_steps):
-            x_t = x_t + dt * m.velocity(cache, state, x_t, self._temb[i], self._mods[i])
+            velocity = m.velocity(cache, state, x_t, self._temb[i], self._mods[i], suffix_inputs=suffix_inputs,
+                                  attention=self.cfg.expert_attention, fused_norm=self.cfg.fused_expert_norm,
+                                  update_cache=self.cfg.update_kv)
+            x_t = x_t + dt * velocity
         return x_t
+
+    def _infer_impl(self, pixels, tokens, key_mask, length, state, noise):
+        return self._denoise_impl(self._prefill_impl(pixels, tokens, key_mask), key_mask, length, state, noise)
 
     def prepare(self, images: dict[str, np.ndarray], prompt: str, state: np.ndarray):
         keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
@@ -195,12 +227,21 @@ class Policy:
         h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
         nz = mx.array(noise) if noise is not None else mx.random.normal((1, h, d))
         t1 = time.perf_counter()
-        kv = self._prefill(pix, tokens, key_mask)
-        mx.eval(kv)
-        t2 = time.perf_counter()
-        actions = self._denoise(kv, key_mask, length, st, nz)
-        mx.eval(actions)
-        t3 = time.perf_counter()
-        self.last_timing = {"prep_ms": (t1 - t0) * 1e3, "prefill_ms": (t2 - t1) * 1e3, "denoise_ms": (t3 - t2) * 1e3}
+        self.last_timing = {"prep_ms": (t1 - t0) * 1e3}
+        if self.cfg.evaluation == "joint":
+            actions = self._infer(pix, tokens, key_mask, length, st, nz)
+            mx.eval(actions)
+            self.last_timing["model_ms"] = (time.perf_counter() - t1) * 1e3
+        else:
+            kv = self._prefill(pix, tokens, key_mask)
+            if self.cfg.evaluation == "overlap":
+                mx.async_eval(kv)
+                actions = self._denoise(kv, key_mask, length, st, nz)
+            mx.eval(kv)
+            t2 = time.perf_counter()
+            if self.cfg.evaluation != "overlap":
+                actions = self._denoise(kv, key_mask, length, st, nz)
+            mx.eval(actions)
+            self.last_timing.update(prefill_ms=(t2 - t1) * 1e3, denoise_ms=(time.perf_counter() - t2) * 1e3)
         out = np.array(actions[0])
         return out[:, :action_dim] if action_dim else out
