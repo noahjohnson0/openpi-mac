@@ -3,8 +3,10 @@
 Protocol:
   * snapshot top processes, GPU utilization (ioreg), memory pressure, thermal state, power
     source, Low Power Mode, and record them next to the numbers;
-  * an "official" run needs: other processes < 10% CPU total, GPU idle, AC power,
-    Low Power Mode off. Otherwise the record is labelled "contended";
+  * an "official" run needs, before it starts: other processes < 10% CPU total, GPU idle,
+    AC power, Low Power Mode off; and after it ends: other processes still < 10% CPU.
+    Otherwise the record is labelled "contended". The GPU is not checked after the run:
+    the utilization counter then still shows the benchmark's own work;
   * >= 5 warmup iterations, >= 30 timed iterations, fixed inputs/seeds, median/p90/p99;
   * record git commit and library versions.
 """
@@ -95,7 +97,9 @@ def system_snapshot() -> dict:
 def environment() -> dict:
     env = {
         "git_commit": _sh(f"git -C {Path(__file__).resolve().parent} rev-parse --short HEAD").strip(),
-        "git_dirty": bool(_sh(f"git -C {Path(__file__).resolve().parent} status --porcelain -uno").strip()),
+        # results/ is excluded: benchmark records are appended to tracked files there.
+        "git_dirty": bool(_sh(f"git -C {Path(__file__).resolve().parent.parent} status --porcelain -uno -- . "
+                              "':(exclude)results'").strip()),
         "machine": _sh("sysctl -n machdep.cpu.brand_string").strip() if MAC
         else _sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip(),
         "gpu": None if MAC else _sh("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader").strip(),
@@ -146,10 +150,14 @@ def time_it(fn: Callable[[], None], warmup: int = 5, iters: int = 30) -> dict:
     }
 
 
+def _contended_after(after: dict | None) -> bool:
+    return bool(after) and after["other_cpu_pct"] >= 10
+
+
 def record(name: str, result: dict, before: dict, after: dict | None = None, out: Path | None = None) -> dict:
     rec = {
         "name": name,
-        "label": "contended" if (before["contended"] or (after or {}).get("contended")) else "official",
+        "label": "contended" if (before["contended"] or _contended_after(after)) else "official",
         "result": result,
         "env": environment(),
         "system_before": before,
@@ -161,5 +169,7 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
         f.write(json.dumps(rec) + "\n")
     print(json.dumps({"name": name, "label": rec["label"], **result}))
     if rec["label"] == "contended":
-        print("  contended:", "; ".join(before["contention_reasons"]))
+        why = before["contention_reasons"] + ([f"after: other processes use {after['other_cpu_pct']:.0f}% CPU"]
+                                              if _contended_after(after) else [])
+        print("  contended:", "; ".join(why))
     return rec

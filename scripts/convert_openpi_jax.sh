@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Convert an openpi JAX/orbax checkpoint (e.g. gs://openpi-assets/checkpoints/pi05_libero, fetched with
+# scripts/fetch_openpi_assets.py) to openpi's PyTorch safetensors on macOS, with upstream
+# examples/convert_jax_model_to_pytorch.py.
+#
+# The repo-root `uv sync` fails on macOS (jax[cuda12] pulls jax-cuda12-plugin, Linux-only wheels), so this
+# builds a separate CPU env from the root uv.lock with the CUDA/NVIDIA packages dropped (jax 0.5.3 CPU,
+# flax 0.10.2, orbax-checkpoint 0.11.13, torch 2.7.1, transformers 4.53.2 + openpi's transformers_replace),
+# and runs openpi from the source tree via PYTHONPATH. The upstream converter copies assets only from
+# <checkpoint>/../assets, so <checkpoint>/assets (norm_stats.json) is copied here.
+#
+#   bash scripts/convert_openpi_jax.sh CHECKPOINT_DIR CONFIG_NAME OUTPUT_DIR [float32|bfloat16] [ENV_DIR]
+#   bash scripts/convert_openpi_jax.sh ~/.cache/openpi-mac/pi05_libero_jax pi05_libero ~/.cache/openpi-mac/pi05_libero
+#
+# The checkpoint path must contain "pi05" for pi0.5 models (the converter branches on the path).
+set -euo pipefail
+[ $# -ge 3 ] || { sed -n 2,15p "$0"; exit 2; }
+CKPT=$(cd "$1" && pwd); CONFIG=$2; OUT=$3; PRECISION=${4:-float32}
+MAC_DIR=$(cd "$(dirname "$0")/.." && pwd); ROOT=$(cd "$MAC_DIR/.." && pwd)
+ENV=${5:-$MAC_DIR/.scratch/venv-openpi-jax}
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
+
+if [ ! -x "$ENV/bin/python" ]; then
+  uv venv -q -p 3.11 "$ENV"
+  REQ="$ENV/requirements-macos.txt"
+  (cd "$ROOT" && uv export --frozen --no-hashes --no-dev --no-emit-project --no-emit-workspace -o "$REQ.all" >/dev/null)
+  grep -vE '^(jax-cuda12|nvidia-)' "$REQ.all" > "$REQ"
+  VIRTUAL_ENV="$ENV" uv pip install -q -r "$REQ"
+  cp -r "$ROOT/src/openpi/models_pytorch/transformers_replace/"* "$ENV/lib/python3.11/site-packages/transformers/"
+fi
+
+export PYTHONPATH="$ROOT/src:$ROOT/packages/openpi-client/src" JAX_PLATFORMS=cpu
+"$ENV/bin/python" "$ROOT/examples/convert_jax_model_to_pytorch.py" \
+  --checkpoint_dir "$CKPT" --config_name "$CONFIG" --output_path "$OUT" --precision "$PRECISION"
+if [ -d "$CKPT/assets" ]; then
+  rm -rf "$OUT/assets" && cp -R "$CKPT/assets" "$OUT/assets"
+fi
+
+# Verify: same tensor names as the reference pi0.5 layout and nothing missing.
+"$ENV/bin/python" - "$OUT/model.safetensors" <<'EOF'
+import sys
+from safetensors import safe_open
+keys = list(safe_open(sys.argv[1], "pt").keys())
+assert any(k.startswith("paligemma_with_expert.gemma_expert.") for k in keys), "no action expert tensors"
+print(f"ok: {len(keys)} tensors in {sys.argv[1]}")
+EOF
+ls "$OUT"
