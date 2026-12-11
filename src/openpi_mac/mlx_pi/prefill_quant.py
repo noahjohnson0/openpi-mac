@@ -199,7 +199,7 @@ class _Int8Linear(nn.Module):
 
     def _multiply(self, codes: mx.array, scales: mx.array, dtype: mx.Dtype) -> mx.array:
         rows = codes.shape[0]
-        tile_rows, tile_cols, groups = 32, 64, 2
+        tile_rows, tile_cols, groups = 32, 128, 4
         bias = self.bias if self.bias is not None else mx.zeros((2,), dtype=dtype)
         return _int8_matmul()(
             inputs=[codes, self.weight, scales, self.scales, bias],
@@ -234,7 +234,9 @@ def quantize_prefill(model: Pi0, calibration: str | Path | None, alpha: float = 
             return layer
         if path.startswith("vision.") or path.endswith(".down_proj"):
             return layer
-        observed = None if maxima is None else maxima.get(path)
+        # These projections share one activation before fusion.
+        source = path.replace(".qkv_proj", ".k_proj").replace(".gate_up_proj", ".gate_proj")
+        observed = None if maxima is None else maxima.get(source)
         if maxima is not None and (observed is None or observed.shape != (layer.weight.shape[-1],)):
             raise ValueError(f"calibration is missing a matching input scale for {path}")
         return _Int8Linear(layer, observed, alpha)

@@ -91,6 +91,7 @@ def main():
     ap.add_argument("--horizon", type=int, default=10)
     ap.add_argument("--name", default="bf16")
     ap.add_argument("--split-kv", action="store_true")
+    ap.add_argument("--fuse-vlm", action="store_true")
     add_prefill_quant_args(ap)
     args = ap.parse_args()
     if args.synthetic and args.mode == "calibrate":
@@ -136,6 +137,8 @@ def main():
     # Quantization replaces the original projection weights, so reload the checkpoint.
     model = load_pretrained(args.checkpoint, dtype="bfloat16", action_horizon=args.horizon)
     fuse_projections(model, parts=("expert",))
+    if args.fuse_vlm:
+        fuse_projections(model, parts=("vlm",))
     if args.prefill_quant is None:
         kn_layout(model, parts=("vlm",))
     variant = Policy(model, cfg=dataclasses.replace(
@@ -145,7 +148,7 @@ def main():
     actions = np.stack([variant(im, prompt, st, nz) for _, im, prompt, st, nz in samples])
     dims = 32 if args.synthetic else 7
     record = {"name": args.name, "sample_ids": ids, "dims": dims, "cams": args.cams, "horizon": args.horizon,
-              "policy": dataclasses.asdict(variant.cfg), "env": harness.environment(),
+              "policy": dataclasses.asdict(variant.cfg), "fuse_vlm": args.fuse_vlm, "env": harness.environment(),
               "vs_bf16": _summarize(actions[..., :dims], plain[..., :dims])}
     if args.prefill_calibration:
         record["calibration_sha256"] = hashlib.sha256(Path(args.prefill_calibration).read_bytes()).hexdigest()
