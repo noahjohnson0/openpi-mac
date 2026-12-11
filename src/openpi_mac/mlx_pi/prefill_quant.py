@@ -210,7 +210,7 @@ class _QuantizedLinear(nn.Module):
         return y.reshape(*x.shape[:-1], self.out_width)
 
     def _metal(self, x: mx.array, rows: int) -> mx.array:
-        scale_input = self.inverse if self.inverse is not None else mx.array(1.0)
+        scale_input = self.inverse if self.inverse is not None else mx.ones((2,), dtype=mx.float32)
         threads = 256
         codes, scales = _quantize_rows()(
             inputs=[x, scale_input],
@@ -220,7 +220,7 @@ class _QuantizedLinear(nn.Module):
             output_shapes=[(rows, self.padded_width), (rows,)], output_dtypes=[mx.int8, mx.float32],
         )
         tile_rows, tile_cols, groups = 32, 64, 2
-        bias = self.bias if self.bias is not None else mx.array(0.0, dtype=x.dtype)
+        bias = self.bias if self.bias is not None else mx.zeros((2,), dtype=x.dtype)
         return _int8_matmul()(
             inputs=[codes, self.weight, scales, self.scales, bias],
             template=[("T", x.dtype), ("M", rows), ("N", self.out_width), ("K", self.padded_width),

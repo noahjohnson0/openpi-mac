@@ -12,16 +12,18 @@ from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
 
 
 @pytest.mark.parametrize("mode", ["affine8", "mxfp8", "metal-int8"])
-def test_prefill_linear_near_bf16(mode):
+@pytest.mark.parametrize("smooth,bias", [(True, True), (False, False)])
+def test_prefill_linear_near_bf16(mode, smooth, bias):
     if mode == "metal-int8" and not has_tensor_units():
         pytest.skip("requires Metal tensor units")
     rng = np.random.default_rng(17)
     # Non-aligned dimensions exercise padding and the partial output tile.
     x = mx.array(rng.normal(size=(2, 19, 112)), mx.bfloat16)
-    linear = nn.Linear(112, 80)
+    linear = nn.Linear(112, 80, bias=bias)
     linear.weight = mx.array(rng.normal(0, 0.08, size=(80, 112)), mx.bfloat16)
-    linear.bias = mx.array(rng.normal(0, 0.05, size=80), mx.bfloat16)
-    maxima = mx.max(mx.abs(x.astype(mx.float32)), axis=(0, 1))
+    if bias:
+        linear.bias = mx.array(rng.normal(0, 0.05, size=80), mx.bfloat16)
+    maxima = mx.max(mx.abs(x.astype(mx.float32)), axis=(0, 1)) if smooth else None
     quantized = _QuantizedLinear(linear, mode, maxima, alpha=0.5)
     actual = np.array(quantized(x).astype(mx.float32))
     expected = np.array(linear(x).astype(mx.float32))
