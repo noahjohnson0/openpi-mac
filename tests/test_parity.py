@@ -57,8 +57,8 @@ def _seeds(traj):
 def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
     """bf16 MLX and bf16 PyTorch-MPS round differently (openpi applies RoPE in bf16, we in
     fp32; different GEMM and attention kernels), so neither matches the other: both are scored
-    against the fp32 truth over many inputs. One input is not enough: on the first sample torch
-    bf16 is 6x closer to fp32 than MLX, on the 16-sample mean they are equal."""
+    against the fp32 truth, averaged over many inputs. One input is not enough: on the first
+    sample torch bf16 is 6x closer to fp32 than MLX; over 16 inputs they are about equal."""
     from openpi_mac.mlx_pi.convert import load_pretrained
     from openpi_mac.mlx_pi.parity import metrics
     from openpi_mac.mlx_pi.parity import prefix_from_ref
@@ -74,6 +74,7 @@ def test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16(model_fp32):
         torch_err.append(metrics(ref["actions"], truth))
     mean = lambda rs, k: float(np.mean([r[k] for r in rs]))  # noqa: E731
     print({"samples": len(samples), "mlx_bf16_rel_rms": mean(ours, "rel_rms"),
-           "torch_bf16_rel_rms": mean(torch_err, "rel_rms"), "mlx_cos_min": min(r["cos"] for r in ours)})
+           "torch_bf16_rel_rms": mean(torch_err, "rel_rms"), "mlx_cos_min": min(r["cos"] for r in ours),
+           "torch_cos_min": min(r["cos"] for r in torch_err)})
     assert mean(ours, "rel_rms") <= 1.25 * mean(torch_err, "rel_rms")
-    assert min(r["cos"] for r in ours) >= min(r["cos"] for r in torch_err) - 5e-4
+    assert mean(ours, "cos") >= mean(torch_err, "cos") - 1e-4

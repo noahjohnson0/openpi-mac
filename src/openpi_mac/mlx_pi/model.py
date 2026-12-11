@@ -59,10 +59,12 @@ def sinusoidal_time_embedding_np(t: np.ndarray, dim: int, min_period=4e-3, max_p
 
 
 def scale_language(emb: mx.array, width: int, dtype: mx.Dtype) -> mx.array:
-    """Gemma's input scaling, emb * sqrt(width), done as openpi does it: in float32 with one
-    rounding to `dtype`. A bf16 constant would be 45.25, not 45.2548: a -1.1e-4 bias on every
-    language embedding, which the flow integration turns into a coherent drift of the actions."""
-    return (emb.astype(mx.float32) * math.sqrt(width)).astype(dtype)
+    """Gemma's input scaling emb * sqrt(width), as in openpi's JAX model, which the checkpoints
+    were trained with (src/openpi/models/gemma.py: `x *= jnp.sqrt(self.embed_dim).astype(x.dtype)`):
+    the constant is rounded to the compute dtype (45.25 in bf16, not 45.2548). openpi's PyTorch
+    port multiplies by the exact value instead. Over 16 inputs the JAX form is also the closer
+    of the two to the fp32 result (mean action rel RMS 0.0255 vs 0.0298, scripts/bf16_ablate.py)."""
+    return emb.astype(dtype) * mx.array(math.sqrt(width), dtype=dtype)
 
 
 class Pi0(nn.Module):
