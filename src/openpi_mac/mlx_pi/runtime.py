@@ -15,6 +15,7 @@ from PIL import Image
 from openpi_mac.ane.runtime import PendingVision
 from openpi_mac.mlx_pi.config import GEMMA_2B
 from openpi_mac.mlx_pi.config import SiglipConfig
+from openpi_mac.mlx_pi.gemma import AttentionLayout
 from openpi_mac.mlx_pi.model import Pi0
 from openpi_mac.mlx_pi.model import Prefix
 from openpi_mac.mlx_pi.model import PrefixCache
@@ -127,7 +128,8 @@ class PolicyConfig:
     # openpi's pi05_libero is trained with discrete_state_input=False: prompt only, state unused.
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
-    expert_attention: Literal["plain", "packed"] = "plain"
+    expert_attention: AttentionLayout = "plain"
+    vlm_array_mask: bool = False
     siglip_pad_heads: bool = False
     # SigLIP GELU in float32 (as PyTorch computes it). False = bf16 GELU, used for the published LIBERO run.
     siglip_gelu_fp32: bool = True
@@ -195,6 +197,9 @@ class Policy:
         img = feats.astype(self.model.dtype).reshape(1, -1, feats.shape[-1])
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
+        if mask is None and self.cfg.vlm_array_mask:
+            # An all-valid array mask can select the fused D256 path on M5.
+            mask = mx.ones((1, 1, 1, x.shape[1]), dtype=mx.bool_)
         return [t for kv in self.model.vlm.prefill(x, 0, mask, fused_norm=self.cfg.fused_vlm_norm) for t in kv]
 
     def _prefill_selected(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
@@ -224,7 +229,7 @@ class Policy:
         for i in range(self.cfg.num_steps):
             velocity = m.velocity(
                 cache, state, x_t, self._temb[i], self._mods[i],
-                pack_queries=self.cfg.expert_attention == "packed", fused_residual=self.cfg.fused_expert_residual,
+                attention_layout=self.cfg.expert_attention, fused_residual=self.cfg.fused_expert_residual,
             )
             x_t = x_t + dt * velocity
         return x_t

@@ -50,7 +50,7 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     return Policy(model, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=args.bucket,
         discrete_state_input=discrete_state_input,
-        expert_attention=args.expert_attention, siglip_pad_heads=args.siglip_pad_heads,
+        expert_attention=args.expert_attention, vlm_array_mask=args.vlm_array_mask, siglip_pad_heads=args.siglip_pad_heads,
         siglip_gelu_fp32=args.siglip_gelu_fp32,
         fused_vlm_norm=args.fused_vlm_norm, fused_expert_residual=args.fused_expert_residual, evaluation=args.evaluation,
         ane_model=ane_model, ane_cameras=args.ane_cameras, ane_gemma=args.ane_gemma,
@@ -166,8 +166,9 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
-    ap.add_argument("--expert-attention", choices=["plain", "packed"], default="plain",
+    ap.add_argument("--expert-attention", choices=["plain", "packed", "split-kv"], default="plain",
                     help="pack expert heads that share one K/V head and mask into one query matrix")
+    ap.add_argument("--vlm-array-mask", action="store_true", help="use an all-valid array mask for dense VLM attention")
     ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
     ap.add_argument("--siglip-bf16-gelu", dest="siglip_gelu_fp32", action="store_false",
                     help="evaluate SigLIP's GELU in bf16 (the LIBERO run's numerics) instead of float32")
