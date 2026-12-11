@@ -240,6 +240,131 @@ flock "$HOME/.cache/openpi-mac/gpu.lock" \
     '
 ```
 
+## FlashRT BF16 and SmoothQuant comparison
+
+M5 Max Mac Studio, 40 GPU cores, macOS 27.2, MLX 0.32.4, PyTorch 2.14.1. OpenPI Mac `db4ee1f` and FlashRT `b774cc11`. Same pi05_base checkpoint, seed-0 synthetic RGB cameras, prompt token IDs, and noise. All cases run 10 steps, with 12 prompt tokens at horizon 10 and 48 at horizon 50. MLX uses the original tuned configuration with BF16 SigLIP GELU.
+
+FlashRT uses exact-length Metal ICB plans. INT8 uses the all-eligible W8A8 setup with prefix-only SmoothQuant at alpha 0.5 and shape-matched synthetic seeds 1–4 for calibration. The plan records 108 quantized vision calls, 70 prefix calls and 720 decode calls. [FlashRT PR #253](https://github.com/flashrt-project/FlashRT/pull/253)
+
+End-to-end includes preprocessing. Prepared starts from host pixels, prompt embeddings and noise. Both return raw CPU actions. The FP32 reference uses the standalone MLX model with TF32 disabled. For three cameras and horizon 50, the FP32 reference agreed with the cached PyTorch FP32 actions at 1.94e-6 relative RMS.
+
+Each table entry summarizes three official interleaved runs under the GPU lock after five warmups and 30 timed calls each. P50 ranges show the lowest and highest run medians.
+
+| Cameras | Horizon | Backend | Boundary | p50 (ms) | p50 range (ms) | p90 (ms) | Label |
+|---:|---:|---|---|---:|---:|---:|---|
+| 2 | 10 | Tuned MLX BF16 | end-to-end | 79.17 | 79.17–79.25 | 79.29 | official |
+| 2 | 10 | Tuned MLX BF16 | prepared | 79.16 | 79.08–79.21 | 79.23 | official |
+| 2 | 10 | FlashRT BF16 | end-to-end | 89.19 | 89.19–89.20 | 89.24 | official |
+| 2 | 10 | FlashRT BF16 | prepared | 88.88 | 88.86–88.90 | 88.92 | official |
+| 2 | 10 | FlashRT INT8 | end-to-end | 67.63 | 67.62–67.63 | 67.65 | official |
+| 2 | 10 | FlashRT INT8 | prepared | 67.32 | 67.30–67.33 | 67.35 | official |
+| 2 | 50 | Tuned MLX BF16 | end-to-end | 83.22 | 83.21–83.26 | 83.37 | official |
+| 2 | 50 | Tuned MLX BF16 | prepared | 83.06 | 83.04–83.07 | 83.17 | official |
+| 2 | 50 | FlashRT BF16 | end-to-end | 115.36 | 115.35–115.38 | 115.39 | official |
+| 2 | 50 | FlashRT BF16 | prepared | 114.95 | 114.94–114.96 | 115.00 | official |
+| 2 | 50 | FlashRT INT8 | end-to-end | 83.65 | 83.64–83.66 | 83.70 | official |
+| 2 | 50 | FlashRT INT8 | prepared | 83.25 | 83.24–83.26 | 83.33 | official |
+| 3 | 50 | Tuned MLX BF16 | end-to-end | 104.02 | 103.91–104.03 | 104.18 | official |
+| 3 | 50 | Tuned MLX BF16 | prepared | 103.72 | 103.65–103.72 | 103.78 | official |
+| 3 | 50 | FlashRT BF16 | end-to-end | 144.29 | 144.29–144.32 | 144.39 | official |
+| 3 | 50 | FlashRT BF16 | prepared | 143.74 | 143.74–143.75 | 143.83 | official |
+| 3 | 50 | FlashRT INT8 | end-to-end | 106.20 | 106.19–106.21 | 106.25 | official |
+| 3 | 50 | FlashRT INT8 | prepared | 105.66 | 105.65–105.66 | 105.70 | official |
+
+The driver retried four contended runs at 2/10, four at 2/50, and five at 3/50.
+
+| Cameras | Horizon | Backend | Cosine vs MLX BF16 | Rel. RMS vs MLX BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
+|---:|---:|---|---:|---:|---:|---:|
+| 2 | 10 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999962 | 0.93% |
+| 2 | 10 | FlashRT BF16 | 0.999982 | 0.73% | 0.999956 | 0.94% |
+| 2 | 10 | FlashRT INT8 | 0.999413 | 3.67% | 0.999626 | 2.91% |
+| 2 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999073 | 4.71% |
+| 2 | 50 | FlashRT BF16 | 0.999915 | 1.37% | 0.999315 | 3.97% |
+| 2 | 50 | FlashRT INT8 | 0.996493 | 9.13% | 0.997755 | 7.00% |
+| 3 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999900 | 1.52% |
+| 3 | 50 | FlashRT BF16 | 0.999850 | 1.93% | 0.999949 | 1.06% |
+| 3 | 50 | FlashRT INT8 | 0.997054 | 7.86% | 0.997680 | 6.93% |
+
+### Findings
+
+FlashRT INT8 had 14.6% lower end-to-end latency than tuned MLX BF16 at two
+cameras and horizon 10. Tuned MLX BF16 had the lowest median in both timing boundaries at
+horizon 50 for both camera counts. Relative RMS is the norm of the action
+difference divided by the norm of the reference, over all 32 raw action
+channels of the single timed observation.
+
+The native three-camera, horizon-50 case completed for FlashRT BF16 and INT8.
+Direct Metal dispatch and ICB replay returned identical actions. Prepared and
+end-to-end calls also returned identical actions within each backend. FlashRT's
+shared pipeline permits both view counts and the native attention dispatch
+uses the runtime count. [Shared pipeline](https://github.com/flashrt-project/FlashRT/blob/b774cc11bb866e1a593581ba889645b184c9f5e1/flash_rt/models/pi05/torch_pipeline.py#L40)
+[Native vision dispatch](https://github.com/flashrt-project/FlashRT/blob/b774cc11bb866e1a593581ba889645b184c9f5e1/flash_rt/hardware/apple_native/plan.py#L692)
+
+Both FlashRT variants used the INT8-enabled library built at
+`b774cc11bb866e1a593581ba889645b184c9f5e1`. The BF16 plan uses the default
+floating-point lowering. The standalone OpenPI Mac revision was
+`db4ee1f80e105de19a52707c5dbff00696a02b43`.
+
+The [raw comparison records](../results/flashrt_compare.jsonl) retain all 67 attempts.
+
+### Reproduce the BF16 and SmoothQuant sweep
+
+Run from the repository root on the M5 Max Mac Studio. The nested benchmark worktree
+preserves the recorded OpenPI Mac source revision, and the driver remains outside
+that worktree so the timing harness sees a clean tree.
+
+```bash
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
+mkdir -p .scratch
+scratch="$PWD/.scratch"
+git worktree add --detach "$scratch/openpi-benchmark" db4ee1f80e105de19a52707c5dbff00696a02b43
+cp bench/compare_flashrt_smoothquant.py "$scratch/"
+git clone --filter=blob:none https://github.com/flashrt-project/FlashRT.git "$scratch/FlashRT"
+git -C "$scratch/FlashRT" switch --detach b774cc11bb866e1a593581ba889645b184c9f5e1
+(
+    cd "$scratch/FlashRT"
+    uv venv --python 3.12 .venv
+    uv pip install --python .venv/bin/python -e '.[apple]' -e ../openpi-benchmark \
+        'torch==2.14.1' 'mlx==0.32.4' 'numpy==2.5.4' \
+        'sentencepiece==0.2.3' 'pillow==13.0.0'
+    bash scripts/apple/build_native.sh .cache/apple-int8 --int8-experiment
+)
+```
+
+Generate the three FP32 references and check the three-camera case. Then run the
+timed sweep with the GPU lock held.
+
+```bash
+cd "$scratch/openpi-benchmark"
+export PYTHONPATH="$PWD/src:$PWD/bench"
+mkdir -p .scratch
+for shape in 2:10 2:50 3:50; do
+    cams=${shape%:*}
+    horizon=${shape#*:}
+    tag=c${cams}-h${horizon}
+    flock "$HOME/.cache/openpi-mac/gpu.lock" env MLX_ENABLE_TF32=0 ../FlashRT/.venv/bin/python -u ../compare_flashrt_smoothquant.py \
+        --flashrt ../FlashRT --cams "$cams" --horizon "$horizon" \
+        --reference ".scratch/ref-$tag.npz" --out ".scratch/timing-$tag.jsonl" --mode reference
+done
+flock "$HOME/.cache/openpi-mac/gpu.lock" env -u MLX_ENABLE_TF32 ../FlashRT/.venv/bin/python -u ../compare_flashrt_smoothquant.py \
+    --flashrt ../FlashRT --cams 3 --horizon 50 --reference .scratch/ref-c3-h50.npz \
+    --out .scratch/timing-c3-h50.jsonl --mode check
+
+flock "$HOME/.cache/openpi-mac/gpu.lock" \
+    env -u MLX_ENABLE_TF32 -u MTL_DEBUG_LAYER -u MTL_SHADER_VALIDATION \
+        -u MTL_CAPTURE_ENABLED -u PYTORCH_MPS_TRACE_SIGNPOSTS bash -c '
+    set -e
+    for shape in 2:10 2:50 3:50; do
+        cams=${shape%:*}
+        horizon=${shape#*:}
+        tag=c${cams}-h${horizon}
+        ../FlashRT/.venv/bin/python -u ../compare_flashrt_smoothquant.py \
+            --flashrt ../FlashRT --cams "$cams" --horizon "$horizon" \
+            --reference ".scratch/ref-$tag.npz" --out ".scratch/timing-$tag.jsonl"
+    done
+'
+```
+
 ## Reproduction
 
 Run from the repository root in a clean checkout on the Mac Studio at the table's commit. The rejected flags
