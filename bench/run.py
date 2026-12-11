@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 from pathlib import Path
 import statistics
 import sys
@@ -140,6 +141,8 @@ def bench_mlx(args) -> tuple[str, dict]:
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
     ) + (f"_kn{args.kn.replace('+', '')}" if args.kn else "")
+    if args.prefill_calibration:
+        res["calibration_sha256"] = hashlib.sha256(Path(args.prefill_calibration).read_bytes()).hexdigest()
     if args.vision == "ane":
         name += f"_ane{args.ane_cameras or 'all'}" + ("_pipeline" if args.pipeline else "")
         res.update({"vision": "ane", "ane_cameras": args.ane_cameras, "ane_model": str(args.ane_model),
