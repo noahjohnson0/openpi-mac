@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import functools
+import re
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -20,6 +21,14 @@ def add_prefill_quant_args(parser):
     parser.add_argument("--prefill-quant", choices=get_args(PrefillQuant))
     parser.add_argument("--prefill-calibration", help="SmoothQuant input maxima in safetensors format")
     parser.add_argument("--smooth-alpha", type=float, default=0.5)
+
+
+def has_tensor_units() -> bool:
+    if not mx.metal.is_available():
+        return False
+    architecture = mx.device_info().get("architecture", "")
+    match = re.fullmatch(r"applegpu_g(\d+)([a-z]*)", architecture)
+    return match is not None and int(match[1]) >= (18 if match[2].endswith("p") else 17)
 
 
 def _projection(path: str, layer: nn.Module, last: int) -> bool:
@@ -231,7 +240,7 @@ def quantize_prefill(model: Pi0, mode: PrefillQuant, calibration: str | Path | N
         raise ValueError("prefill quantization requires a BF16 model")
     if mode == "affine-w8a8" and "quantize_input" not in (mx.quantized_matmul.__doc__ or ""):
         raise ValueError("affine W8A8 requires MLX with the quantize_input keyword")
-    if mode == "metal-int8" and not mx.metal.is_available():
+    if mode == "metal-int8" and not has_tensor_units():
         raise ValueError("Metal INT8 requires an M5-class GPU and the Metal tensor API")
     maxima = mx.load(str(calibration)) if calibration is not None else None
 
