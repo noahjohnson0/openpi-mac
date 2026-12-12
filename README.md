@@ -4,7 +4,7 @@ An unofficial Apple Silicon port of Physical Intelligence’s π0.5. The MLX ser
 
 ## Results
 
-**LIBERO success was 1,935/2,000 (96.75%)** on an M5 Max Mac Studio with PI’s `pi05_libero` checkpoint. Spatial scored 494/500, Object 493/500, Goal 492/500 and LIBERO-10 456/500. The plain bf16 policy used bf16 SigLIP GELU, two cameras, horizon 10 and ten flow steps. Each suite included ten tasks with 50 trials each, replanning every five simulator steps. Client seed was 7 and server seed was 0. These are completed simulated episodes. The upstream evaluation reports 96.85%. [Suite records](results/libero.jsonl) · [Upstream protocol and scores](third_party/openpi/examples/libero/README.md)
+**LIBERO success was 1,935/2,000 (96.75%)** on an M5 Max Mac Studio with PI’s `pi05_libero` checkpoint. Spatial scored 494/500, Object 493/500, Goal 492/500 and LIBERO-10 456/500. The plain bf16 policy used bf16 SigLIP GELU, two cameras, horizon 10 and ten flow steps. Each suite included ten tasks with 50 trials each, replanning every five simulator steps. Client seed was 7 and server seed was 0. These are completed simulated episodes. PI separately reports 96.85%, with hardware and inference precision unspecified in its table. [Suite records](results/libero.jsonl) · [Upstream protocol and scores](third_party/openpi/examples/libero/README.md)
 
 ![LIBERO-10 simulation using the MLX policy](media/libero10_rollouts.gif)
 

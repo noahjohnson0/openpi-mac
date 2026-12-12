@@ -138,9 +138,12 @@ tuned=(--bucket 0 --fused-vlm-norm --fused-expert-residual --evaluation overlap
        --siglip-pad-heads --expert-attention packed --fuse expert --kn vlm)
 ```
 
-**Latency.** Use the PyTorch-format `lerobot/pi05_base` checkpoint at `$cache/pi05_base/model.safetensors` and the tokenizer from the quickstart. Convert once. Each command below uses the current driver on a clean checkout. An official run requires known pre-run CPU, GPU and power readings and post-run CPU readings. Machines without these readings can still produce exploratory records.
+**Latency.** Use the PyTorch-format `lerobot/pi05_base` checkpoint at `$cache/pi05_base/model.safetensors` and the tokenizer from the quickstart. The following download pins a public weight revision for new runs. The historical latency records identify the checkpoint by name and have no weight digest. Each command below uses the current driver on a clean checkout. An official run requires known pre-run CPU, GPU and power readings and post-run CPU readings. Machines without these readings can still produce exploratory records.
 
 ```bash
+mkdir -p "$cache/pi05_base"
+curl --fail --location --retry 3 --continue-at - --output "$cache/pi05_base/model.safetensors" \
+    https://huggingface.co/lerobot/pi05_base/resolve/22c30e5b34f9e7ab738b1b34fc2fc5ecfe2d28f0/model.safetensors
 uv run python -m openpi_mac.mlx_pi.convert "$cache/pi05_base" "$cache/pi05_base_mlx_bf16"
 for shape in '2 10' '2 50' '3 50'; do
     read -r cams horizon <<< "$shape"
