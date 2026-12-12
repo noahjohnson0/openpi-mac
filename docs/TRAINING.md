@@ -102,3 +102,22 @@ into the base before compiling or applying inference options such as `--tuned` a
 See the [RTC serving protocol](REALTIME.md#shared-serving-options-and-towel-folding).
 To export a standalone checkpoint, use
 `scripts/train_mlx.py merge --config towel_fold --base "$base" --adapter "$out/step-000035" --out "$out/merged"`.
+
+## M4 Max smoke result
+
+The smoke run tested whether two recorded episodes could pass through normalization, training
+and serving on a 48 GiB M4 Max. It used 1,908 training frames and evaluated the same eight
+frames from a third episode before and after training. Flow-matching validation loss went
+from 0.2161 to 0.1066 over 35 updates. The saved adapter produced a finite 20 × 14 action
+chunk from a recorded observation. Fold success requires a separate closed-loop evaluation.
+
+| GPU | Batch | Timed updates | Mean s/update | Samples/s | Peak MLX allocation (GiB) | Run label |
+|---|---:|---:|---:|---:|---:|---|
+| M4 Max, 40 cores | 8 | 30 | 7.93 | 1.01 | 31.70 | Contended |
+
+The record covers steps 6–35 at bf16 with MLP checkpointing and three 224 × 224 RGB views.
+Samples/s divides the 240 timed samples by their total update time. Peak allocation includes
+warmup. Other CPU use rose from 6.3% before training to 13.9% afterward, above the harness's
+10% limit. Use the commands above for the same workload on a new export. Matching the exact
+losses requires the recorded demonstrations, which are identified by hash in the record.
+[Raw update times, input hashes and machine snapshots](../results/towel_lora_m4.jsonl)
