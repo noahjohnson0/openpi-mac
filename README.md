@@ -22,6 +22,8 @@ The video uses openpi’s LIBERO entry point through the macOS offscreen rendere
 
 The full study covers the calibrated INT8 serving options, both timing boundaries, same-machine FlashRT results and the historical MLX bf16 experiments. [INT8 investigation](docs/PERF.md#int8-fidelity-investigation) · [Performance study](docs/PERF.md) · [Measurement index](results/README.md)
 
+The MLX server supports inference-time Real-Time Chunking and a towel-folding schema for compatible checkpoints and adapters. The LIBERO client offers fixed-delay, measured-delay and paper-aligned schedules. [RTC protocol, raw records, and serving examples](docs/REALTIME.md)
+
 ## Run it
 
 On an Apple Silicon Mac with Git, curl and uv, fetch the LIBERO checkpoint (including its normalization assets) and tokenizer, then convert and serve. The JAX conversion uses a separate CPU Python environment and needs space for the original and both converted checkpoints.
@@ -40,3 +42,5 @@ uv run python -m openpi_mac.serving.server --config pi05_libero --checkpoint "$O
 ```
 
 The server binds to localhost on port 8000. Omit `--siglip-bf16-gelu` for the current plain default with fp32 GELU. Run CPU tests with `OPENPI_MAC_TEST_DEVICE=cpu uv run --group dev pytest`. [Rollout and parity commands](docs/PERF.md#reproduction) · [Experimental Neural Engine path](docs/ANE.md)
+
+To train a robot-specific adapter from LeRobot demonstrations, install the training extra and use the same robot transform for normalization, training and serving. [MLX LoRA training and towel smoke test](docs/TRAINING.md)

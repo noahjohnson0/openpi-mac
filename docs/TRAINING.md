@@ -1,0 +1,104 @@
+# Train a towel LoRA on Apple Silicon
+
+The built-in `towel_fold` configuration is shared by the trainer and the websocket server.
+It uses three RGB cameras at 224 × 224, two six-joint arms with grippers, and a 20-action
+horizon at 10 Hz. [Robot transforms](../src/openpi_mac/serving/towel.py)
+
+## Prepare demonstrations
+
+Record one episode per file. At each observation time, store the synchronized images, measured
+state, and the absolute command for the **next** control tick. Use the following frame-aligned
+arrays to create a LeRobot v2.1 layout with the provided exporter. Existing datasets with the
+same parquet columns and metadata can go directly to the trainer.
+
+| NPZ key | Parquet column | Shape per frame | Meaning |
+|---|---|---|---|
+| `high` | `observation.images.high` | 224 × 224 × 3 | Overhead RGB, uint8 |
+| `left_wrist` | `observation.images.left_wrist` | 224 × 224 × 3 | Left wrist RGB, uint8 |
+| `right_wrist` | `observation.images.right_wrist` | 224 × 224 × 3 | Right wrist RGB, uint8 |
+| `state` | `observation.state` | 14 | Measured left joints (6), left gap, right joints (6), right gap |
+| `action` | `action` | 14 | Next absolute joint references (rad) and commanded gaps (m), same order |
+
+For example, if the command log has one absolute target at the same timestamp as each
+observation, shift that log once when making each NPZ. For an already aligned next-command log,
+use it as `action` directly.
+
+```python
+import numpy as np
+
+next_command = np.concatenate([command[1:], command[-1:]], axis=0)
+np.savez("episode_000.npz", state=measured_state, action=next_command,
+         high=overhead_rgb, left_wrist=left_rgb, right_wrist=right_rgb)
+```
+
+With at least three episodes, run the following from the repository root. Files are assigned
+episode indices in argument order. The exporter embeds lossless PNGs, writes frame and episode
+indices, and labels the task “fold the towel in four”. [Exporter](../scripts/export_towel.py)
+
+```bash
+uv sync --locked --group dev --extra train
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+data="$cache/data/towel"
+.venv/bin/python scripts/export_towel.py --out "$data" episode_000.npz episode_001.npz episode_002.npz
+```
+
+The parquet `action` is already the **next absolute command**. The chunk begins at the current
+row and repeats the final command at the episode boundary. Before normalization, the robot
+config subtracts the observation’s twelve measured joints from every command in the chunk.
+Channels 6 and 13 keep the absolute gripper gaps in metres. Norm stats use these transformed
+targets. Training tokenizes the 14 normalized state values and pads actions to the model’s
+32 channels. Serving unnormalizes the first 14 action channels and adds the observed joints
+back. Use the same config and horizon on both sides.
+
+## Reproduce the smoke run
+
+The example fits episodes 0 and 1 and validates on episode 2. Keep distinct demonstrations
+for validation and for any subsequent closed-loop evaluation. Install the `pi05_base` MLX
+weights and PaliGemma tokenizer in the cache (use the asset fetch and conversion commands in
+the [README](../README.md#run-it) with `pi05_base` in place of `pi05_libero`). Run the following
+in Bash. A normalization batch of one includes all recorded frames for any episode lengths.
+
+```bash
+out="$cache/train/towel-smoke"
+base="$cache/pi05_base_mlx_bf16"
+split=(--config towel_fold --dataset "$data" --episode 0 --episode 1 --validation-episode 2)
+
+.venv/bin/python scripts/train_mlx.py norm "${split[@]}" --batch-size 1 --out "$out/norm_stats.json"
+
+flock "$cache/gpu.lock" .venv/bin/python bench/train_updates.py \
+    --records results/towel_lora_m4.jsonl --warmup 5 --iters 30 -- \
+    "${split[@]}" --base "$base" --out "$out" --norm-stats "$out/norm_stats.json" \
+    --batch-size 8 --micro-batch 8 --checkpoint mlp --max-token-len 250 --seed 0 \
+    --peak-lr 5e-5 --warmup-steps 5 --decay-steps 35 --end-lr 2e-5 \
+    --validate-every 35 --validation-samples 8
+
+flock "$cache/gpu.lock" env OPENPI_MAC_TOWEL_SMOKE="$out/step-000035" \
+    .venv/bin/python -m pytest tests/test_towel_smoke.py -q
+```
+
+The benchmark runs the shipped `scripts/train_mlx.py fit` command. The timer includes the
+wait for the batch, forward and backward passes, AdamW and synchronization. It excludes
+model loading, validation and checkpoint writes. Warmup updates also train the model.
+Five warmups and 30 timed updates use 280 sample draws at batch eight. For ordinary training,
+invoke `fit` directly with `--steps`. Use a fresh output directory for a new run.
+
+`--checkpoint all` rematerializes entire transformer layers. `--checkpoint mlp`
+rematerializes activation intermediates in the VLM and vision MLPs. Both pass trainable
+parameters explicitly through MLX’s module-aware checkpoint wrapper. The fixed-batch
+regression compares every trainable gradient against checkpointing off.
+
+```bash
+flock "$cache/gpu.lock" env MLX_ENABLE_TF32=0 \
+    .venv/bin/python -m pytest tests/test_training_parity.py -k checkpoint_parameter_gradients -q
+
+flock "$cache/gpu.lock" .venv/bin/python -m openpi_mac.serving.server \
+    --config towel_fold --checkpoint "$base" --adapter "$out/step-000035" \
+    --steps 10 --seed 0 --host 127.0.0.1 --port 8000
+```
+
+The adapter directory contains its normalization statistics. The server merges the adapter
+into the base before compiling or applying inference options such as `--tuned` and
+`--quant expert:8`. RTC is available through the same server.
+See the [RTC serving protocol](REALTIME.md#shared-serving-options-and-towel-folding).
+To export a standalone checkpoint, use
+`scripts/train_mlx.py merge --config towel_fold --base "$base" --adapter "$out/step-000035" --out "$out/merged"`.

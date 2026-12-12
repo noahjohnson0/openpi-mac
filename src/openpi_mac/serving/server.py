@@ -2,7 +2,7 @@
 
 Same protocol as openpi's scripts/serve_policy.py (src/openpi/serving/websocket_policy_server.py):
 the server sends a metadata dict on connect, then answers each msgpack-numpy observation with
-an action dict carrying `policy_timing` and `server_timing`. Supported observation schemas are pi05_libero and pi05_droid.
+an action dict carrying `policy_timing` and `server_timing`. The server advertises the selected observation schema and RTC support in its metadata.
 
   uv run python -m openpi_mac.serving.server --config pi05_libero \
       --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 \
@@ -115,11 +115,10 @@ class PolicyServer:
 
 
 def main() -> None:
-    from openpi_mac.serving.policy import CONFIGS
     from openpi_mac.serving.policy import load_served_policy
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", required=True, choices=sorted(CONFIGS))
+    ap.add_argument("--config", required=True, help="built-in policy name or module:ServeConfig")
     ap.add_argument("--checkpoint", required=True, help="MLX-converted or openpi PyTorch-format checkpoint")
     ap.add_argument("--norm-stats", default=None, help="norm_stats.json, or a dir with <asset_id>/norm_stats.json")
     add_mlx_args(ap)
@@ -129,7 +128,8 @@ def main() -> None:
     ap.add_argument("--log-timing", action="store_true", help="log policy timing for every request")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    factory = partial(load_served_policy, args.config, args.checkpoint, args.norm_stats, seed=args.seed, options=args)
+    factory = partial(load_served_policy, args.config, args.checkpoint, args.norm_stats, seed=args.seed,
+                      options=args)
     server = PolicyServer(host=args.host, port=args.port, log_timing=args.log_timing, policy_factory=factory)
     try:
         asyncio.run(server.serve())

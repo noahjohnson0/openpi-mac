@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 import dataclasses
 import logging
+import math
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Literal
@@ -25,6 +26,10 @@ from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
 from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
 from openpi_mac.mlx_pi.prefill_quant import quantize_prefill
+from openpi_mac.mlx_pi.rtc import DEFAULT_GUIDANCE_WEIGHT
+from openpi_mac.mlx_pi.rtc import guidance_scale
+from openpi_mac.mlx_pi.rtc import guided_velocity
+from openpi_mac.mlx_pi.rtc import prefix_weights
 from openpi_mac.tokenizer import PaligemmaTokenizer
 
 
@@ -64,11 +69,37 @@ def to_model_pixels(img: np.ndarray) -> np.ndarray:
     return resize_with_pad(img).astype(np.float32) / 127.5 - 1.0
 
 
+def lerobot_pixels(img: np.ndarray, size: int = 224) -> np.ndarray:
+    """LeRobot π0.5 float bilinear resize, with align_corners=False and no antialiasing."""
+    if img.ndim != 3 or img.shape[-1] != 3 or min(img.shape[:2]) < 1:
+        raise ValueError("expected a nonempty HWC RGB image")
+    h, w = img.shape[:2]
+    ratio = max(w / size, h / size)
+    rh, rw = max(1, int(h / ratio)), max(1, int(w / ratio))
+
+    def coordinates(source, dest):
+        points = ((np.arange(dest, dtype=np.float32) + 0.5) * (source / dest) - 0.5).clip(0, source - 1)
+        left = points.astype(np.intp)
+        return left, np.minimum(left + 1, source - 1), points - left.astype(np.float32)
+
+    pixels = img.astype(np.float32) / 255.0
+    i, j, weight = coordinates(w, rw)
+    horizontal = pixels[:, i] * (1 - weight[:, None]) + pixels[:, j] * weight[:, None]
+    i, j, weight = coordinates(h, rh)
+    resized = horizontal[i] * (1 - weight[:, None, None]) + horizontal[j] * weight[:, None, None]
+    out = np.full((size, size, 3), -1, dtype=np.float32)
+    top, left = (size - rh) // 2, (size - rw) // 2
+    out[top : top + rh, left : left + rw] = resized * 2.0 - 1.0
+    return out
+
+
 def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
     """Inference-only: merge q/k/v and gate/up projections into single matmuls (fewer kernels,
     better shapes for the 50-row expert matmuls). Call before quantize()."""
 
     def cat(*lins):
+        if any("lora_a" in linear for linear in lins):
+            raise ValueError("merge LoRA adapters before fusing projections")
         w = mx.concatenate([l.weight for l in lins], axis=0)
         out = nn.Linear(w.shape[1], w.shape[0], bias=False)
         out.weight = w
@@ -165,6 +196,7 @@ class PolicyConfig:
     ane_model: str | Path | None = None
     ane_cameras: int | None = None  # None with ane_model sends every camera to the ANE.
     ane_gemma: str | Path | None = None  # Optional directory of per-layer MLP blocks.
+    lerobot_preprocessing: bool = False
 
     def __post_init__(self):
         if self.num_steps < 1 or self.token_bucket < 0:
@@ -181,9 +213,16 @@ class Policy:
     Missing cameras are dropped (openpi masks them; identical result, less compute).
     """
 
-    def __init__(self, model: Pi0, tokenizer: PaligemmaTokenizer | None = None, cfg: PolicyConfig | None = None):
-        self.model = model
+    def __init__(self, model: Pi0, tokenizer: PaligemmaTokenizer | None = None, cfg: PolicyConfig | None = None,
+                 *, adapter: str | Path | None = None):
         self.cfg = cfg or PolicyConfig()
+        if adapter is not None:
+            from openpi_mac.mlx_pi.lora import load_adapter
+
+            use_state = load_adapter(model, adapter)
+            if self.cfg.discrete_state_input is None and use_state is not None:
+                self.cfg = dataclasses.replace(self.cfg, discrete_state_input=use_state)
+        self.model = model
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
         if self.cfg.prefill_calibration is not None and self.cfg.prefill_quant is None:
             raise ValueError("prefill_calibration requires prefill_quant")
@@ -236,7 +275,10 @@ class Policy:
 
     def _embed_language(self, tokens: mx.array) -> mx.array:
         m = self.model
-        return scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
+        embeddings = m.vlm.embed_tokens(tokens)
+        if self.cfg.lerobot_preprocessing:
+            return (embeddings.astype(mx.float32) * math.sqrt(m.cfg.vlm.width)).astype(m.dtype)
+        return scale_language(embeddings, m.cfg.vlm.width, m.dtype)
 
     def _prefill_embedded(self, images: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
         full = self.model.cfg.vision.num_patches
@@ -288,25 +330,33 @@ class Policy:
             feats = mx.concatenate([feats, gpu_feats.astype(self.model.dtype)], axis=0)
         return self._prefill_selected(feats, lang, key_mask)
 
-    def _denoise_impl(self, kv_flat, key_mask, length, state, noise):
+    def _denoise_impl(self, kv_flat, key_mask, length, state, noise, target=None, weights=None, scales=None):
         m = self.model
         kv = [(kv_flat[2 * i], kv_flat[2 * i + 1]) for i in range(len(kv_flat) // 2)]
         cache = PrefixCache(kv=kv, key_mask=key_mask, length=length, contiguous=True)
         dt = -1.0 / self.cfg.num_steps
         x_t = noise
         for i in range(self.cfg.num_steps):
-            velocity = m.velocity(
-                cache, state, x_t, self._temb[i], self._mods[i],
-                attention_layout=self.cfg.expert_attention, fused_residual=self.cfg.fused_expert_residual,
+            def velocity(x, i=i):
+                return m.velocity(
+                    cache, state, x, self._temb[i], self._mods[i],
+                    attention_layout=self.cfg.expert_attention,
+                    # The inference-only Metal residual kernel has no backward rule.
+                    fused_residual=self.cfg.fused_expert_residual and target is None,
+                )
+
+            v = velocity(x_t) if target is None else guided_velocity(
+                velocity, x_t, 1.0 - i / self.cfg.num_steps, target, weights, scales[i]
             )
-            x_t = x_t + dt * velocity
+            x_t = x_t + dt * v
         return x_t
 
     def _pixels(self, images: dict[str, np.ndarray]) -> np.ndarray:
         keys = [k for k in self.model.cfg.image_keys if k in images and images[k] is not None]
         if not keys:
             raise ValueError("at least one recognized camera is required")
-        return np.stack([to_model_pixels(images[k]) for k in keys])
+        preprocess = lerobot_pixels if self.cfg.lerobot_preprocessing else to_model_pixels
+        return np.stack([preprocess(images[k]) for k in keys])
 
     def submit_vision(self, images: dict[str, np.ndarray]) -> PendingVision:
         """Start encoding an available observation before calling the policy on it."""
@@ -346,9 +396,12 @@ class Policy:
 
     def __call__(
         self, images: dict[str, np.ndarray] | PendingVision, prompt: str, state: np.ndarray,
-        noise: np.ndarray | None = None, action_dim: int | None = None,
+        noise: np.ndarray | None = None, action_dim: int | None = None, *,
+        previous_actions: np.ndarray | None = None, delay: int = 0, guidance_weight: float = DEFAULT_GUIDANCE_WEIGHT,
     ) -> np.ndarray:
-        actions, timing = self.infer_with_timing(images, prompt, state, noise, action_dim)
+        actions, timing = self.infer_with_timing(images, prompt, state, noise, action_dim,
+                                                 previous_actions=previous_actions, delay=delay,
+                                                 guidance_weight=guidance_weight)
         self.last_timing = timing
         return actions
 
@@ -357,7 +410,9 @@ class Policy:
             if encoder is not None:
                 encoder.close()
 
-    def infer_with_timing(self, images, prompt, state, noise=None, action_dim=None):
+    def infer_with_timing(self, images, prompt, state, noise=None, action_dim=None, *,
+                          previous_actions=None, delay=0, guidance_weight=DEFAULT_GUIDANCE_WEIGHT):
+        """Optionally guide the expert using an aligned suffix in normalized action units."""
         t0 = time.perf_counter()
         h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
         if action_dim is not None and not 1 <= action_dim <= d:
@@ -379,6 +434,26 @@ class Policy:
         else:
             tokens, key_mask, length, st = self._prepare_prompt(pending.camera_count, prompt, state)
         nz = mx.array(noise) if noise is not None else mx.random.normal((1, h, d))
+        rtc_args = ()
+        frozen = 0
+        if previous_actions is not None:
+            prior = np.asarray(previous_actions, dtype=np.float32)
+            if prior.ndim != 2 or prior.shape[0] > h or not 0 < prior.shape[1] <= d or not np.isfinite(prior).all():
+                raise ValueError("previous_actions must be finite with shape [overlap <= horizon, 1..action_dim]")
+            if isinstance(delay, (bool, np.bool_)) or not isinstance(delay, (int, np.integer)) or delay < 0:
+                raise ValueError("RTC delay must be a nonnegative integer")
+            if not math.isfinite(guidance_weight) or guidance_weight < 0:
+                raise ValueError("RTC guidance_weight must be finite and nonnegative")
+            overlap, dims = prior.shape
+            frozen = min(delay, overlap)
+            if overlap and guidance_weight:
+                target = np.zeros((1, h, d), dtype=np.float32)
+                target[0, :overlap, :dims] = prior
+                weights = np.zeros((1, h, d), dtype=np.float32)
+                weights[0, :, :dims] = prefix_weights(h, overlap, delay)[:, None]
+                scales = [guidance_scale(1.0 - i / self.cfg.num_steps, guidance_weight)
+                          for i in range(self.cfg.num_steps)]
+                rtc_args = (mx.array(target), mx.array(weights), mx.array(scales, dtype=mx.float32))
         t1 = time.perf_counter()
         if pending is not None:
             kv = self._prefill_pending(pending, tokens, key_mask)
@@ -386,7 +461,7 @@ class Policy:
             kv = self._prefill_selected(self._vision(pix), self._language(tokens), key_mask)
         else:
             kv = self._prefill(pix, tokens, key_mask)
-        overlap = self.cfg.evaluation == "overlap"
+        overlap = self.cfg.evaluation == "overlap" and not rtc_args
         if overlap:
             # Start GPU prefill while the host constructs the denoise graph.
             mx.async_eval(kv)
@@ -394,7 +469,7 @@ class Policy:
         mx.eval(kv)
         t2 = time.perf_counter()
         if not overlap:
-            actions = self._denoise(kv, key_mask, length, st, nz)
+            actions = self._denoise(kv, key_mask, length, st, nz, *rtc_args)
         mx.eval(actions)
         t3 = time.perf_counter()
         timing = {
@@ -403,4 +478,6 @@ class Policy:
             "denoise_ms": (t3 - t2) * 1e3,
         }
         out = np.array(actions[0])
+        if frozen:
+            out[:frozen, :prior.shape[1]] = prior[:frozen]
         return out[:, :action_dim], timing
