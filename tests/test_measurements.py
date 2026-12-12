@@ -75,12 +75,13 @@ def test_readme_int8_claims(monkeypatch):
         assert len(group) == 3
         assert all((r["warmup"], r["iters"], r["steps"]) == (5, 30, 10) for r in group)
         assert f'{statistics.median(r["median_ms"] for r in group):.2f} ms' in readme
-    run, = records("libero_int8.jsonl")
+    run, = [row for row in records("libero_int8.jsonl") if row["env"]["git_commit"] == "31e5462"]
     rollout = run["result"]
     successes = round(rollout["success_rate"] * rollout["episodes"])
     trials = run["protocol"]["trials_per_task"]
     assert rollout["episodes"] == len(rollout["tasks"]) * trials
-    assert successes == sum(round(t["success_rate"] * trials) for t in rollout["tasks"])
+    assert successes == rollout["successes"] == sum(t["successes"] for t in rollout["tasks"])
+    assert all(t["episodes"] == trials and t["prompt_tokens"] > 0 for t in rollout["tasks"])
     assert f'{successes} of {rollout["episodes"]}' in readme
     lo, hi = wilson95(successes, rollout["episodes"])
     assert f"{100 * lo:.2f}–{100 * hi:.2f}%" in readme

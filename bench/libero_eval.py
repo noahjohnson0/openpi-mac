@@ -181,6 +181,10 @@ def main() -> None:
               "tokenizer": harness.checkpoint_id(TOKENIZER_PATH)}
     if args.prefill_calibration:
         assets["prefill_calibration"] = harness.checkpoint_id(Path(args.prefill_calibration))
+    openpi_commit = subprocess.check_output(["git", "-C", str(OPENPI), "rev-parse", "HEAD"], text=True).strip()
+    libero_commit = subprocess.check_output(
+        ["git", "-C", str(OPENPI / "third_party/libero"), "rev-parse", "HEAD"], text=True,
+    ).strip()
     before = harness.system_snapshot()
     env = harness.environment()  # before the run: the commit the servers actually load
     with cf.ThreadPoolExecutor(args.parallel) as ex:
@@ -190,10 +194,14 @@ def main() -> None:
     rec_path.parent.mkdir(parents=True, exist_ok=True)
     with open(rec_path, "a") as f:
         for r in results:
-            rec = {"name": f"libero_{r['suite']}" + (f"_{args.tag}" if args.tag else ""), "result": r,
+            rec = {"name": f"libero_{r['suite']}" + (f"_{args.tag}" if args.tag else ""),
+                   "result": r, "openpi_commit": openpi_commit,
                    "protocol": {"trials_per_task": args.trials, "max_tasks": args.max_tasks or None,
                                 "cams": 2, "image_shape": [224, 224, 3], "horizon": 10, "dtype": args.dtype,
                                 "boundary": "closed-loop simulator episodes", **assets,
+                                "libero_commit": libero_commit, "discrete_state_input": False,
+                                "siglip_gelu_fp32": args.siglip_gelu_fp32 and not args.tuned,
+                                "compile": not args.no_compile, "token_bucket": 0 if args.tuned else args.bucket,
                                 "num_steps": args.steps, "quant": args.quant, "inference_argv": inference_arguments(args),
                                 "task_ids": args.task_ids, "parallel": args.parallel,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},

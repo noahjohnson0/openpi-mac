@@ -189,6 +189,10 @@ Its 95% Wilson interval was 89.29–94.07%. The historical BF16 score
 was 456/500 (91.2%), with a 95% Wilson interval of 88.39–93.38%. The tested
 INT8 score lies inside that acceptance interval. The run used ten tasks with
 50 trials each, the `pi05_libero` checkpoint, and revision `31e5462`.
+This run predates the shared serving path. A 500-episode rerun on the shipped
+path is pending. The archived task rates recover the integer success counts.
+Prompt lengths use the matching task strings and tokenizer in the plain run.
+The calibration digest matches the retained file and the grouped accuracy records.
 [INT8 records](../results/libero_int8.jsonl) and [BF16 records](../results/libero.jsonl).
 
 ### Corrected configuration timing
