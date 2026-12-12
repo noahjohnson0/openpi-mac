@@ -7,6 +7,7 @@
 | [mlx_m5_max_experiments.jsonl](mlx_m5_max_experiments.jsonl) | Exploratory single-option sweeps and subsequent combinations, including unsuccessful options, the interrupted first sweep and rejected rounds. |
 | [bench.jsonl](bench.jsonl) | Two earlier contended plain measurements with identifiable code. They are excluded from latency estimates. |
 | [upstream_fixture.jsonl](upstream_fixture.jsonl) | Direct CPU action-error measurement on a deterministic small model versus the pinned upstream PyTorch implementation. |
+| [flashrt_bf16.jsonl](flashrt_bf16.jsonl) | Original two-camera BF16 Metal comparison at horizons 10 and 50. The benchmark code maps from `a64aa94` to standalone `0f84159`. |
 
 The latency experiments used the 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The historical run methods specify macOS 27.2, Python 3.12.13, MLX 0.32.4, NumPy 2.5.4, a fixed seed of zero and the converted bf16 base checkpoint. The historical harness recorded power and contention snapshots. Its original labels are preserved, including its treatment of unavailable power readings. The source checkout identifies the checkpoint by name. The historical runs did not calculate a weight digest. The new driver hashes the weights. Process identifiers and names were removed from all recovered snapshots. [Original method and workloads](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md) · [Current timing and accuracy commands](../docs/PERF.md#reproduction)
 

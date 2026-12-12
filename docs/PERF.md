@@ -86,8 +86,9 @@ The comparison uses the same Studio described above, Apple Clang 21.0.0 and macO
 27.0 for the FlashRT build, and PyTorch 2.14.1. Each result is the median of three
 official run statistics with five warmups and 30 timed calls per run. The driver
 rotates among the two implementations and two boundaries while holding the GPU lock,
-and reruns contended cases. Both models remain loaded during the sweep. All rows were
-recorded at benchmark commit `0f84159`.
+and reruns contended cases. Both models remain loaded during the sweep. The original
+benchmark revision `a64aa94` maps to standalone `0f84159`.
+[Raw runs](../results/flashrt_bf16.jsonl)
 
 | Horizon | Backend | Boundary | p50 (ms) | Run p50 range (ms) | p90 (ms) | Label |
 |---:|---|---|---:|---:|---:|---|
