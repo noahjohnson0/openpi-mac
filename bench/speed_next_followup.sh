@@ -100,24 +100,24 @@ else
     fi
 fi
 
-cases=()
-case_count=0
+step_cases=()
+other_cases=()
+other_count=0
 for n in 1 2 5; do
     if qualified "int8_steps$n"; then
-        cases+=("steps=--steps $n")
-        case_count=$((case_count + 1))
-        break
+        step_cases+=("steps$n=--steps $n")
     fi
 done
 if qualified prune_keep75; then
-    cases+=("prune=--image-keep-ratio 0.75")
-    case_count=$((case_count + 1))
+    other_cases+=("prune=--image-keep-ratio 0.75")
+    other_count=$((other_count + 1))
 fi
 if [[ -n "$expert" ]]; then
-    cases+=("expert=--expert-linear $expert")
-    case_count=$((case_count + 1))
+    other_cases+=("expert=--expert-linear $expert")
+    other_count=$((other_count + 1))
 fi
-if (( case_count == 0 )); then
+cases=(${step_cases[@]+"${step_cases[@]}"} ${other_cases[@]+"${other_cases[@]}"})
+if [[ -z "${cases[0]:-}" ]]; then
     echo "Individual gates retained the 10-step control"
     exit 0
 fi
@@ -138,14 +138,17 @@ add_combination() {
     combined_cases+=("$tag=$flags")
 }
 combined_cases=()
-if (( case_count > 1 )); then
-    add_combination "${cases[@]}"
+if (( other_count == 2 )); then
+    add_combination "${other_cases[@]}"
 fi
-if (( case_count == 3 )); then
-    add_combination "${cases[0]}" "${cases[1]}"
-    add_combination "${cases[0]}" "${cases[2]}"
-    add_combination "${cases[1]}" "${cases[2]}"
-fi
+for step_case in ${step_cases[@]+"${step_cases[@]}"}; do
+    for other_case in ${other_cases[@]+"${other_cases[@]}"}; do
+        add_combination "$step_case" "$other_case"
+    done
+    if (( other_count == 2 )); then
+        add_combination "$step_case" "${other_cases[@]}"
+    fi
+done
 
 echo "Starting final interleaved sweep"
 flock "$lock" "$python" -u bench/ab.py --lock-held --official --rounds 3 --max-retries 48 \
@@ -155,7 +158,7 @@ for entry in "${cases[@]}" ${combined_cases[@]+"${combined_cases[@]}"}; do
     read -r -a variant_flags <<< "${entry#*=}"
     score "$out/final-2-10-accuracy.jsonl" "${variant_flags[@]}"
 done
-if (( case_count > 1 )); then
+if [[ -n "${combined_cases[0]:-}" ]]; then
     ranked="$("$python" - "$out/final-2-10-timing.jsonl" <<'PYRANK'
 from collections import defaultdict
 import json
