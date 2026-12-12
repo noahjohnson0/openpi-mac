@@ -114,10 +114,12 @@ chunk from a recorded observation. Fold success requires a separate closed-loop 
 | GPU | Batch | Timed updates | Mean s/update | Samples/s | Peak MLX allocation (GiB) | Run label |
 |---|---:|---:|---:|---:|---:|---|
 | M4 Max, 40 cores | 8 | 30 | 7.93 | 1.01 | 31.70 | Contended |
+| M4 Max, 40 cores | 8 | 30 | 7.29 | 1.10 | 31.70 | Contended |
 
-The record covers steps 6–35 at bf16 with MLP checkpointing and three 224 × 224 RGB views.
+Each run covers steps 6–35 at bf16 with MLP checkpointing and three 224 × 224 RGB views.
 Samples/s divides the 240 timed samples by their total update time. Peak allocation includes
-warmup. Other CPU use rose from 6.3% before training to 13.9% afterward, above the harness's
-10% limit. Use the commands above for the same workload on a new export. Matching the exact
+warmup. The harness flagged both attempts. Other CPU use rose from 6.3% before the first run
+to 13.9% afterward, and fell from 22.2% before the repeat to 4.3% afterward. The limit is 10%.
+Both runs used seed 0 and produced the same validation losses. Use the commands above for the same workload on a new export. Matching the exact
 losses requires the recorded demonstrations, which are identified by hash in the record.
 [Raw update times, input hashes and machine snapshots](../results/towel_lora_m4.jsonl)
