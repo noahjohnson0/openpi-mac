@@ -140,9 +140,12 @@ largest error was 10.48%.
 
 ### Closed-loop acceptance
 
-The corrected horizon-10 configuration is being evaluated on 500 LIBERO-10
-episodes. The historical BF16 score was 456/500 (91.2%), with a 95% Wilson
-interval of 88.39–93.38%. [BF16 records](../results/libero.jsonl)
+The grouped horizon-10 configuration passed LIBERO-10 at **460/500 (92.0%)**.
+Its 95% Wilson interval was 89.29–94.07%. The historical BF16 score
+was 456/500 (91.2%), with a 95% Wilson interval of 88.39–93.38%. The tested
+INT8 score lies inside that acceptance interval. The run used ten tasks with
+50 trials each, the `pi05_libero` checkpoint, and revision `31e5462`.
+[INT8 records](../results/libero_int8.jsonl) and [BF16 records](../results/libero.jsonl).
 
 ### Calibration setup
 
