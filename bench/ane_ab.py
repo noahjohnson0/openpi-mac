@@ -55,6 +55,8 @@ def benchmark(args, resources):
         total = len(pixels) * model.cfg.vision.num_patches + tokens.shape[1]
         if total != policies["gemma-ane"]._gemma.tokens:
             raise ValueError(f"this benchmark needs a Gemma ANE export for {total} prefix tokens")
+    checkpoint = harness.checkpoint_id(MLX_CKPT)
+    text_tokens = int(policies["gpu"].tok.tokenize(PROMPT, state)[1].sum())
     variants = list(policies.items())
     warmup, iters = 5, 30
     n = len(policies)
@@ -89,6 +91,8 @@ def benchmark(args, resources):
                 res[f"{key}_median_ms"] = round(statistics.median(x[f"{key}_ms"] for x in splits[i]), 2)
             suffix, policy = variants[i]
             res.update({"round": attempt + 1, "dtype": "bfloat16", "cams": args.cams, "steps": 10,
+                        "checkpoint": checkpoint, "input_seed": 0, "noise_seed": 0, "prompt_tokens": text_tokens,
+                        "image_shape": [224, 224, 3], "boundary": "CPU uint8 RGB and text to raw CPU actions",
                         "horizon": model.cfg.action_horizon, "siglip_gelu_fp32": policy.cfg.siglip_gelu_fp32,
                         "ane_model": str(policy.cfg.ane_model or ""), "ane_cameras": policy.cfg.ane_cameras, "ane_gemma": str(policy.cfg.ane_gemma or ""),
                         "interleave": "iteration", "token_bucket": 32})

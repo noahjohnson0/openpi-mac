@@ -75,9 +75,13 @@ def profile(args):
     rows, width = x.shape[1:]
     ane_channels, cpu_channels = args.ane_channels, args.cpu_channels
     shape = (1, width, 1, rows)
-    path = args.work / f"mlp_{rows}_{ane_channels}.mlpackage"
+    from openpi_mac.ane.export import weight_digest
+
+    block = mlp_weights(layer.mlp, 0, ane_channels)
+    digest = weight_digest(zip(("gate", "up", "down"), block, strict=True))
+    path = args.work / f"mlp_{rows}_{ane_channels}_{digest[:24]}.mlpackage"
     if not path.exists():
-        save_block(mlp_weights(layer.mlp, 0, ane_channels), shape, path)
+        save_block(block, shape, path)
     compiled = compile_model(path)
     plan = compute_plan_report(path)
     ane_mlp = ct.models.CompiledMLModel(str(compiled), compute_units=ct.ComputeUnit.CPU_AND_NE)
@@ -186,12 +190,17 @@ def profile(args):
                 "mlp_2way": metrics(np.array(hybrid(gpu_after_ane).astype(mx.float32)), ref),
                 "mlp_3way": metrics(np.array(hybrid(gpu_after_both, use_cpu=True).astype(mx.float32)), ref),
             }
+            checkpoint = harness.checkpoint_id(MLX_CKPT)
+            text_tokens = int(policy.tok.tokenize(PROMPT, state)[1].sum())
             official = 0
             for _ in range(args.attempts):
                 time.sleep(args.idle_before)
                 before = harness.system_snapshot()
                 result = {"warmup": 5, "iters": 30, "rows": rows, "width": width, "ane_channels": ane_channels, "cpu_channels": cpu_channels,
-                          "cpu_dtype": args.cpu_dtype, "placement": plan, "accuracy": accuracy, "measurements": {}}
+                          "cpu_dtype": args.cpu_dtype, "checkpoint": checkpoint, "input_seed": 0,
+                          "cams": 3, "image_shape": [224, 224, 3], "prompt_tokens": text_tokens,
+                          "boundary": "prepared component inputs to synchronized component output",
+                          "model_dtype": model.cfg.dtype, "ane_dtype": "float16", "placement": plan, "accuracy": accuracy, "measurements": {}}
                 for name, (fn, flops) in cases.items():
                     if args.mlp_only and not name.startswith("mlp_") and name != "handoff":
                         continue
@@ -209,6 +218,7 @@ def profile(args):
             pipe.send(False)
             pipe.close()
             worker.join()
+            policy.close()
 
 
 def main():

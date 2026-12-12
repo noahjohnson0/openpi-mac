@@ -32,7 +32,7 @@ MLX_CKPT = DATA_HOME / "pi05_base_mlx_bf16"
 def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     """MLX policy from CLI args; shared by the benchmark and bench/fidelity.py."""
     from openpi_mac.mlx_pi.convert import load_pretrained
-    src = MLX_CKPT if args.dtype == "bfloat16" else CHECKPOINT_DIR
+    src = getattr(args, "checkpoint", None) or (MLX_CKPT if args.dtype == "bfloat16" else CHECKPOINT_DIR)
     model = load_pretrained(src, dtype=args.dtype, action_horizon=action_horizon)
     return policy_from_options(model, args, discrete_state_input)
 
@@ -114,7 +114,7 @@ def bench_torch(args) -> tuple[str, dict]:
     cfg = Pi0Config(dtype=args.dtype, attn_impl=args.attn, pytorch_compile_mode=args.torch_compile)
     if args.horizon is not None:
         cfg = dataclasses.replace(cfg, action_horizon=args.horizon)
-    model = load_model(cfg, device=dev)
+    model = load_model(cfg, checkpoint=(args.checkpoint or CHECKPOINT_DIR) / "model.safetensors", device=dev)
     tok = PaligemmaTokenizer(cfg.max_token_len)
     images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=cfg.action_horizon)
     obs = make_observation(images, PROMPT, state, tok, dev)
@@ -145,7 +145,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", choices=["mlx", "mps", "cuda"])
     add_mlx_args(ap)
-    ap.add_argument("--cams", type=int, default=3)
+    ap.add_argument("--checkpoint", type=Path, help="model directory (default: cached pi05_base)")
+    ap.add_argument("--cams", type=int, choices=[1, 2, 3], default=3)
     ap.add_argument("--horizon", type=int, help="action horizon (50 for the base checkpoint, 10 for LIBERO)")
     ap.add_argument("--discrete-state-input", action=argparse.BooleanOptionalAction, default=None,
                     help="include discretized state in the MLX prompt (disable for LIBERO)")
@@ -177,7 +178,7 @@ def main():
         res["cold_after_idle_s"] = args.idle_before
     after = harness.system_snapshot()
     checkpoint = MLX_CKPT if args.target == "mlx" and args.dtype == "bfloat16" else CHECKPOINT_DIR
-    res.update(checkpoint=harness.checkpoint_id(checkpoint), input_seed=args.seed, noise_seed=args.seed,
+    res.update(checkpoint=harness.checkpoint_id(args.checkpoint or checkpoint), input_seed=args.seed, noise_seed=args.seed,
                round=args.round, attempt=args.attempt, image_shape=[224, 224, 3])
     harness.record(name + (f"_{args.tag}" if args.tag else ""), res, before, after, out=args.out)
 
