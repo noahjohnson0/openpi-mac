@@ -113,7 +113,7 @@ def compare(reference, candidate, channels):
 
 
 def main():
-    from openpi_mac.serving.norm import find_norm_stats
+    from openpi_mac.serving.policy import find_norm_stats
     from openpi_mac.tokenizer import PaligemmaTokenizer
 
     parser = argparse.ArgumentParser(description=__doc__)
