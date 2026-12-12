@@ -160,22 +160,22 @@ for shape in '2 10' '2 50' '3 50'; do
 done
 ```
 
-**Action error and latency for the candidate used in rollouts.** Use the same full-precision source checkpoint for both policies. The candidate casts transformer weights to bf16 at load. The reference runs plain fp32 MLX with TF32 disabled. Every sample records its seed, actual text length and error over the raw action chunk. Time the plain/tuned pair on the same fine-tune and the same device before associating a latency with a rollout score. Use a clean checkout. Keep tuning inputs separate from the evaluation episodes.
+**Action error and latency for the candidate used in rollouts.** Use the same full-precision source checkpoint for both policies. The candidate casts transformer weights to bf16 at load. The reference runs plain fp32 MLX. Keep TF32 disabled across the accuracy, timing and rollout runs so the candidate uses the same precision throughout. Every sample records its seed, actual text length and error over the raw action chunk. Time the plain/tuned pair on the same fine-tune and the same device before associating a latency with a rollout score. Use a clean checkout. Keep tuning inputs separate from the evaluation episodes.
 
 ```bash
 flock "$cache/gpu.lock" env MLX_ENABLE_TF32=0 uv run python bench/policy_accuracy.py \
     --checkpoint "$cache/pi05_libero" --cams 2 --horizon 10 --no-discrete-state-input --steps 10 \
     --seeds 16 "${historical[@]}" "${tuned[@]}" --out .scratch/tuned-libero-error.jsonl
 common="--checkpoint '$cache/pi05_libero' --cams 2 --horizon 10 --no-discrete-state-input --steps 10 ${historical[*]}"
-uv run python bench/ab.py --official --rounds 3 --no-fidelity --idle-before 4 \
+MLX_ENABLE_TF32=0 uv run python bench/ab.py --official --rounds 3 --no-fidelity --idle-before 4 \
     --out .scratch/libero-paired-latency.jsonl "plain=$common" "tuned=$common ${tuned[*]}"
 ```
 
-**Closed-loop success.** Use a dedicated GPU window for a full run. The runner starts the policy server, invokes the macOS wrapper, verifies episode counts, and appends suite results to `results/libero.jsonl`. The historical run used four suites in parallel. Supply `"${tuned[@]}"` for the unmeasured tuned rollout or omit it to repeat the historical plain configuration. For the current default, omit both flag arrays.
+**Closed-loop success.** Use a dedicated GPU window for a full run. The runner starts the policy server, invokes the macOS wrapper, verifies episode counts, and appends suite results to `results/libero.jsonl`. The historical run used four suites in parallel. The command evaluates the tuned candidate. To reproduce the historical plain protocol, omit the tuned flags and the TF32 override, and use the converted bf16 checkpoint from the quickstart. For the current default, omit both flag arrays.
 
 ```bash
 bash scripts/libero_env.sh
-flock "$cache/gpu.lock" uv run python bench/libero_eval.py --config pi05_libero \
+flock "$cache/gpu.lock" env MLX_ENABLE_TF32=0 uv run python bench/libero_eval.py --config pi05_libero \
     --checkpoint "$cache/pi05_libero" --norm-stats "$cache/pi05_libero_jax/assets" \
     --trials 50 --parallel 4 --seed 0 --steps 10 "${historical[@]}" "${tuned[@]}" --tag tuned
 ```
