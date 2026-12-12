@@ -6,13 +6,19 @@ The [latency records](../results/mlx_m5_max.jsonl) were captured on a 128 GB M5 
 
 Each invocation of the MLX policy starts at CPU uint8 RGB images, task text, normalized state and fixed noise, and finishes with the full raw action chunk on the CPU. Tokenization, pixel scaling and device synchronization are timed. Image capture, server queueing, websocket transport and output unnormalization are outside the boundary. Each run warmed up five times and timed 30 calls. The table reports the median of the three qualifying run medians, with their range. The round records also include rejected attempts and the original telemetry.
 
-| Cameras | Horizon | State in text | Plain median (range), ms | Tuned median (range), ms |
-|---:|---:|---|---:|---:|
-| 2 | 10 | No | 85.01 (84.90–85.05) | 79.34 (79.20–79.35) |
-| 2 | 50 | Yes | 90.31 (90.31–90.52) | 83.50 (83.47–83.62) |
-| 3 | 50 | Yes | 112.05 (112.02–112.06) | 104.08 (103.95–104.12) |
+**Hypothesis.** Removing padded text and reducing the cost of expert normalization and attention might shorten a policy call while preserving the action trajectory. The investigation changed individual options before combining them. It used deterministic synthetic observations for development. Closed-loop LIBERO is a separate evaluation.
 
-All rows use synthetic inputs and the base checkpoint. The horizon-10 row uses the LIBERO input shape. The closed-loop evaluation uses PI’s LIBERO fine-tune with plain inference. [Suite records](../results/libero.jsonl)
+| Cameras | Horizon | Valid text tokens | Plain median (run range), ms |
+|---:|---:|---:|---:|
+| 2 | 10 | 12 | 85.01 (84.90–85.05) |
+| 2 | 50 | 48 | 90.31 (90.31–90.52) |
+| 3 | 50 | 48 | 112.05 (112.02–112.06) |
+
+These are baseline timings for the synthetic `pi05_base` workload. The tuned runs remain experimental. The repository has no closed-loop score for that setting or shape-matched full-checkpoint fp32 error covering all rows. The raw attempts include the exact variants, rejected rounds and recorded telemetry. The fine-tuned LIBERO score belongs to plain inference. [Final timing records](../results/mlx_m5_max.jsonl) · [Suite records](../results/libero.jsonl)
+
+### Negative results
+
+On the same three-camera, horizon-50, ten-step bf16 workload, storing all expert projections in KN layout increased the median, as did padding expert GEMMs to 65 rows. Splitting attention into segments and updating a suffix KV buffer also failed to improve the plain baseline. The individual-option sweeps include the losing variants, interleaved baselines and contended attempts. Historical options that were subsequently removed can be run at the standalone revision on each record. [All experiment attempts](../results/mlx_m5_max_experiments.jsonl) · [Historical driver and commands](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md)
 
 ## Shipped inference settings
 
@@ -29,7 +35,7 @@ A bucket size of zero trims to the exact number of valid tokens. The plain setti
 
 The weight-free CPU tests compare the actual client wire protocol, resize, task text and discrete-state tokenization, robot transforms, and dummy-model action chunks with padded and trimmed inputs. Full-checkpoint tests compare vision, prefix K/V, expert layers, first velocity and actions against a reference dump. Their fp32 relative RMS threshold is 0.0002 per group with TF32 disabled. This is a test threshold. Historical dumps used the vendored PyTorch implementation, which has an exact denoising time grid. The upstream comparator below uses the pinned PyTorch implementation on the same prepared observations. [Serving tests](../tests/test_serving.py) · [Parity tests](../tests/test_parity.py) · [Reference generator](../scripts/dump_reference.py)
 
-An archived M5 Max Mac Studio fidelity run compared the entire normalized base-checkpoint action chunk over 16 synthetic inputs (three cameras, horizon 50, ten flow steps). Mean relative RMS against the MLX fp32 trajectory was 0.02673 for plain bf16 MLX, 0.02630 for tuned bf16 MLX and 0.02690 for the vendored PyTorch MPS bf16 reference. This measures action differences at fixed noise. It supplies neither rollout success nor an upstream PyTorch fp32 parity measurement. [Archived metrics](../results/mlx_m5_max_fidelity.json)
+**Direct upstream CPU check.** On an Apple M5 with a 10-core GPU and 16 GiB of memory, both implementations ran on CPU in fp32. A deterministic small model used two valid camera views, one masked view, four valid text tokens in six positions, horizon 10 and ten flow steps. Against pinned upstream PyTorch the relative RMS over the whole raw action chunk was **5.71 × 10⁻⁷**, with maximum absolute error **2.26 × 10⁻⁶**. The record includes the generated weight digest and seeds. This measures the small model on shared prepared inputs. Full-checkpoint fp32 parity requires a separate run. [Raw measurement](../results/upstream_fixture.jsonl) · [Fixture](../tests/test_upstream_model.py)
 
 ## FlashRT BF16 Metal comparison
 
@@ -154,6 +160,17 @@ for shape in '2 10' '2 50' '3 50'; do
 done
 ```
 
+**Action error and latency for the candidate used in rollouts.** Use the same full-precision source checkpoint for both policies. The candidate casts transformer weights to bf16 at load. The reference runs plain fp32 MLX with TF32 disabled. Every sample records its seed, actual text length and error over the raw action chunk. Time the plain/tuned pair on the same fine-tune and the same device before associating a latency with a rollout score. Use a clean checkout. Keep tuning inputs separate from the evaluation episodes.
+
+```bash
+flock "$cache/gpu.lock" env MLX_ENABLE_TF32=0 uv run python bench/policy_accuracy.py \
+    --checkpoint "$cache/pi05_libero" --cams 2 --horizon 10 --no-discrete-state-input --steps 10 \
+    --seeds 16 "${historical[@]}" "${tuned[@]}" --out .scratch/tuned-libero-error.jsonl
+common="--checkpoint '$cache/pi05_libero' --cams 2 --horizon 10 --no-discrete-state-input --steps 10 ${historical[*]}"
+uv run python bench/ab.py --official --rounds 3 --no-fidelity --idle-before 4 \
+    --out .scratch/libero-paired-latency.jsonl "plain=$common" "tuned=$common ${tuned[*]}"
+```
+
 **Closed-loop success.** Use a dedicated GPU window for a full run. The runner starts the policy server, invokes the macOS wrapper, verifies episode counts, and appends suite results to `results/libero.jsonl`. The historical run used four suites in parallel. Supply `"${tuned[@]}"` for the unmeasured tuned rollout or omit it to repeat the historical plain configuration. For the current default, omit both flag arrays.
 
 ```bash
@@ -171,4 +188,14 @@ PYTHONPATH="src:third_party/openpi/src:third_party/openpi/packages/openpi-client
     --ckpt "$cache/pi05_base" --out "$cache/parity/upstream-base.npz"
 flock "$cache/gpu.lock" env MLX_ENABLE_TF32=0 uv run python scripts/parity_report.py \
     "$cache/pi05_base" "$cache/parity/upstream-base.npz" --dtype float32
+```
+
+
+**Reproduce the small direct CPU comparison.** In the converter environment created by the quickstart, install MLX and pytest alongside the pinned upstream packages and run the deterministic fixture.
+
+```bash
+uv pip install --python .scratch/venv-openpi-jax/bin/python mlx==0.32.4 pytest==8.4.2
+PYTHONPATH="src:third_party/openpi/src:third_party/openpi/packages/openpi-client/src" \
+    MLX_ENABLE_TF32=0 JAX_PLATFORMS=cpu OPENPI_MAC_TEST_DEVICE=cpu \
+    .scratch/venv-openpi-jax/bin/python -m pytest -qs tests/test_upstream_model.py
 ```

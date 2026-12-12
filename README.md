@@ -4,19 +4,21 @@ An unofficial Apple Silicon port of Physical Intelligence’s π0.5. The MLX ser
 
 ## Results
 
-**LIBERO success was 1,935/2,000 (96.75%)** on an M5 Max Mac Studio with PI’s `pi05_libero` checkpoint. Spatial scored 494/500, Object 493/500, Goal 492/500 and LIBERO-10 456/500. The plain bf16 policy used bf16 SigLIP GELU, two cameras, horizon 10 and ten flow steps. Each suite included ten tasks with 50 trials each, replanning every five simulator steps. Client seed was 7 and server seed was 0. These are completed simulated episodes. PI separately reports 96.85%, with hardware and inference precision unspecified in its table. [Suite records](results/libero.jsonl) · [Upstream protocol and scores](third_party/openpi/examples/libero/README.md)
+**The plain MLX policy completed 1,935 of 2,000 LIBERO episodes successfully (96.75%).** It served PI’s `pi05_libero` on a 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The bf16 policy used bf16 SigLIP GELU, two camera views, horizon 10 and ten flow steps. Each suite covered ten tasks with 50 trials each. The client replanned every five simulator steps, with client seed 7 and server seed 0. The intervals below are two-sided 95% Wilson intervals over episodes. The pooled interval describes these trials on the fixed task set. [Per-task counts, token lengths and environment](results/libero.jsonl)
+
+| Suite | Successful episodes | 95% Wilson interval |
+|---|---:|---:|
+| Spatial | 494/500 | 97.41–99.45% |
+| Object | 493/500 | 97.14–99.32% |
+| Goal | 492/500 | 96.87–99.19% |
+| LIBERO-10 | 456/500 | 88.39–93.38% |
+| **Pooled** | **1,935/2,000** | **95.88–97.44%** |
 
 ![LIBERO-10 simulation using the MLX policy](media/libero10_rollouts.gif)
 
-The video uses openpi’s LIBERO entry point through the macOS offscreen rendering wrapper. DROID coverage is a weight-free schema and action-shape test. [Wrapper](scripts/libero_main_mac.py) · [Serving tests](tests/test_serving.py)
+The video uses openpi’s LIBERO entry point through the macOS offscreen renderer. DROID has a weight-free observation and action-shape test. [Wrapper](scripts/libero_main_mac.py) · [Serving tests](tests/test_serving.py)
 
-**Latency per action chunk** on an M5 Max Mac Studio, using `pi05_base`, bf16 with bf16 SigLIP GELU and ten flow steps. Each cell is the median of three qualifying run medians, with five warmups and 30 timed calls per run. Timing starts with synthetic CPU images, task text, normalized state and fixed noise, and ends with all 32 raw action channels on the CPU. Transport and robot-unit transforms are outside the timer. The tuned policy has a latency measurement at the LIBERO shape. Its closed-loop success rate is unmeasured. [Round records](results/mlx_m5_max.jsonl) · [Exact flags and method](docs/PERF.md)
-
-| Cameras | Horizon | Plain | Tuned |
-|---:|---:|---:|---:|
-| 2 | 10 | 85.01 ms | 79.34 ms |
-| 2 | 50 | 90.31 ms | 83.50 ms |
-| 3 | 50 | 112.05 ms | 104.08 ms |
+The M5 Max latency study used the base checkpoint and synthetic observations. Its tuned configuration still needs a matched fp32 action-error measurement and a closed-loop LIBERO evaluation on the fine-tuned checkpoint. The experimental options, timing boundaries and negative results are documented alongside the records. [Performance study](docs/PERF.md) · [All final timing attempts](results/mlx_m5_max.jsonl)
 
 ## Run it
 
