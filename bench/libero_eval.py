@@ -34,7 +34,7 @@ import harness  # noqa: E402
 from openpi_mac.config import DATA_HOME, TOKENIZER_PATH
 from openpi_mac.serving.policy import find_norm_stats
 from openpi_mac.tokenizer import PaligemmaTokenizer
-from openpi_mac.inference_options import add_mlx_args, inference_arguments
+from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
 
 MAC = Path(__file__).resolve().parents[1]  # this repository
 OPENPI = MAC / "third_party/openpi"  # upstream openpi, pinned as a git submodule
@@ -162,7 +162,7 @@ def main() -> None:
     ap.add_argument("--out", default=str(MAC / "runs/libero"))
     ap.add_argument("--tag", default="")
     ap.add_argument("--records", type=Path, default=harness.RESULTS / "libero.jsonl")
-    args = ap.parse_args()
+    args = parse_mlx_args(ap)
 
     if args.trials < 1 or args.parallel < 1 or not 0 <= args.max_tasks <= 10:
         ap.error("invalid trial, parallel or task count")

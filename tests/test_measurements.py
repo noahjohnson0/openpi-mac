@@ -107,6 +107,37 @@ def test_readme_int8_claims(monkeypatch):
     assert f"{100 * lo:.2f}–{100 * hi:.2f}%" in readme
 
 
+def test_fast_preset_claims():
+    readme = (ROOT / "README.md").read_text()
+    perf = (ROOT / "docs/PERF.md").read_text()
+    timing = records("speed_next_final_timing.jsonl")
+    medians = []
+    for tag in ("control", "combo-steps1-prune-expert"):
+        group = [r["result"] for r in timing if r["label"] == "official" and r["name"].endswith(f"_ab-{tag}")]
+        assert len(group) == 3 and {r["round"] for r in group} == {1, 2, 3}
+        assert all((r["cams"], r["horizon"], r["boundary"]) == (2, 10, "end-to-end") for r in group)
+        medians.append(statistics.median(r["median_ms"] for r in group))
+    control, fast = medians
+    timing_claim = f"{control:.2f} to {fast:.2f} ms (−{100 * (1 - fast / control):.1f}%)"
+
+    candidate, = [r for r in records("speed_next_final_accuracy.jsonl")
+                  if r["steps"] == 1 and {"0.75", "omlx-affine8"}.issubset(r["inference_argv"])]
+    assert candidate["reference_steps"] == 10 and len(candidate["samples"]) == 16
+
+    rollout, = [r["result"] for r in records("speed_next_rollouts.jsonl")
+                if r["name"].endswith("_combo-steps1-prune-expert")]
+    baseline, = [r["result"] for r in records("libero_int8.jsonl") if r["name"].endswith("_shipped_int8")]
+    assert rollout["wilson95"][1] >= baseline["wilson95"][0]
+    assert baseline["wilson95"][1] >= rollout["wilson95"][0]
+    for doc in (readme, perf):
+        assert timing_claim in doc
+        assert f'{100 * candidate["mean_rel_rms"]:.2f}% against 10-step FP32' in doc
+        for run in (rollout, baseline):
+            lo, hi = run["wilson95"]
+            assert f'{run["successes"]}/{run["episodes"]}' in doc
+            assert f"{100 * lo:.2f}–{100 * hi:.2f}%" in doc
+
+
 def test_matched_flashrt_and_corrected_int8_controls():
     perf = (ROOT / "docs/PERF.md").read_text()
     runs = [r for r in records("flashrt_int8_matched.jsonl") if r["label"] == "official"]
