@@ -1369,8 +1369,8 @@ with raw CPU actions. [Interleaved timing records](../results/speed_next_final_t
 
 The preset completed **464/500 LIBERO-10 episodes** with a 95% Wilson interval
 of **90.19–94.75%**, overlapping the control's **92.26–96.26%** interval
-(473/500). The success-rate point estimate was 1.8 percentage points lower
-(−1.8 pp). The preset qualifies under the specified interval-overlap rule.
+(473/500). The success-rate point estimate was **−1.8 percentage points**.
+The preset qualifies under the specified interval-overlap rule.
 Six candidates were gated against the same ten-step control.
 [Fast preset rollout](../results/speed_next_rollouts.jsonl) · [Control rollout](../results/libero_int8.jsonl)
 
@@ -1406,6 +1406,49 @@ fixture comparison and preset rollout using the same flag.
 
 ```bash
 bash bench/speed_next.sh candidate .scratch/speed-next-preset --fast
+```
+
+#### Shipped-path verification
+
+Use the same assets and pinned oMLX source as above. The validation revision
+`0f7803c` contains the executable shipped path. The Mac Studio comparison
+interleaves the matched control and `--fast` under the GPU lock. The parity
+driver compares the raw policy and the actual WebSocket server with the
+explicit winning flags at `f6f1ae8` on the same fixed inputs. The raw boundary
+uses explicit noise from each fixture. The WebSocket boundary uses the same
+seeded server noise sequence and includes action denormalization.
+
+The table reports medians across three official runs per configuration,
+with five warmups and 30 timed calls per run. Two contended attempts were
+retained in the record. [Head timing records](../results/fast_head_timing.jsonl)
+
+| Configuration | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms |
+|---|---:|---:|---:|---:|
+| Tuned INT8 control | 66.88 (66.78–66.91) | 66.98 | 44.64 | 21.81 |
+| `--fast` | 41.30 (41.26–41.35) | 41.40 | 39.02 | 1.92 |
+
+Raw actions were bitwise identical across all 16 inputs. The maximum absolute
+WebSocket action difference was **1.35 × 10⁻⁷**, with aggregate relative RMS
+of **2.41 × 10⁻⁷**. The recorded WebSocket response dtype is float64 at the
+reference and float32 on the shipped path, where the normalization stats
+are loaded in float32. [Raw and WebSocket parity records](../results/fast_head_parity.jsonl)
+
+```bash
+git switch --detach 0f7803c
+lock="$cache/gpu.lock"
+calibration=".scratch/libero-calibration.safetensors"
+export PYTHONPATH="$PWD/src:$OPENPI_MAC_OMLX_SOURCE"
+export OPENPI_MAC_OMLX_REVISION="$(git -C "$OPENPI_MAC_OMLX_SOURCE" rev-parse HEAD)"
+export OPENPI_MAC_BENCH_HOST_NOTE="Mac Studio"
+unset MLX_ENABLE_TF32
+printf -v common '%q ' --checkpoint "$cache/pi05_libero_mlx_bf16" --cams 2 --horizon 10 \
+    --no-discrete-state-input --seed 0 --boundary end-to-end --prefill-calibration "$calibration"
+flock "$lock" .venv/bin/python -u bench/fast_parity.py --reference f6f1ae8 --prefill-calibration "$calibration" \
+    --omlx-source "$OPENPI_MAC_OMLX_SOURCE" --out .scratch/fast_head_parity.jsonl
+flock "$lock" .venv/bin/python -u bench/ab.py --lock-held --official --rounds 3 --max-retries 48 \
+    --no-fidelity --idle-before 4 --out .scratch/fast_head_timing.jsonl \
+    "head-control=$common --tuned --expert-attention split-kv --prefill-quant metal-int8" \
+    "head-fast=$common --fast"
 ```
 
 ### Run the individual comparisons
