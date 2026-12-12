@@ -1,0 +1,214 @@
+"""Weight-free tests for RTC guidance and delayed LIBERO execution."""
+
+from concurrent.futures import Future
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+
+import mlx.core as mx
+import numpy as np
+from openpi_mac.mlx_pi.rtc import guidance_scale
+from openpi_mac.mlx_pi.rtc import guided_velocity
+from openpi_mac.mlx_pi.rtc import prefix_weights
+from openpi_mac.mlx_pi.runtime import lerobot_pixels
+from openpi_mac.serving.norm import load_lerobot_norm_stats
+import pytest
+from test_serving import _libero_obs
+from test_serving import _served
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import libero_realtime
+
+
+def test_paper_mask_and_clipped_scale():
+    np.testing.assert_allclose(prefix_weights(6, 4, 2), [1, 1, 0.36770609, 0.07674574, 0, 0], rtol=1e-5)
+    np.testing.assert_array_equal(prefix_weights(6, 2, 9), [1, 1, 0, 0, 0, 0])
+    assert guidance_scale(1.0, 5) == 5
+    assert guidance_scale(0.5, 5) == 2
+    assert guidance_scale(0.1, 5) == 5
+
+
+def test_guidance_matches_analytic_nondiagonal_vjp():
+    matrix = np.array([[1.0, -0.2], [0.4, 0.3]], dtype=np.float32)
+    x, y, mask = np.array([1.1, 0.5]), np.array([-1.5, 0.3]), np.array([1.0, 0.3])
+    t, scale = 0.6, 3.0
+    jacobian = np.eye(2) - t * matrix
+    expected = matrix @ x - scale * jacobian.T @ (mask * (y - jacobian @ x))
+
+    def velocity(a):
+        return mx.array(matrix) @ a
+
+    got = guided_velocity(velocity, mx.array(x), t, mx.array(y), mx.array(mask), scale)
+    np.testing.assert_allclose(np.asarray(got), expected, rtol=1e-6)
+
+
+def test_lerobot_resize_uses_float_half_pixel_bilinear():
+    image = np.repeat(np.array([[0, 64], [128, 255]], dtype=np.uint8)[..., None], 3, axis=-1)
+    got = lerobot_pixels(image, size=4)
+    np.testing.assert_allclose(got[1, 1], 2 * ((3 * 64 + 3 * 128 + 255) / (16 * 255)) - 1, atol=1e-6)
+    np.testing.assert_array_equal(got[0, 0], -1)
+    np.testing.assert_array_equal(got[-1, -1], 1)
+
+
+def test_lerobot_stats_read_state_from_preprocessor_and_actions_from_postprocessor(tmp_path):
+    import json  # noqa: PLC0415
+
+    norm_map = {"ACTION": "MEAN_STD", "STATE": "MEAN_STD", "VISUAL": "IDENTITY"}
+    for stage, name, key, value in (
+        ("pre", "normalizer", "observation.state", [1.0, 2.0]),
+        ("post", "unnormalizer", "action", [3.0]),
+    ):
+        state_file = f"{stage}.safetensors"
+        mx.save_safetensors(str(tmp_path / state_file), {f"{key}.mean": mx.array(value),
+                                                      f"{key}.std": mx.ones(len(value))})
+        config = {"steps": [{"registry_name": f"{name}_processor", "state_file": state_file,
+                             "config": {"norm_map": norm_map}}]}
+        (tmp_path / f"policy_{stage}processor.json").write_text(json.dumps(config))
+    stats = load_lerobot_norm_stats(tmp_path)
+    np.testing.assert_array_equal(stats["state"].mean, [1.0, 2.0])
+    np.testing.assert_array_equal(stats["actions"].mean, [3.0])
+
+
+def test_served_rtc_controls_overlap_and_preserves_committed_robot_actions():
+    policy, _ = _served()
+    obs = _libero_obs()
+    noise = np.random.default_rng(5).standard_normal((1, 10, 32)).astype(np.float32)
+    plain = policy.infer(obs, noise=noise)["actions"]
+    previous = plain[5:].copy() + 0.25
+
+    def infer(prior, delay, weight):
+        rtc = {"previous_actions": prior, "delay": delay, "guidance_weight": weight}
+        return policy.infer({**obs, "rtc": rtc}, noise=noise)["actions"]
+
+    np.testing.assert_array_equal(infer(previous, 0, 0), plain)
+    np.testing.assert_array_equal(infer(previous[:0], 2, 5), plain)
+    unguided_frozen = infer(previous, 2, 0)
+    np.testing.assert_array_equal(unguided_frozen[:2], previous[:2])
+    np.testing.assert_array_equal(unguided_frozen[2:], plain[2:])
+    guided = infer(previous, 2, 5)
+    np.testing.assert_array_equal(guided[:2], previous[:2])
+    assert np.isfinite(guided).all()
+    assert not np.array_equal(guided[2:], plain[2:])
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        infer(previous, -1, 5)
+    with pytest.raises(ValueError, match="nonnegative"):
+        infer(previous, 2, -1)
+
+
+def run_controller(strategy, delay, stop_after, latency=None, *, horizon=10, stride=5, fixed_handoffs=False):
+    actions, observations = [], []
+    stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0}
+
+    def infer(obs):
+        observations.append(obs)
+        first = 100 * (len(observations) - 1)
+        chunk = np.zeros((horizon, 7))
+        chunk[:, 0] = np.arange(first, first + horizon)
+        chunk[:, -1] = 1
+        return {"actions": chunk}
+
+    def step(action):
+        actions.append(action)
+        return len(actions) == stop_after
+
+    def observe():
+        return {"step": len(actions)}
+
+    class MeasuredExecutor:
+        def submit(self, request, obs, start):
+            future = Future()
+            chunk, _ = request(obs, start)
+            future.set_result((chunk, latency))
+            return future
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        executor = pool if latency is None else MeasuredExecutor()
+        libero_realtime.rollout(infer, observe, step, executor, strategy=strategy, delay=delay,
+                               replan_steps=stride, stats=stats, fixed_handoffs=fixed_handoffs)
+    return np.asarray(actions), observations, stats
+
+
+def test_zero_delay_naive_matches_sync():
+    sync, sync_obs, _ = run_controller("sync", 0, 12)
+    naive, naive_obs, _ = run_controller("naive", 0, 12)
+    np.testing.assert_array_equal(naive, sync)
+    assert naive_obs == sync_obs == [{"step": 0}, {"step": 5}, {"step": 10}]
+
+
+@pytest.mark.parametrize("delay", [5, 10, 15, 20])
+def test_futurertc_fixed_handoffs_include_startup(delay):
+    actions, obs, stats = run_controller("rtc", delay, 51, horizon=50, stride=25, fixed_handoffs=True)
+    np.testing.assert_array_equal(actions[:, 0], [*range(25), *range(100 + delay, 125 + delay), 200 + delay])
+    assert [o["step"] for o in obs] == [0, 25 - delay, 50 - delay]
+    np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"][:, 0], np.arange(25 - delay, 50))
+    np.testing.assert_array_equal(obs[2]["rtc"]["previous_actions"][:, 0], np.arange(125, 150))
+    assert stats["hold_steps"] == stats["stale_chunks"] == 0
+
+
+def test_alignment_and_measured_delay(monkeypatch):
+    monkeypatch.setattr(libero_realtime.time, "perf_counter", lambda: 0.0)
+    actions, obs, stats = run_controller("rtc", None, 12, latency=0.124)
+    np.testing.assert_array_equal(actions[:, 0], [0, 1, 2, 3, 4, 5, 6, 102, 103, 104, 105, 106])
+    assert [o["step"] for o in obs] == [0, 5, 10]
+    np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"][:, 0], [5, 6, 7, 8, 9])
+    assert obs[1]["rtc"]["delay"] == 0
+    assert obs[2]["rtc"]["delay"] == 2
+    assert stats["delays"][1:] == [2, 2]
+
+
+@pytest.mark.parametrize(("delay", "expected", "holds", "stale"), [
+    (8, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 108], 3, 0),
+    (10, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0], 6, 1),
+])
+def test_exhausted_buffer_uses_hold_and_drops_stale_chunks(delay, expected, holds, stale):
+    actions, _, stats = run_controller("naive", delay, len(expected))
+    np.testing.assert_array_equal(actions[:, 0], expected)
+    np.testing.assert_array_equal(actions[:, -1], 1)
+    assert stats["hold_steps"] == holds
+    assert stats["stale_chunks"] == stale
+
+
+def test_tuned_towel_adapter_can_guide_on_fixed_prefix(tmp_path, monkeypatch):
+    import argparse
+
+    from openpi_mac.inference_options import add_mlx_args
+    from openpi_mac.inference_options import policy_from_options
+    from openpi_mac.mlx_pi.config import dummy_config
+    from openpi_mac.mlx_pi.model import Pi0
+    from openpi_mac.serving.policy import CONFIGS
+    from openpi_mac.serving.policy import ServedPolicy
+    from test_serving import _stats
+    from test_serving import _Tok
+
+    import dataclasses
+    from openpi_mac.mlx_pi import runtime
+
+    model = Pi0(dataclasses.replace(dummy_config(dtype="float32"), action_horizon=20))
+    name = "expert.layers.0.self_attn.q_proj"
+    layer = model.expert.layers[0].self_attn.q_proj
+    out_dims, in_dims = layer.weight.shape
+    weight = np.asarray(layer.weight)
+    path = tmp_path / "adapter.safetensors"
+    mx.save_safetensors(str(path), {
+        f"{name}.lora_a": mx.full((in_dims, 2), 0.02),
+        f"{name}.lora_b": mx.full((2, out_dims), 0.03),
+    })
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    args = parser.parse_args(["--tuned", "--lora", str(path), "--lora-alpha", "2", "--steps", "2"])
+    monkeypatch.setattr(runtime, "PaligemmaTokenizer", lambda _: _Tok())
+    cfg = CONFIGS["towel_fold"]
+    policy = policy_from_options(model, args, cfg.discrete_state_input)
+    fused_q = np.asarray(model.expert.layers[0].self_attn.qkv_proj.weight)[:out_dims]
+    np.testing.assert_allclose(fused_q - weight, 0.0012, atol=1e-7)
+
+    sp = ServedPolicy(cfg, policy, {"state": _stats(14), "actions": _stats(14)}, seed=0)
+    image = np.zeros((224, 224, 3), dtype=np.uint8)
+    obs = {"high": image, "left_wrist": image, "right_wrist": image, "state": np.zeros(14, np.float32)}
+    noise = np.random.default_rng(4).standard_normal((1, 20, 32)).astype(np.float32)
+    plain = sp.infer(obs, noise=noise)["actions"]
+    prior = plain[5:] + 0.05
+    guided = sp.infer({**obs, "rtc": {"previous_actions": prior, "delay": 3}}, noise=noise)["actions"]
+    assert np.isfinite(guided).all()
+    np.testing.assert_array_equal(guided[:3], prior[:3])
+    assert not np.array_equal(guided[3:], plain[3:])

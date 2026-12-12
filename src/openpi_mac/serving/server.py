@@ -2,7 +2,7 @@
 
 Same protocol as openpi's scripts/serve_policy.py (src/openpi/serving/websocket_policy_server.py):
 the server sends a metadata dict on connect, then answers each msgpack-numpy observation with
-an action dict carrying `policy_timing` and `server_timing`. Supported observation schemas are pi05_libero and pi05_droid.
+an action dict carrying `policy_timing` and `server_timing`. The server advertises the selected observation schema and RTC support in its metadata.
 
   uv run python -m openpi_mac.serving.server --config pi05_libero \
       --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 \
