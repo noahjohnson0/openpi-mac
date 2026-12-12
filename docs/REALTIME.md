@@ -261,7 +261,7 @@ Metal INT8 Gemma prefill runs on hardware with Metal tensor units. Its RTC
 integration test is conditional on that capability. The M4 Pro verification
 exercised MLX affine expert quantization. [Metal INT8 integration test](../tests/test_serving.py)
 
-### Synchronous parity
+### Synchronous parity (historical_unverified)
 
 With a fresh seed-0 server for each client, the new synchronous client and the upstream
 client produced identical SHA-256 hashes of all applied actions for both suites on each Mac.
@@ -279,7 +279,7 @@ The synchronous and zero-delay naive clients also matched every action digest ac
 measured-latency synchronous runs on m4-pro. The m5-max parity and smoke checks verified the
 final client refactor at `f042301`.
 
-### Policy-side timing
+### Policy-side timing (historical_unverified)
 
 Times are milliseconds. The interval for the paired median uses the binomial order-statistic
 method. Each machine's timing run uses 30 measured pairs, with both modes warmed.
@@ -294,7 +294,7 @@ with the same observation and noise.
 Both Macs ran MLX 0.32.4 with the bf16 checkpoint. The run commit was `aa8bb11`.
 The [paired timing samples](../results/rtc-historical/realtime_inference.jsonl) include MLX and OS versions.
 
-### Rollouts
+### Rollouts (historical_unverified)
 
 The [CSV](../results/rtc-historical/realtime_libero.csv) includes the observed count, Wilson 95% interval,
 round-trip latency and delay distribution summaries, hold steps, stale replies and run status
@@ -304,7 +304,7 @@ The checkpoint-backed RTC smoke runs at fixed d = 2 succeeded in 1/1 episode per
 suite on each Mac (Wilson 95% interval 20.7–100% per run). These runs exercised the
 WebSocket path and had zero hold steps or stale replies.
 
-#### Fixed delay on m4-pro
+#### Fixed delay on m4-pro (historical_unverified)
 
 The synchronous reference stays the same across the delay sweep. Each cell uses 20 episodes and
 shows a Wilson 95% interval in parentheses.
@@ -325,7 +325,7 @@ Every eight-step rollout reached its episode limit. With 20 episodes per cell we
 limited precision for small changes in success rate. The benchmark did not score motion
 smoothness.
 
-#### Measured round-trip delay
+#### Measured round-trip delay (historical_unverified)
 
 The delay column shows the median and p90 of the round trip rounded down to 50 ms steps.
 The synchronous client records this latency but pauses simulation during the request.
@@ -358,7 +358,7 @@ as a failure.
 The initial detached launches exited before starting a benchmark because their queue
 scripts had not been written. Both were relaunched.
 
-#### FutureRTC comparison
+#### FutureRTC comparison (historical_unverified)
 
 The MLX probe completed 320 episodes on m5-max at commit `6d2ddff`. Each delay
 has 80 episodes across the four suites. The published percentages and execution
@@ -376,14 +376,17 @@ exclude settling and include failures. [FutureRTC Table 1](https://arxiv.org/htm
 | 15 | 58/80 (72.50%) | 61.9–81.1% | 77.5% | 202.5 / 194.2 |
 | 20 | 53/80 (66.25%) | 55.4–75.7% | 73.7% | 216.8 / 200.5 |
 
-All four published success estimates lie inside the MLX intervals. The largest
-point difference occurs at 20 steps, where the Long suite scored 8/20 (40.0%,
-Wilson 95% interval 21.9–61.3%) against the published 58.0%. The 320 scored
-episodes had zero holds, stale replies and runtime errors. Two checkpoint smoke
+The published results are an external reference. The MLX probe used two episodes
+per task. The released evaluation launcher specifies 50 episodes per task and
+implements the FutureRTC adapter. The paper leaves the exact baseline RTC
+implementation and guidance settings unspecified. At 20 delay steps, the MLX
+Long-suite result was 8/20 (40.0%, Wilson 95% interval 21.9–61.3%). The paper
+reports 58.0% for that suite and delay. The 320 scored MLX episodes had zero
+holds, stale replies and runtime errors. Two checkpoint smoke
 episodes at delay 5 also succeeded, one in Spatial and one in Long
 (each 1/1, Wilson 95% interval 20.7–100%).
 
-#### EAPN comparison
+#### EAPN comparison (historical_unverified)
 
 The low-delay MLX probe completed 320 episodes on m4-pro at commit `b7b193f`.
 Each delay has 80 episodes across the four suites. All runs completed with zero

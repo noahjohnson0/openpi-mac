@@ -133,10 +133,7 @@ def main():
     checkpoint = args.checkpoint.expanduser()
     weights = checkpoint / "model.safetensors" if checkpoint.is_dir() else checkpoint
     env = harness.environment()
-    env["git_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=MAC, text=True).strip()
-    if sys.platform == "darwin":
-        hardware = json.loads(subprocess.check_output(["system_profiler", "SPDisplaysDataType", "-json"], text=True))
-        env["gpu_cores"] = int(hardware["SPDisplaysDataType"][0]["sppci_cores"])
+    env.pop("host_note", None)
     env["checkpoint_sha256"] = file_hash(weights)
     env["tokenizer_sha256"] = file_hash(TOKENIZER_PATH)
     env["mlx_enable_tf32"] = os.environ.get("MLX_ENABLE_TF32")
@@ -146,7 +143,7 @@ def main():
             before = {k: v for k, v in harness.system_snapshot().items() if k != "top"}
             result = verify(checkpoint, options)
             after = {k: v for k, v in harness.system_snapshot().items() if k != "top"}
-            print(json.dumps({"environment": env, "measurement_status": "functional_validation",
+            print(json.dumps({"kind": "towel_wire", "env": env, "measurement_status": "functional_validation",
                               "input_shape": {"cameras": 3, "image_hw": [224, 224], "state_dim": 14},
                               "system_before": before, "system_after": after, **result}, separators=(",", ":")),
                   file=output, flush=True)
