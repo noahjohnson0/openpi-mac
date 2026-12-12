@@ -1171,7 +1171,7 @@ the 16-input action-error check compares the raw 32-channel chunks with
 10-step FP32. The timing rows summarize three official medians with five
 warmups and 30 timed calls each at `a681db8`. The error pilot used TF32 off for
 both policies. The timing sweep used the default precision environment.
-The full LIBERO-10 gates for the shorter schedules are pending.
+See the closed-loop qualification table for the completed gates.
 [Timing attempts](../results/flow_steps_timing.jsonl) · [Action errors](../results/flow_steps_accuracy.jsonl)
 
 | Flow steps | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS vs FP32 | Mean relative RMS, 16 inputs |
@@ -1287,6 +1287,23 @@ Wide GEMV and split-K TensorOps increased horizon-50 latency.
 | 3/50 | INT8 control | 94.04 (93.92–94.17) | 94.12 | 67.11 | 26.43 | 2.02% | 5.26% | 10.82% |
 | 3/50 | Wide GEMV | 128.72 (128.68–128.73) | 128.84 | 67.20 | 60.97 | 1.97% | 5.25% | 11.13% |
 | 3/50 | Split-K TensorOps | 106.40 (106.30–106.53) | 106.51 | 67.14 | 38.70 | 2.03% | 5.26% | 11.04% |
+
+### Closed-loop qualification
+
+Each row uses 500 LIBERO-10 episodes, with 50 trials per task and a fresh
+run of the same checkpoint, calibration, initial states and seeds. A
+candidate qualifies when its 95% Wilson interval overlaps the ten-step
+control's interval. Fixture timing and relative RMS are reported separately
+above. The control uses the same tuned configuration as the unmodified
+path in the sweeps. The control and the candidates resolve to the same
+simulator environment with Python 3.8.20, MuJoCo 3.2.3, RoboSuite 1.4.1,
+PyTorch 1.11.0, NumPy 1.22.4, Numba 0.58.1 and openpi-client 0.1.0.
+[Control record](../results/libero_int8.jsonl) · [Candidate records](../results/speed_next_rollouts.jsonl)
+
+| Variant | Successes | Success rate | 95% Wilson interval | Qualification | Measured revision |
+|---|---:|---:|---:|---|---|
+| 10-step control | 473/500 | 94.6% | 92.26–96.26% | Control | `08edb4c` |
+| 5 flow steps | 459/500 | 91.8% | 89.06–93.90% | Overlaps control | `f6f1ae8` |
 
 ### Run the individual comparisons
 
