@@ -2,13 +2,13 @@
 # Compare one inference lever at a time on the Mac Studio.
 set -euo pipefail
 
-study="${1:?usage: bash bench/speed_next.sh prune|down|expert|gates [output-directory]}"
+study="${1:?usage: bash bench/speed_next.sh prune|down|expert|gates|candidate [output-directory] [candidate flags]}"
 out="${2:-.scratch/speed-next}"
 cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
 python="${OPENPI_MAC_BENCH_PYTHON:-.venv/bin/python}"
 lock="$cache/gpu.lock"
 case "$study" in
-    prune|down|expert|gates) ;;
+    prune|down|expert|gates|candidate) ;;
     *) printf 'Unknown study: %s\n' "$study" >&2; exit 2 ;;
 esac
 
@@ -64,6 +64,16 @@ run_shape() {
     run_accuracy "$cams-$horizon" "$full" "$weights" "$cams" "$horizon" "$discrete" control= "${extra[@]}"
 }
 
+run_gate() {
+    local tag="$1"
+    shift
+    flock "$lock" "$python" -u bench/libero_eval.py --checkpoint "$cache/pi05_libero_mlx_bf16" \
+        --norm-stats "$cache/pi05_libero_jax/assets" --suites libero_10 --trials 50 \
+        --steps 10 --seed 0 --parallel 1 --port 18743 --tuned --expert-attention split-kv \
+        --prefill-quant metal-int8 --prefill-calibration .scratch/libero-calibration.safetensors \
+        --out "$out/rollout-logs" --records "$out/rollouts.jsonl" --tag "$tag" "$@"
+}
+
 case "$study" in
     prune)
         run_shape 2 10 libero "keep75=--image-keep-ratio 0.75" "keep50=--image-keep-ratio 0.5" \
@@ -87,11 +97,16 @@ case "$study" in
         ;;
     gates)
         for steps in 5 2 1; do
-            flock "$lock" "$python" -u bench/libero_eval.py --checkpoint "$cache/pi05_libero_mlx_bf16" \
-                --norm-stats "$cache/pi05_libero_jax/assets" --suites libero_10 --trials 50 \
-                --steps "$steps" --seed 0 --parallel 1 --port 18743 --tuned --expert-attention split-kv \
-                --prefill-quant metal-int8 --prefill-calibration .scratch/libero-calibration.safetensors \
-                --out "$out/rollout-logs" --records "$out/rollouts.jsonl" --tag "int8_steps$steps"
+            run_gate "int8_steps$steps" --steps "$steps"
         done
+        ;;
+    candidate)
+        shift 2
+        if ! (( $# )); then
+            printf 'Pass the candidate inference flags after the output directory.\n' >&2
+            exit 2
+        fi
+        run_shape 2 10 libero "candidate=$*"
+        run_gate int8_candidate "$@"
         ;;
 esac

@@ -1221,6 +1221,13 @@ for study in prune down expert gates; do
 done
 ```
 
+Use the individual timing and action-error records to choose the settings
+for the combined candidate. Run `bash bench/speed_next.sh candidate
+.scratch/speed-next-combined` with those inference flags appended. It
+interleaves the combined policy with the 10-step INT8 control, scores both
+against the same saved FP32 reference, and runs all 500 LIBERO-10 episodes
+on the combined policy.
+
 ## Reproduction
 
 Run these commands at the repository root in Bash. Install the lock utility with `brew install flock` on macOS. The [README](../README.md#run-it) creates the LIBERO assets and the CPU conversion environment. Set the cache root once per shell.
