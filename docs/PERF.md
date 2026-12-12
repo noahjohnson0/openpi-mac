@@ -134,8 +134,10 @@ The real-observation rows compare the seven channels used by LIBERO. The
 grouped path's largest single-chunk error on `pi05_libero` was 1.01% against
 FP32 across both real-image sets. On the reserved `pi05_base` set the
 largest individual error was 50.85%, with a minimum cosine of 0.947783.
-The BF16-down option's largest error on that set was 11.11%, and tuned BF16's
-largest error was 10.48%.
+That chunk was episode 473, frame 0. Its FP32 action RMS was 0.03858 and the
+largest channel error was 0.05305. The BF16-down option reduced the error on
+that chunk to 11.11%. Its largest channel error was 0.01420. Tuned BF16's
+largest relative RMS error across the reserved set was 10.48%.
 [Raw accuracy records](../results/mlx_int8_accuracy.jsonl)
 
 ### Closed-loop acceptance
