@@ -4,7 +4,7 @@ Physical Intelligence's [π0.5](https://www.physicalintelligence.company/blog/pi
 Mac to openpi's own clients. Unofficial; not affiliated with Physical Intelligence. openpi is pinned unmodified as
 `third_party/openpi`.
 
-![π0.5 on a Mac Studio completing four LIBERO-10 tasks](media/libero10_rollouts.gif)
+https://github.com/user-attachments/assets/be23d540-ef22-438c-aa0a-10612fbc27d5
 
 *PI's `pi05_libero` checkpoint on a Mac Studio (M5 Max), driven by openpi's unmodified LIBERO client. Simulated real
 time; the simulator waits while each chunk is computed. 17 of 18 episodes recorded for this video succeeded.*
