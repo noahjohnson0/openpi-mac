@@ -244,11 +244,15 @@ done
 
 ### Correctness and timing commands for the retained configuration
 
+The measurement worktree is `d4dde6a`, which includes the merged measurement
+rules and records the checkpoint, seed, token counts, and GPU core count.
+
 ```bash
+git switch --detach d4dde6a
 flock "$lock" env MLX_ENABLE_TF32=0 uv run --group dev pytest tests -q
 flock "$lock" env MLX_ENABLE_TF32=0 "$release" -m pytest tests -q
 
-flags="--steps 10 --bucket 0 --fused-vlm-norm --fused-expert-residual --evaluation overlap --siglip-pad-heads --siglip-bf16-gelu --fuse expert --kn vlm"
+flags="--checkpoint $base --seed 0 --steps 10 --bucket 0 --fused-vlm-norm --fused-expert-residual --evaluation overlap --siglip-pad-heads --siglip-bf16-gelu --fuse expert --kn vlm"
 smooth="--prefill-calibration $scratch/base-calibration.safetensors"
 for shape in 2:10 2:50 3:50; do
     cams=${shape%:*}
@@ -282,6 +286,7 @@ uses ten tasks, 50 trials each, client seed 7, server seed 0, five actions per
 replan, and ten flow steps.
 
 ```bash
+git switch --detach 31e5462
 SKIP_VERIFY=1 bash scripts/libero_env.sh
 flock "$lock" env -u LIBERO_MAX_TASKS -u LIBERO_TASK_IDS -u LIBERO_VIDEO_FULL -u MLX_ENABLE_TF32 \
     "$release" -u bench/libero_eval.py \
