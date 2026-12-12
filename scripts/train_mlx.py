@@ -35,7 +35,7 @@ def emit(record):
     print(json.dumps(record), flush=True)
 
 
-def save_checkpoint(model, out, step, args, stats_path, discrete_state_input):
+def save_checkpoint(model, out, step, args, stats_path, serve):
     out.mkdir(parents=True, exist_ok=True)
     target = out / f"step-{step:06d}"
     if target.exists():
@@ -44,7 +44,7 @@ def save_checkpoint(model, out, step, args, stats_path, discrete_state_input):
         staging = Path(tmp) / "checkpoint"
         staging.mkdir()
         save_adapter(model, staging / "adapter.safetensors", vlm=VLM, expert=EXPERT,
-                     discrete_state_input=discrete_state_input)
+                     discrete_state_input=serve.discrete_state_input, training_config=serve.name)
         shutil.copyfile(stats_path, staging / "norm_stats.json")
         (staging / "run.json").write_text(json.dumps({**vars(args), "step": step}, indent=2, default=str) + "\n")
         staging.rename(target)
@@ -130,7 +130,9 @@ def fit(args, cfg, dataset):
                       compile=args.compile)
     rng = np.random.default_rng(args.seed)
     key = mx.random.key(args.seed)
-    emit({"config": cfg.serve.name, "frames": len(dataset), "episodes": len(dataset.episodes),
+    emit({"config": cfg.serve.name, "dtype": model.cfg.dtype, "horizon": model.cfg.action_horizon,
+          "norm_stats_file": str(stats_path), "fit_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+          "frames": len(dataset), "episodes": len(dataset.episodes),
           "compiled": args.compile and not args.profile, "checkpoint": args.checkpoint,
           "bf16_gelu": args.bf16_gelu, "packed_heads": args.packed_heads,
           "prefetch": args.prefetch, "token_bucket": args.token_bucket, "freeze_vision": args.freeze_vision,
@@ -156,15 +158,27 @@ def fit(args, cfg, dataset):
                     return
 
     source = prepared()
-    stream = map(transform.to_mlx, prefetch(source) if args.prefetch else source)
+    stream = prefetch(source) if args.prefetch else source
+
+    def microbatches(shapes):
+        for batch in islice(stream, micro_count):
+            if args.log_shapes:
+                pixels, _, tokens, masks, _, _ = batch
+                shapes.append({"cameras": len(pixels), "image_shape": list(pixels[0].shape[1:]),
+                               "token_bucket": tokens.shape[1], "prompt_tokens": masks.sum(axis=1).tolist()})
+            yield transform.to_mlx(batch)
+
     micro_count = -(-args.batch_size // args.micro_batch)
     for step in range(1, args.steps + 1):
         mx.reset_peak_memory()
         t0 = time.perf_counter()
         key, step_key = mx.random.split(key)
-        result = trainer.step(islice(stream, micro_count), step_key, profile=args.profile,
+        shapes = []
+        result = trainer.step(microbatches(shapes), step_key, profile=args.profile,
                               batch_size=args.batch_size)
         seconds = time.perf_counter() - t0
+        if args.log_shapes:
+            result["microbatches"] = shapes
         emit({**result, "step": step, "seconds": seconds, "steps_per_s": 1 / seconds,
               "samples_per_s": args.batch_size / seconds, "mlx_peak_gib": mx.get_peak_memory() / GIB,
               "mlx_cache_gib": mx.get_cache_memory() / GIB,
@@ -172,7 +186,7 @@ def fit(args, cfg, dataset):
         if args.validate_every and (step % args.validate_every == 0 or step == args.steps):
             validate(step)
         if args.out and (step == args.steps or (args.save_every and step % args.save_every == 0)):
-            save_checkpoint(model, args.out, step, args, stats_path, cfg.serve.discrete_state_input)
+            save_checkpoint(model, args.out, step, args, stats_path, cfg.serve)
 
 
 def main():
@@ -214,6 +228,7 @@ def main():
     train.add_argument("--freeze-vision", action="store_true")
     train.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     train.add_argument("--profile", action="store_true", help="synchronize and time eager update phases")
+    train.add_argument("--log-shapes", action="store_true", help="record camera and token shapes per microbatch")
     train.add_argument("--no-augment", action="store_true")
     defaults = Schedule()
     train.add_argument("--warmup-steps", type=int, default=defaults.warmup)

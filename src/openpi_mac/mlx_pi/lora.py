@@ -96,12 +96,13 @@ def merge_adapters(model) -> None:
 
 
 def save_adapter(model, path: str | Path, *, vlm: str | None, expert: str | None,
-                 discrete_state_input: bool | None = None) -> None:
+                 discrete_state_input: bool | None = None, training_config: str | None = None) -> None:
     """Save the trainable leaves, including any unfrozen non-adapter weights."""
     path = Path(path).expanduser()
     params = dict(tree_flatten(model.trainable_parameters()))
     mx.save_safetensors(str(path), params, metadata={
         "format": "openpi_mac.lora.v1",
+        **({"training_config": training_config} if training_config else {}),
         "variants": json.dumps({"vlm": vlm, "expert": expert}),
         "max_token_len": str(model.cfg.max_token_len),
         "action_horizon": str(model.cfg.action_horizon),
@@ -129,5 +130,6 @@ def load_adapter(model, path: str | Path, *, install: bool = True) -> bool | Non
     model.load_weights([(key, value.astype(base[key].dtype)) for key, value in weights.items()], strict=False)
     config = {key: int(meta[key]) for key in ("max_token_len", "action_horizon") if key in meta}
     model.cfg = dataclasses.replace(model.cfg, **config)
+    model._training_config = meta.get("training_config")
     mx.eval(model.parameters())
     return json.loads(meta.get("discrete_state_input", "null"))
