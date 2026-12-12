@@ -5,6 +5,8 @@ uv run python scripts/bench_mps.py --dtype bfloat16 --attn sdpa --steps 10
 
 import argparse
 import json
+from pathlib import Path
+import tempfile
 import statistics
 import time
 
@@ -99,11 +101,15 @@ def main():
     if device.type == "mps":
         res["mps_current_gb"] = round(torch.mps.current_allocated_memory() / 1e9, 2)
         res["mps_driver_gb"] = round(torch.mps.driver_allocated_memory() / 1e9, 2)
-    print(json.dumps(res))
     if args.out:
+        directory = Path(args.out).parent
+        prefix = f"{Path(args.out).stem}_{args.device}_{args.dtype}_{args.attn}_s{args.steps}_c{args.cams}_"
+        with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".npy", dir=directory, delete=False) as f:
+            np.save(f, out.detach().float().cpu().numpy(), allow_pickle=False)
+            res["actions_file"] = Path(f.name).name
         with open(args.out, "a") as f:
             f.write(json.dumps(res) + "\n")
-        torch.save(out.cpu(), args.out.replace(".jsonl", f"_{args.dtype}_{args.attn}_{args.steps}.pt"))
+    print(json.dumps(res))
 
 
 if __name__ == "__main__":

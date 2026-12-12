@@ -93,6 +93,7 @@ def bench_mlx(args) -> tuple[str, dict]:
     if args.ane_gemma:
         name += "_gemma-ane"
         res["ane_gemma"] = str(args.ane_gemma)
+    pol.close()
     return name, res
 
 

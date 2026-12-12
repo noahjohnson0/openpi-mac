@@ -34,7 +34,7 @@ FLAGS: set[str] = set()  # active rounding switches (set separately for the pref
 
 
 # --------------------------------------------------------------------------- patched blocks
-def ada_apply(self, x, mod):
+def ada_apply(self, x, mod, *, fused=False):
     if x.ndim == 3:
         mod = mod[:, None, :]
     scale, shift, gate = mx.split(mod, 3, axis=-1)
@@ -47,7 +47,7 @@ def ada_apply(self, x, mod):
     return out.astype(out_dtype), gate.astype(gate_dtype)
 
 
-def rms_norm(self, x, cond=None):
+def rms_norm(self, x, cond=None, *, fused=False):
     out = mx.fast.rms_norm(x.astype(F32), 1.0 + self.weight, self.eps)
     return out.astype(BF16 if "residual_fp32" in FLAGS else x.dtype), None
 
@@ -77,7 +77,7 @@ def sdpa(q, k, v, scale, mask=None):
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
 
-def attend(self, q, k, v, mask):
+def attend(self, q, k, v, mask, *, pack_queries=False):
     o = sdpa(q, k, v, self.scale, mask)
     b, _, n, _ = o.shape
     return self.o_proj(o.transpose(0, 2, 1, 3).reshape(b, n, -1))
@@ -98,11 +98,11 @@ def mlp(self, x):
     return self.down_proj(gelu(g) * u)
 
 
-def siglip_mlp(self, x):
+def siglip_mlp(self, x, *, gelu_fp32=True):
     return self.fc2(gelu(self.fc1(x)))
 
 
-def siglip_attn(self, x):
+def siglip_attn(self, x, *, pad_heads=False):
     b, n, _ = x.shape
 
     def heads(t):

@@ -131,6 +131,7 @@ def main():
     order = list(calls)
     for round_index in range(3):
         pending = order[round_index:] + order[:round_index]
+        retries = 0
         while pending:
             backend, boundary = pending.pop(0)
             time.sleep(4)
@@ -144,6 +145,9 @@ def main():
             )
             rec = harness.record(f"{backend}_{boundary}_h{args.horizon}", result, before, after, out=args.out)
             if rec["label"] != "official":
+                if retries >= 8:
+                    raise SystemExit("official-run retry budget exhausted")
+                retries += 1
                 pending.append((backend, boundary))
 
 

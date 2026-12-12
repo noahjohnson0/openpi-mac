@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import shlex
 import statistics
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
+from openpi_mac.inference_options import add_mlx_args, inference_arguments
 
 MAC = Path(__file__).resolve().parents[1]  # this repository
 OPENPI = MAC / "third_party/openpi"  # upstream openpi, pinned as a git submodule
@@ -74,18 +76,16 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
     log_dir = out_dir / suite
     log_dir.mkdir(parents=True, exist_ok=True)
     server_cmd = [sys.executable, "-m", "openpi_mac.serving.server", "--config", args.config,
-                  "--checkpoint", args.checkpoint, "--steps", str(args.steps), "--port", str(port),
+                  "--checkpoint", args.checkpoint, *inference_arguments(args), "--port", str(port),
                   "--host", "127.0.0.1", "--seed", str(args.seed), "--log-timing"]
     if args.norm_stats:
         server_cmd += ["--norm-stats", args.norm_stats]
-    if args.quant:
-        server_cmd += ["--quant", args.quant]
     client_cmd = [str(CLIENT_PY), str(WRAPPER), "--args.host", "127.0.0.1", "--args.port", str(port),
                   "--args.task-suite-name", suite, "--args.num-trials-per-task", str(args.trials),
                   "--args.video-out-path", str(log_dir / "videos")]
     env = dict(os.environ)
-    if args.max_tasks:
-        env["LIBERO_MAX_TASKS"] = str(args.max_tasks)
+    env.pop("LIBERO_MAX_TASKS", None)
+    env["LIBERO_TASK_IDS"] = ",".join(map(str, args.task_ids))
     t0 = time.time()
     with open(log_dir / "server.log", "w") as slog:
         server = subprocess.Popen(server_cmd, stdout=slog, stderr=subprocess.STDOUT, cwd=MAC)
@@ -95,11 +95,19 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
                 rc = subprocess.run(client_cmd, stdout=clog, stderr=subprocess.STDOUT, cwd=OPENPI, env=env).returncode
         finally:
             server.terminate()
-            server.wait(30)
-    res = parse_client_log((log_dir / "client.log").read_text())
+            try:
+                server.wait(30)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+    log_text = (log_dir / "client.log").read_text()
+    res = parse_client_log(log_text)
+    if (rc or "Caught exception:" in log_text or res["episodes"] != len(args.task_ids) * args.trials
+            or len(res["tasks"]) != len(args.task_ids) or res["success_rate"] is None):
+        raise RuntimeError(f"incomplete {suite} evaluation (exit={rc}, episodes={res['episodes']}); see {log_dir}")
     res.update({"suite": suite, "client_rc": rc, "wall_s": round(time.time() - t0, 1),
                 "latency": parse_server_log((log_dir / "server.log").read_text()),
-                "server_cmd": " ".join(server_cmd), "client_cmd": " ".join(client_cmd), "logs": str(log_dir)})
+                "server_cmd": shlex.join(server_cmd), "client_cmd": shlex.join(client_cmd), "logs": str(log_dir)})
     print(json.dumps({k: res[k] for k in ("suite", "success_rate", "episodes", "wall_s", "client_rc")}), flush=True)
     return res
 
@@ -109,11 +117,11 @@ def main() -> None:
     ap.add_argument("--config", default="pi05_libero")
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--norm-stats", default=None)
-    ap.add_argument("--suites", nargs="+", default=list(SUITES))
+    ap.add_argument("--suites", nargs="+", choices=SUITES, default=list(SUITES))
     ap.add_argument("--trials", type=int, default=50)
     ap.add_argument("--max-tasks", type=int, default=0, help="first N tasks per suite only (smoke test)")
-    ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--quant", default=None)
+    ap.add_argument("--task-ids", nargs="+", type=int)
+    add_mlx_args(ap)
     ap.add_argument("--seed", type=int, default=0, help="server noise seed")
     ap.add_argument("--parallel", type=int, default=1, help="suites run at once, one server each")
     ap.add_argument("--port", type=int, default=8100)
@@ -121,7 +129,16 @@ def main() -> None:
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
-    out_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
+    if args.trials < 1 or args.parallel < 1 or not 0 <= args.max_tasks <= 10:
+        ap.error("invalid trial, parallel or task count")
+    if args.max_tasks and args.task_ids:
+        ap.error("choose --task-ids or --max-tasks")
+    args.task_ids = args.task_ids or list(range(args.max_tasks or 10))
+    if len(set(args.task_ids)) != len(args.task_ids) or any(i not in range(10) for i in args.task_ids):
+        ap.error("task IDs must be distinct and in [0, 9]")
+    if len(set(args.suites)) != len(args.suites):
+        ap.error("duplicate suite")
+    out_dir = Path(args.out).resolve() / time.strftime("%Y%m%d-%H%M%S")
     before = harness.system_snapshot()
     env = harness.environment()  # before the run: the commit the servers actually load
     with cf.ThreadPoolExecutor(args.parallel) as ex:
@@ -132,7 +149,8 @@ def main() -> None:
         for r in results:
             rec = {"name": f"libero_{r['suite']}" + (f"_{args.tag}" if args.tag else ""), "result": r,
                    "protocol": {"trials_per_task": args.trials, "max_tasks": args.max_tasks or None,
-                                "num_steps": args.steps, "quant": args.quant, "parallel": args.parallel,
+                                "num_steps": args.steps, "quant": args.quant, "inference_argv": inference_arguments(args),
+                                "task_ids": args.task_ids, "parallel": args.parallel,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
                    "env": env, "system_before": before}
             f.write(harness.redact(json.dumps(rec)) + "\n")

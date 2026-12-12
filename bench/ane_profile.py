@@ -190,7 +190,7 @@ def profile(args):
             for _ in range(args.attempts):
                 time.sleep(args.idle_before)
                 before = harness.system_snapshot()
-                result = {"rows": rows, "width": width, "ane_channels": ane_channels, "cpu_channels": cpu_channels,
+                result = {"warmup": 5, "iters": 30, "rows": rows, "width": width, "ane_channels": ane_channels, "cpu_channels": cpu_channels,
                           "cpu_dtype": args.cpu_dtype, "placement": plan, "accuracy": accuracy, "measurements": {}}
                 for name, (fn, flops) in cases.items():
                     if args.mlp_only and not name.startswith("mlp_") and name != "handoff":

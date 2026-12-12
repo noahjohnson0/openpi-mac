@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import statistics
 import subprocess
 import time
@@ -31,8 +32,8 @@ RESULTS = Path(__file__).resolve().parent.parent / "results"
 def _sh(cmd: str) -> str:
     try:
         return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=20).stdout
-    except Exception as e:  # noqa: BLE001
-        return f"<error {e}>"
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 MAC = platform.system() == "Darwin"
@@ -72,7 +73,7 @@ def system_snapshot() -> dict:
         # CPU share of the busiest other processes, without names (names would publish what else runs on
         # the machine); the label decision below uses only the totals.
         "top_cpu_pct": [r["cpu"] for r in others[:10]],
-        "other_cpu_pct": round(other_cpu, 1),
+        "other_cpu_pct": round(other_cpu, 1) if rows else None,
         "gpu_util_pct": gpu_utilization(),
     }
     if MAC:
@@ -81,17 +82,19 @@ def system_snapshot() -> dict:
             "memory_pressure": _sh("memory_pressure | tail -1").strip(),
             "thermal": _sh("pmset -g therm").strip(),
             "power": _sh("pmset -g batt | head -1").strip(),
-            "low_power_mode": bool(re.search(r"lowpowermode\s+1", pmset)),
+            "low_power_mode": (bool(re.search(r"lowpowermode\s+1", pmset)) if "lowpowermode" in pmset else None),
         })
     else:
         # Linux/WSL: ps only sees this distro, so the GPU gate also covers Windows-side load.
         snap.update({
-            "power": "AC Power",
-            "low_power_mode": False,
+            "power": "unknown",
+            "low_power_mode": None,
             "gpu_state": _sh("nvidia-smi --query-gpu=temperature.gpu,clocks.sm,power.draw,pstate,memory.used "
                              "--format=csv,noheader").strip(),
         })
     reasons = []
+    if not rows or snap["gpu_util_pct"] is None or snap["low_power_mode"] is None:
+        reasons.append("missing utilization or power measurements")
     if other_cpu >= 10:
         reasons.append(f"other processes use {other_cpu:.0f}% CPU")
     if (snap["gpu_util_pct"] or 0) > 5:
@@ -106,10 +109,11 @@ def system_snapshot() -> dict:
 
 
 def environment() -> dict:
+    root = shlex.quote(str(Path(__file__).resolve().parent.parent))
     env = {
-        "git_commit": _sh(f"git -C {Path(__file__).resolve().parent} rev-parse --short HEAD").strip(),
+        "git_commit": _sh(f"git -C {root} rev-parse --short HEAD").strip(),
         # results/ is excluded: benchmark records are appended to tracked files there.
-        "git_dirty": bool(_sh(f"git -C {Path(__file__).resolve().parent.parent} status --porcelain -uno -- . "
+        "git_dirty": bool(_sh(f"git -C {root} status --porcelain -uno -- . "
                               "':(exclude)results'").strip()),
         "machine": _sh("sysctl -n machdep.cpu.brand_string").strip() if MAC
         else _sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip(),
@@ -169,15 +173,24 @@ def timing_stats(ts: list[float], warmup: int) -> dict:
 
 
 def _contended_after(after: dict | None) -> bool:
-    return bool(after) and after["other_cpu_pct"] >= 10
+    return not after or after.get("other_cpu_pct") is None or after["other_cpu_pct"] >= 10
 
 
 def record(name: str, result: dict, before: dict, after: dict | None = None, out: Path | None = None) -> dict:
+    env = environment()
+    reasons = list(before["contention_reasons"])
+    if _contended_after(after):
+        reasons.append("post-run CPU measurement missing or busy")
+    if not re.fullmatch(r"[0-9a-f]{7,40}", env["git_commit"]) or env["git_dirty"]:
+        reasons.append("unknown or dirty source revision")
+    if result.get("warmup", 0) < 5 or result.get("iters", 0) < 30:
+        reasons.append("requires five warmups and thirty timed calls")
     rec = {
         "name": name,
-        "label": "contended" if (before["contended"] or _contended_after(after)) else "official",
+        "label": "contended" if reasons else "official",
+        "label_reasons": reasons,
         "result": result,
-        "env": environment(),
+        "env": env,
         "system_before": before,
         "system_after": after,
     }
@@ -187,7 +200,5 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
         f.write(redact(json.dumps(rec)) + "\n")
     print(json.dumps({"name": name, "label": rec["label"], **result}))
     if rec["label"] == "contended":
-        why = before["contention_reasons"] + ([f"after: other processes use {after['other_cpu_pct']:.0f}% CPU"]
-                                              if _contended_after(after) else [])
-        print("  contended:", "; ".join(why))
+        print("  contended:", "; ".join(reasons))
     return rec
