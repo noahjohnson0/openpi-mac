@@ -256,7 +256,8 @@ status for new runs.
 
 The standalone checks used an M4 Pro and a generated adapter. They verified
 the towel WebSocket shapes, finite actions and exact reproduction of committed
-absolute targets with tuned BF16 and MLX affine expert INT8. Separate tuned LIBERO
+absolute targets with tuned BF16 and MLX affine expert INT8. Both configurations
+were verified again through the trainer's shared `--adapter` server option. Separate tuned LIBERO
 checks exercised split-KV RTC and checked synchronous action traces against the
 pinned client. [Standalone functional records](../results/rtc_validation.jsonl),
 [verification driver](../bench/rtc_verify.py)
