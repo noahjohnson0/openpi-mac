@@ -19,6 +19,7 @@ import mlx.core as mx
 import numpy as np
 from openpi_mac.config import DATA_HOME
 from openpi_mac.config import TOKENIZER_PATH
+from openpi_mac.mlx_pi.config import GEMMA_300M
 from openpi_mac.sample import fixed_inputs
 from openpi_mac.serving import wire
 from openpi_mac.serving.norm import load_norm_stats
@@ -36,9 +37,29 @@ def file_hash(path):
 def synthesize(directory):
     rng = np.random.default_rng(0)
     adapter = directory / "adapter.safetensors"
-    a = rng.uniform(-0.06, 0.06, size=(1024, 2)).astype(np.float32)
-    b = rng.uniform(-0.06, 0.06, size=(2, 2048)).astype(np.float32)
-    mx.save_safetensors(str(adapter), {f"{TARGET}.lora_a": mx.array(a), f"{TARGET}.lora_b": mx.array(b)})
+    cfg = GEMMA_300M
+    rank = 32
+    tensors = {}
+    for i in range(cfg.depth):
+        for group, proj, ashape, bshape in (
+            ("self_attn", "q_proj", (cfg.num_heads, cfg.width, rank), (cfg.num_heads, rank, cfg.head_dim)),
+            ("self_attn", "k_proj", (cfg.num_kv_heads, cfg.width, rank), (cfg.num_kv_heads, rank, cfg.head_dim)),
+            ("self_attn", "v_proj", (cfg.num_kv_heads, cfg.width, rank), (cfg.num_kv_heads, rank, cfg.head_dim)),
+            ("self_attn", "o_proj", (cfg.num_heads, cfg.head_dim, rank), (cfg.num_heads, rank, cfg.width)),
+            ("mlp", "gate_proj", (cfg.width, rank), (rank, cfg.mlp_dim)),
+            ("mlp", "up_proj", (cfg.width, rank), (rank, cfg.mlp_dim)),
+            ("mlp", "down_proj", (cfg.mlp_dim, rank), (rank, cfg.width)),
+        ):
+            name = f"expert.layers.{i}.{group}.{proj}"
+            for side, shape in (("a", ashape), ("b", bshape)):
+                tensor = rng.uniform(-0.06, 0.06, size=shape).astype(np.float32) if name == TARGET else np.zeros(
+                    shape, dtype=np.float32)
+                tensors[f"{name}.lora_{side}"] = mx.array(tensor)
+    mx.save_safetensors(str(adapter), tensors, metadata={
+        "format": "openpi_mac.lora.v1", "training_config": "towel_fold",
+        "action_horizon": "20", "max_token_len": "200", "discrete_state_input": "true",
+        "variants": json.dumps({"vlm": None, "expert": "gemma_300m_lora"}),
+    })
     stats = directory / "norm_stats.json"
     norm = {"mean": [0] * 14, "std": [1] * 14, "q01": [-1] * 14, "q99": [1] * 14}
     stats.write_text(json.dumps({"norm_stats": {"state": norm, "actions": norm}}))
@@ -60,7 +81,7 @@ def verify(checkpoint, options):
         listener.close()
         log = directory / "server.log"
         args = [sys.executable, "-m", "openpi_mac.serving.server", "--config", "towel_fold", "--checkpoint",
-                str(checkpoint), "--norm-stats", str(norm), "--lora", str(adapter), "--lora-alpha", "2",
+                str(checkpoint), "--norm-stats", str(norm), "--lora", str(adapter),
                 "--seed", "0", "--port", str(port), *options]
         with log.open("w") as out:
             server = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, cwd=MAC)
@@ -85,7 +106,8 @@ def verify(checkpoint, options):
         assert metadata["config"] == "towel_fold" and metadata["rtc"] and metadata["control_hz"] == 10
         assert plain.shape == guided.shape == (20, 14) and np.isfinite([plain, guided]).all()
         return {"server_metadata": metadata, "options": options,
-                "adapter": {"target": TARGET, "rank": 2, "alpha": 2, "seed": 0, "sha256": file_hash(adapter)},
+                "adapter": {"format": "openpi_mac.lora.v1", "nonzero_target": TARGET, "rank": 32, "seed": 0,
+                            "sha256": file_hash(adapter)}, "norm_sha256": file_hash(norm),
                 "prompt_tokens": prompt_tokens(obs["state"], updated["state"], norm),
                 "state": obs["state"].tolist(), "updated_state": updated["state"].tolist(),
                 "delay_steps": 3, "slice_start": 5, "plain": plain.tolist(), "guided": guided.tolist(),

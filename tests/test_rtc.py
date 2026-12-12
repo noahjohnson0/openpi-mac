@@ -212,3 +212,58 @@ def test_tuned_towel_adapter_can_guide_on_fixed_prefix(tmp_path, monkeypatch):
     assert np.isfinite(guided).all()
     np.testing.assert_array_equal(guided[:3], prior[:3])
     assert not np.array_equal(guided[3:], plain[3:])
+
+
+def test_training_v1_adapter_merges_per_head_projections(tmp_path):
+    import json
+
+    from openpi_mac.mlx_pi.adapter_merge import merge_lora
+    from openpi_mac.mlx_pi.config import dummy_config
+    from openpi_mac.mlx_pi.model import Pi0
+
+    rng = np.random.default_rng(7)
+    model = Pi0(dummy_config(dtype="float32"))
+    tensors = {}
+    weights = {}
+    expected = {}
+    rank = 32
+    for i, layer in enumerate(model.expert.layers):
+        attn, mlp = layer.self_attn, layer.mlp
+        for group, module, projections in (
+            ("self_attn", attn, ("q_proj", "k_proj", "v_proj", "o_proj")),
+            ("mlp", mlp, ("gate_proj", "up_proj", "down_proj")),
+        ):
+            for proj in projections:
+                name = f"expert.layers.{i}.{group}.{proj}"
+                weight = getattr(module, proj).weight
+                out_dim, in_dim = weight.shape
+                heads = attn.num_kv_heads if proj in ("k_proj", "v_proj") else attn.num_heads
+                if proj == "o_proj":
+                    ashape, bshape = (heads, in_dim // heads, rank), (heads, rank, out_dim)
+                elif group == "self_attn":
+                    ashape, bshape = (heads, in_dim, rank), (heads, rank, out_dim // heads)
+                else:
+                    ashape, bshape = (in_dim, rank), (rank, out_dim)
+                a = rng.normal(0, 0.05, ashape).astype(np.float32)
+                b = rng.normal(0, 0.05, bshape).astype(np.float32)
+                delta = a @ b
+                if proj == "o_proj":
+                    delta = np.concatenate(list(delta), axis=0)
+                elif group == "self_attn":
+                    delta = np.concatenate(list(delta), axis=1)
+                weights[name] = getattr(module, proj)
+                expected[name] = np.asarray(weight) + delta.T
+                tensors[f"{name}.lora_a"], tensors[f"{name}.lora_b"] = mx.array(a), mx.array(b)
+
+    tensors["action_out_proj.bias"] = mx.full((32,), 0.125)
+    mx.save_safetensors(str(tmp_path / "adapter.safetensors"), tensors, metadata={
+        "format": "openpi_mac.lora.v1", "training_config": "towel_fold",
+        "action_horizon": str(model.cfg.action_horizon), "max_token_len": "19",
+        "discrete_state_input": "true", "variants": json.dumps({"vlm": None, "expert": "gemma_300m_lora"}),
+    })
+    merge_lora(model, tmp_path, state_tokens=True)
+    for name, layer in weights.items():
+        np.testing.assert_allclose(layer.weight, expected[name], atol=1e-6)
+    np.testing.assert_array_equal(model.action_out_proj.bias, 0.125)
+    assert model.cfg.max_token_len == 19
+    assert model._training_config == "towel_fold"

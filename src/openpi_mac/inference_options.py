@@ -43,11 +43,11 @@ def policy_from_options(model, args, discrete_state_input=None, *, lerobot_prepr
     if args.lora_alpha is not None and (args.lora is None or not math.isfinite(args.lora_alpha) or args.lora_alpha <= 0):
         raise ValueError("--lora-alpha must be positive and requires --lora")
     if args.lora is not None:
-        from openpi_mac.mlx_pi.lora import merge_lora
+        from openpi_mac.mlx_pi.adapter_merge import merge_lora
 
         if args.vision == "ane" or args.ane_gemma:
             raise ValueError("Use a merged checkpoint to export matching ANE models before serving an adapter")
-        merge_lora(model, args.lora, args.lora_alpha)
+        merge_lora(model, args.lora, args.lora_alpha, state_tokens=discrete_state_input)
 
     fuse = args.fuse or ("expert" if args.tuned else None)
     kn = args.kn or ("vlm" if args.tuned and not args.prefill_quant else None)
