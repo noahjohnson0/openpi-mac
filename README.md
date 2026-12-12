@@ -14,13 +14,11 @@ An unofficial Apple Silicon port of Physical Intelligence’s π0.5. The MLX ser
 | LIBERO-10 | 456/500 | 88.39–93.38% |
 | **Pooled** | **1,935/2,000** | **95.88–97.44%** |
 
-![LIBERO-10 simulation using the MLX policy](media/libero10_rollouts.gif)
+https://github.com/user-attachments/assets/be23d540-ef22-438c-aa0a-10612fbc27d5
 
 The video uses openpi’s LIBERO entry point through the macOS offscreen renderer. DROID has a weight-free observation and action-shape test. [Wrapper](scripts/libero_main_mac.py) · [Serving tests](tests/test_serving.py)
 
 The M5 Max latency study used the base checkpoint and synthetic observations. Its tuned configuration still needs a matched fp32 action-error measurement and a closed-loop LIBERO evaluation on the fine-tuned checkpoint. The experimental options, timing boundaries and negative results are documented alongside the records. [Performance study](docs/PERF.md) · [All final timing attempts](results/mlx_m5_max.jsonl)
-
-[Watch the LIBERO rollout video](https://github.com/user-attachments/assets/be23d540-ef22-438c-aa0a-10612fbc27d5)
 
 ## Run it
 
