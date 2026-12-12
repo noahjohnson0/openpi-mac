@@ -15,6 +15,7 @@ positions (positions are a cumsum over valid tokens), so dropping it gives the s
 from __future__ import annotations
 
 import dataclasses
+from importlib import import_module
 from pathlib import Path
 import time
 from typing import Callable, TYPE_CHECKING
@@ -50,21 +51,28 @@ def _prompt(data: dict, default: str | None) -> str:
     return str(p)
 
 
+def libero_state(data: dict) -> np.ndarray:
+    return np.asarray(data["observation/state"])
+
+
 def libero_inputs(data: dict) -> tuple[dict, np.ndarray]:
     """openpi LiberoInputs for pi0/pi0.5: base + left wrist; right wrist masked (dropped)."""
     images = {"base_0_rgb": _parse_image(data["observation/image"]),
               "left_wrist_0_rgb": _parse_image(data["observation/wrist_image"])}
-    return images, np.asarray(data["observation/state"])
+    return images, libero_state(data)
+
+
+def droid_state(data: dict) -> np.ndarray:
+    grip = np.asarray(data["observation/gripper_position"])
+    grip = grip[None] if grip.ndim == 0 else grip
+    return np.concatenate([np.asarray(data["observation/joint_position"]), grip])
 
 
 def droid_inputs(data: dict) -> tuple[dict, np.ndarray]:
     """openpi DroidInputs for pi0/pi0.5: state = joints (7) + gripper (1)."""
-    grip = np.asarray(data["observation/gripper_position"])
-    grip = grip[None] if grip.ndim == 0 else grip
-    state = np.concatenate([np.asarray(data["observation/joint_position"]), grip])
     images = {"base_0_rgb": _parse_image(data["observation/exterior_image_1_left"]),
               "left_wrist_0_rgb": _parse_image(data["observation/wrist_image_left"])}
-    return images, state
+    return images, droid_state(data)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,15 +87,27 @@ class ServeConfig:
     asset_id: str  # openpi checkpoints keep stats at assets/<asset_id>/norm_stats.json
     use_quantile_norm: bool = True
     default_prompt: str | None = None
+    outputs: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None
+    state_dims: int | None = None  # Custom configs can infer this from unpadded state stats.
 
 
 # Values from openpi src/openpi/training/config.py.
 CONFIGS = {
     "pi05_libero": ServeConfig("pi05_libero", libero_inputs, 7, action_horizon=10, discrete_state_input=False,
-                               asset_id="physical-intelligence/libero"),
+                               asset_id="physical-intelligence/libero", state_dims=8),
     "pi05_droid": ServeConfig("pi05_droid", droid_inputs, 8, action_horizon=15, discrete_state_input=True,
-                              asset_id="droid"),
+                              asset_id="droid", state_dims=8),
 }
+
+
+def resolve_config(name: str) -> ServeConfig:
+    if ":" not in name:
+        return CONFIGS[name]
+    module, attr = name.split(":", 1)
+    cfg = getattr(import_module(module), attr)
+    if not isinstance(cfg, ServeConfig):
+        raise TypeError(f"{name} must identify a ServeConfig")
+    return cfg
 
 
 class ServedPolicy:
@@ -102,7 +122,7 @@ class ServedPolicy:
             raise ValueError(f"checkpoint was converted for {training_config}, requested {cfg.name}")
         if not m.pi05 or cfg.action_horizon != m.action_horizon:
             raise ValueError("checkpoint does not match the configured pi0.5 policy")
-        for key, dims in (("actions", cfg.output_dims), ("state", 8)):
+        for key, dims in (("actions", cfg.output_dims), ("state", cfg.state_dims or 1)):
             stat = norm_stats.get(key)
             if stat is None:
                 raise ValueError(f"missing {key} normalization stats")
@@ -111,6 +131,7 @@ class ServedPolicy:
                     or not dims <= lo.size <= m.action_dim or not np.isfinite([lo, hi]).all()
                     or (cfg.use_quantile_norm and np.any(hi < lo))):
                 raise ValueError(f"invalid {key} normalization stats for {dims} dimensions")
+        self._state_dims = cfg.state_dims or norm_stats["state"].mean.size
         self._noise_shape = (1, m.action_horizon, m.action_dim)
 
     def close(self):
@@ -124,8 +145,8 @@ class ServedPolicy:
 
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:
         images, state = self.cfg.inputs(obs)
-        if state.shape != (8,):
-            raise ValueError("expected eight state values")
+        if state.shape != (self._state_dims,):
+            raise ValueError(f"expected {self._state_dims} state values")
         state_n = normalize(state, self.norm["state"], self.cfg.use_quantile_norm)
         if noise is None:
             noise = self.rng.standard_normal(self._noise_shape).astype(np.float32)
@@ -133,8 +154,11 @@ class ServedPolicy:
         actions, timing = self.policy.infer_with_timing(images, _prompt(obs, self.cfg.default_prompt), state_n, noise=noise)
         infer_ms = (time.monotonic() - t0) * 1000
         actions = unnormalize(actions, self.norm["actions"], self.cfg.use_quantile_norm)
+        actions = actions[..., : self.cfg.output_dims]
+        if self.cfg.outputs is not None:
+            actions = self.cfg.outputs(actions, state)
         return {
-            "actions": np.asarray(actions[..., : self.cfg.output_dims]),
+            "actions": np.asarray(actions),
             "policy_timing": {"infer_ms": infer_ms, **timing},
         }
 
@@ -154,7 +178,7 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
                        quant: str | None = None, prefill_quant: PrefillQuant | None = None,
                        prefill_calibration: str | None = None, smooth_alpha: float = 0.5,
                        tuned: bool = False, expert_attention: AttentionLayout | None = None,
-                       options=None) -> ServedPolicy:
+                       options=None, adapter: str | Path | None = None) -> ServedPolicy:
     """checkpoint: MLX-converted dir (or PyTorch safetensors). norm_stats: a norm_stats.json or the
     openpi checkpoint dir (then assets/<asset_id>/norm_stats.json is used)."""
     from openpi_mac.mlx_pi.convert import load_pretrained
@@ -168,11 +192,14 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
         options.dtype, options.steps, options.quant = dtype, num_steps, quant
         options.prefill_quant, options.prefill_calibration = prefill_quant, prefill_calibration
         options.smooth_alpha, options.tuned, options.expert_attention = smooth_alpha, tuned, expert_attention
-    cfg = CONFIGS[config]
+    cfg = resolve_config(config)
     ckpt = Path(checkpoint).expanduser()
-    stats = load_norm_stats(find_norm_stats(Path(norm_stats or ckpt).expanduser(), cfg.asset_id))
+    stats_path = Path(norm_stats or adapter or ckpt).expanduser()
+    if adapter and norm_stats is None and stats_path.is_file():
+        stats_path = stats_path.parent
+    stats = load_norm_stats(find_norm_stats(stats_path, cfg.asset_id))
     model = load_pretrained(ckpt, dtype=options.dtype, action_horizon=cfg.action_horizon)
-    pol = policy_from_options(model, options, cfg.discrete_state_input)
+    pol = policy_from_options(model, options, cfg.discrete_state_input, adapter=adapter)
     try:
         return ServedPolicy(cfg, pol, stats, seed=seed)
     except Exception:

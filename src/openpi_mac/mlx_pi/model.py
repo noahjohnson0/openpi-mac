@@ -252,6 +252,8 @@ class Pi0(nn.Module):
 
 def _keep_fp32(path: str) -> bool:
     """Parameters that openpi keeps in float32 under bf16 precision."""
+    if path.endswith((".lora_a", ".lora_b")):
+        return True
     if not (path.startswith("vision.") or path.startswith("vlm.") or path.startswith("expert.")):
         return True  # action_in/out, time / state MLPs (outside PaliGemmaWithExpertModel)
     if "patch_embedding" in path or "position_embedding" in path:

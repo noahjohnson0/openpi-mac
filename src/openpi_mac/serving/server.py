@@ -115,12 +115,12 @@ class PolicyServer:
 
 
 def main() -> None:
-    from openpi_mac.serving.policy import CONFIGS
     from openpi_mac.serving.policy import load_served_policy
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", required=True, choices=sorted(CONFIGS))
+    ap.add_argument("--config", required=True, help="pi05_libero, pi05_droid, or module:ServeConfig")
     ap.add_argument("--checkpoint", required=True, help="MLX-converted or openpi PyTorch-format checkpoint")
+    ap.add_argument("--adapter", help="unmerged LoRA checkpoint file or directory")
     ap.add_argument("--norm-stats", default=None, help="norm_stats.json, or a dir with <asset_id>/norm_stats.json")
     add_mlx_args(ap)
     ap.add_argument("--seed", type=int, default=None)
@@ -129,7 +129,8 @@ def main() -> None:
     ap.add_argument("--log-timing", action="store_true", help="log policy timing for every request")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    factory = partial(load_served_policy, args.config, args.checkpoint, args.norm_stats, seed=args.seed, options=args)
+    factory = partial(load_served_policy, args.config, args.checkpoint, args.norm_stats, seed=args.seed,
+                      options=args, adapter=args.adapter)
     server = PolicyServer(host=args.host, port=args.port, log_timing=args.log_timing, policy_factory=factory)
     try:
         asyncio.run(server.serve())

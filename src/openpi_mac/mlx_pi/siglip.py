@@ -8,15 +8,27 @@ import mlx.nn as nn
 from openpi_mac.mlx_pi.config import SiglipConfig
 
 
+class VisionLinear(nn.Linear):
+    """Compute in the activation dtype, including with float32 training weights."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return mx.addmm(self.bias.astype(x.dtype), x, self.weight.astype(x.dtype).T)
+
+
+class VisionLayerNorm(nn.LayerNorm):
+    def __call__(self, x: mx.array) -> mx.array:
+        return mx.fast.layer_norm(x, self.weight.astype(x.dtype), self.bias.astype(x.dtype), self.eps)
+
+
 class SiglipAttention(nn.Module):
     def __init__(self, cfg: SiglipConfig):
         super().__init__()
         self.num_heads = cfg.num_heads
         self.head_dim = cfg.width // cfg.num_heads
-        self.q_proj = nn.Linear(cfg.width, cfg.width)
-        self.k_proj = nn.Linear(cfg.width, cfg.width)
-        self.v_proj = nn.Linear(cfg.width, cfg.width)
-        self.out_proj = nn.Linear(cfg.width, cfg.width)
+        self.q_proj = VisionLinear(cfg.width, cfg.width)
+        self.k_proj = VisionLinear(cfg.width, cfg.width)
+        self.v_proj = VisionLinear(cfg.width, cfg.width)
+        self.out_proj = VisionLinear(cfg.width, cfg.width)
 
     def __call__(self, x: mx.array, *, pad_heads: bool = False) -> mx.array:
         b, n, _ = x.shape
@@ -35,11 +47,17 @@ class SiglipAttention(nn.Module):
 class SiglipMLP(nn.Module):
     def __init__(self, cfg: SiglipConfig):
         super().__init__()
-        self.fc1 = nn.Linear(cfg.width, cfg.mlp_dim)
-        self.fc2 = nn.Linear(cfg.mlp_dim, cfg.width)
+        self.checkpoint_activation = False
+        self.fc1 = VisionLinear(cfg.width, cfg.mlp_dim)
+        self.fc2 = VisionLinear(cfg.mlp_dim, cfg.width)
 
     def __call__(self, x: mx.array, *, gelu_fp32: bool = True) -> mx.array:
         h = self.fc1(x)
+        if self.checkpoint_activation:
+            return nn.utils.checkpoint(self.fc2, self._output)(h, gelu_fp32)
+        return self._output(h, gelu_fp32)
+
+    def _output(self, h, gelu_fp32):
         if gelu_fp32:
             # GELU in float32, rounded once to the activation dtype, as PyTorch evaluates elementwise ops on
             # bf16 tensors. In bf16 MLX's tanh-approximate GELU adds error: on an M4 Max the bf16 policy
@@ -51,9 +69,9 @@ class SiglipMLP(nn.Module):
 class SiglipLayer(nn.Module):
     def __init__(self, cfg: SiglipConfig):
         super().__init__()
-        self.layer_norm1 = nn.LayerNorm(cfg.width, eps=cfg.eps)
+        self.layer_norm1 = VisionLayerNorm(cfg.width, eps=cfg.eps)
         self.self_attn = SiglipAttention(cfg)
-        self.layer_norm2 = nn.LayerNorm(cfg.width, eps=cfg.eps)
+        self.layer_norm2 = VisionLayerNorm(cfg.width, eps=cfg.eps)
         self.mlp = SiglipMLP(cfg)
 
     def __call__(self, x: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True) -> mx.array:
@@ -79,16 +97,22 @@ class SiglipVision(nn.Module):
         super().__init__()
         self.embeddings = SiglipEmbeddings(cfg)
         self.layers = [SiglipLayer(cfg) for _ in range(cfg.depth)]
-        self.post_layernorm = nn.LayerNorm(cfg.width, eps=cfg.eps)
-        self.projector = nn.Linear(cfg.width, out_width)  # PaliGemma multi_modal_projector.linear
+        self.post_layernorm = VisionLayerNorm(cfg.width, eps=cfg.eps)
+        self.projector = VisionLinear(cfg.width, out_width)  # PaliGemma multi_modal_projector.linear
         self.checkpoint = False
+        self.stop_gradient = False
+        self.training_gelu_bf16 = False
         self.dtype = mx.bfloat16  # compute dtype for the encoder; set by Pi0
 
     def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True) -> mx.array:
         """pixels in [-1, 1], [N, 224, 224, 3] -> [N, 256, out_width] (no 1/sqrt(d) scaling, as openpi)."""
+        if self.training and self.training_gelu_bf16:
+            gelu_fp32 = False
         x = self.embeddings(pixels_nhwc)
         x = x.astype(self.dtype)
         for layer in self.layers:
-            x = mx.checkpoint(layer)(x) if self.checkpoint else layer(x, pad_heads=pad_heads, gelu_fp32=gelu_fp32)
+            run = nn.utils.checkpoint(layer) if self.checkpoint else layer
+            x = run(x, pad_heads=pad_heads, gelu_fp32=gelu_fp32)
         x = self.post_layernorm(x)
-        return self.projector(x)
+        features = self.projector(x)
+        return mx.stop_gradient(features) if self.stop_gradient else features

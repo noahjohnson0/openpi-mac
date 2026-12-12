@@ -21,6 +21,7 @@ torch = [
 ]
 # bench/fidelity.py (LIBERO parquet frames).
 bench = ["pyarrow>=17"]
+train = ["pyarrow>=17", "av>=14"]
 ane = ["coremltools>=9,<10"]
 
 [build-system]
