@@ -218,3 +218,33 @@ def test_towel_training_smoke_table():
         for r in result["events"]:
             if "validation_loss" in r:
                 assert f'{r["validation_loss"]:.4f}' in guide
+
+
+def test_rtx4090_training_table():
+    guide = (ROOT / "docs/TRAINING.md").read_text()
+    runs = records("train_4090.jsonl")
+    for record in runs:
+        result = record["result"]
+        events = result["events"]
+        assert [r["step"] for r in events] == list(range(1, result["warmup"] + result["iters"] + 1))
+        timed = events[result["warmup"]:]
+        elapsed = sum(r["seconds"] for r in timed)
+        assert elapsed / len(timed) == result["mean_seconds_per_update"]
+        assert sum(r["samples"] for r in timed) / elapsed == result["samples_per_second"]
+        assert result["trainable_parameters"] == 466_957_072
+        gpu = result["gpu_during_timed_updates"]
+        rate = record["env"]["host_manifest"]["dph_total"]
+        cost = rate / 3600 / result["samples_per_second"] * 1000
+        assert (f'| RTX 4090 | openpi JAX | {result["config"]["batch_size"]} | '
+                f'{result["config"]["model"]["max_token_len"]} | {len(timed)} | '
+                f'{result["mean_seconds_per_update"]:.2f} | {result["samples_per_second"]:.2f} | '
+                f'{result["peak_gpu_gib"]:.1f} | {gpu["gpu_util_pct_mean"]:.0f}% | {gpu["power_w_mean"]:.0f} | '
+                f'{cost:.4f} | {record["label"].capitalize()} |') in guide
+        assert gpu["gpu_util_pct_mean"] >= 99 and 298 <= gpu["power_w_mean"] <= 300
+        assert max(r["next_batch_seconds"] for r in timed) < 0.14
+        assert (result["prompt_tokens"][0], result["prompt_tokens"][-1]) == (59, 70)
+        assert f'${rate:.4f}/hour' in guide
+    mac = [r["result"]["mean_seconds_per_update"] for r in records("towel_lora_m4.jsonl")]
+    gpu8 = [r["result"]["mean_seconds_per_update"] for r in runs
+            if (r["result"]["config"]["batch_size"], r["result"]["config"]["model"]["max_token_len"]) == (8, 80)]
+    assert f"{min(mac) / max(gpu8):.1f}–{max(mac) / min(gpu8):.1f}× faster" in guide
