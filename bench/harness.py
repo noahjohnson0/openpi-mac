@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import getpass
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -111,7 +112,10 @@ def system_snapshot() -> dict:
 def environment() -> dict:
     root = RESULTS.parent
     def git(*args):
-        result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+        try:
+            result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
         return result.stdout.strip() if result.returncode == 0 else None
 
     status = git("status", "--porcelain", "--", ".", ":(exclude)results")
@@ -128,18 +132,11 @@ def environment() -> dict:
         "mlx_env": {k: os.environ[k] for k in ("MLX_ENABLE_TF32", "MLX_METAL_GPU_ARCH", "MLX_SDPA_PAD_HEAD_DIM")
                     if k in os.environ},
     }
-    for mod in ("mlx", "torch", "transformers"):
+    for package in ("mlx", "torch", "transformers", "coremltools", "numpy"):
         try:
-            m = __import__(mod)
-            env[mod] = getattr(m, "__version__", None) or __import__("importlib.metadata").metadata.version(mod)
-        except Exception:  # noqa: BLE001
+            env[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
             pass
-    try:
-        import importlib.metadata as md
-
-        env["mlx"] = md.version("mlx")
-    except Exception:  # noqa: BLE001
-        pass
     return env
 
 

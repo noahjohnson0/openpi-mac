@@ -54,7 +54,7 @@ def benchmark(args, resources):
         pixels, tokens, *_ = policies["gpu"].prepare(images, PROMPT, state)
         total = len(pixels) * model.cfg.vision.num_patches + tokens.shape[1]
         if total != policies["gemma-ane"]._gemma.tokens:
-            ap.error(f"this benchmark needs a Gemma ANE export for {total} prefix tokens")
+            raise ValueError(f"this benchmark needs a Gemma ANE export for {total} prefix tokens")
     variants = list(policies.items())
     warmup, iters = 5, 30
     n = len(policies)

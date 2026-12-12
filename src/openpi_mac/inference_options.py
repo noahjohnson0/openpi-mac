@@ -21,7 +21,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
                     help="pack expert heads that share one K/V head and mask into one query matrix")
     ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
     ap.add_argument("--siglip-bf16-gelu", dest="siglip_gelu_fp32", action="store_false",
-                    help="evaluate SigLIP's GELU in bf16 (the LIBERO run's numerics) instead of float32")
+                    help="evaluate SigLIP GELU in the encoder dtype (bf16 in the historical LIBERO run)")
     ap.add_argument("--fused-vlm-norm", action="store_true")
     ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
     ap.add_argument("--evaluation", choices=["separate", "overlap"], default="separate")

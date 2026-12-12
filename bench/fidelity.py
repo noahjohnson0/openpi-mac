@@ -36,7 +36,8 @@ from openpi_mac.config import DATA_HOME
 from openpi_mac.serving.norm import load_norm_stats, normalize
 
 DATA = DATA_HOME / "data/libero"
-OUT = DATA_HOME / "fidelity"
+# Older reference sets used clipped states and cannot be compared with these inputs.
+OUT = DATA_HOME / "fidelity" / "unclipped-state"
 N_EPISODES, N_TIMES, N_SYNTH = 5, 4, 4
 
 
