@@ -1288,6 +1288,7 @@ Wide GEMV and split-K TensorOps increased horizon-50 latency.
 | 3/50 | Wide GEMV | 128.72 (128.68–128.73) | 128.84 | 67.20 | 60.97 | 1.97% | 5.25% | 11.13% |
 | 3/50 | Split-K TensorOps | 106.40 (106.30–106.53) | 106.51 | 67.14 | 38.70 | 2.03% | 5.26% | 11.04% |
 
+
 ### Closed-loop qualification
 
 Each row uses 500 LIBERO-10 episodes, with 50 trials per task and a fresh
@@ -1304,6 +1305,7 @@ PyTorch 1.11.0, NumPy 1.22.4, Numba 0.58.1 and openpi-client 0.1.0.
 |---|---:|---:|---:|---|---|
 | 10-step control | 473/500 | 94.6% | 92.26–96.26% | Control | `08edb4c` |
 | 5 flow steps | 459/500 | 91.8% | 89.06–93.90% | Overlaps control | `f6f1ae8` |
+| 2 flow steps | 457/500 | 91.4% | 88.62–93.55% | Overlaps control | `f6f1ae8` |
 
 ### Run the individual comparisons
 
