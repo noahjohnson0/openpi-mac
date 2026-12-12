@@ -34,7 +34,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
 
 
-def policy_from_options(model, args, discrete_state_input=None):
+def policy_from_options(model, args, discrete_state_input=None, *, adapter=None):
     from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, fuse_projections, kn_layout, quantize
 
     fuse = args.fuse or ("expert" if args.tuned else None)
@@ -44,6 +44,8 @@ def policy_from_options(model, args, discrete_state_input=None):
         scope = args.quant.split(":")[0]
         if parts and (scope == "all" or set(parts).intersection(scope.split("+"))):
             raise ValueError("KN layout and quantization overlap")
+    if adapter and (fuse or parts or args.quant or args.prefill_quant or args.vision == "ane" or args.ane_gemma):
+        raise ValueError("merge the adapter before applying inference weight or ANE conversions")
     if fuse:
         fuse_projections(model, parts=tuple(fuse.split("+")))
     if args.quant:
@@ -54,7 +56,7 @@ def policy_from_options(model, args, discrete_state_input=None):
     if args.ane_cameras is not None and args.vision != "ane":
         raise ValueError("--ane-cameras requires --vision ane")
     ane_model = args.ane_model if args.vision == "ane" else None
-    return Policy(model, cfg=PolicyConfig(
+    return Policy(model, adapter=adapter, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=0 if args.tuned else args.bucket,
         discrete_state_input=discrete_state_input,
         expert_attention=args.expert_attention or ("packed" if args.tuned else "plain"),

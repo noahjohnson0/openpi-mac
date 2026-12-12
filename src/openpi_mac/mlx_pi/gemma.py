@@ -86,6 +86,7 @@ class GemmaAttention(nn.Module):
 class GemmaMLP(nn.Module):
     def __init__(self, cfg: GemmaConfig):
         super().__init__()
+        self.checkpoint_activation = False
         self.gate_proj = nn.Linear(cfg.width, cfg.mlp_dim, bias=False)
         self.up_proj = nn.Linear(cfg.width, cfg.mlp_dim, bias=False)
         self.down_proj = nn.Linear(cfg.mlp_dim, cfg.width, bias=False)
@@ -94,7 +95,15 @@ class GemmaMLP(nn.Module):
         if "gate_up_proj" in self:
             g, u = mx.split(self.gate_up_proj(x), 2, axis=-1)
             return self.down_proj(nn.gelu_approx(g) * u)
-        return self.down_proj(nn.gelu_approx(self.gate_proj(x)) * self.up_proj(x))
+        g, u = self.gate_proj(x), self.up_proj(x)
+        if self.checkpoint_activation:
+            # Save the two expensive projection results. Rebuild the large
+            # elementwise intermediates when differentiating the down projection.
+            return nn.utils.checkpoint(self.down_proj, self._down)(g, u)
+        return self._down(g, u)
+
+    def _down(self, gate, up):
+        return self.down_proj(nn.gelu_approx(gate) * up)
 
 
 class GemmaLayer(nn.Module):
@@ -157,10 +166,6 @@ class GemmaStack(nn.Module):
         self.norm = AdaRMSNorm(cfg.width, cfg.width, cfg.eps) if cfg.adarms else RMSNorm(cfg.width, cfg.eps)
         self.checkpoint = False
 
-    def _layer(self, i: int):
-        layer = self.layers[i]
-        return mx.checkpoint(layer) if self.checkpoint else layer
-
     def prefill(self, x: mx.array, positions, mask: mx.array | None, *, fused_norm: bool = False) -> list[KV]:
         """Run the prefix through all layers and return per-layer K/V (post-RoPE).
 
@@ -168,13 +173,10 @@ class GemmaStack(nn.Module):
         layer only computes K/V.
         """
         cache = []
-        n = len(self.layers)
-        for i in range(n):
-            last = i == n - 1
-            if self.checkpoint and not last:
-                x, kv = mx.checkpoint(lambda x_, i_=i: self.layers[i_](x_, positions, mask))(x)
-            else:
-                x, kv = self.layers[i](x, positions, mask, kv_only=last, fused_norm=fused_norm)
+        for i, layer in enumerate(self.layers):
+            last = i == len(self.layers) - 1
+            run = nn.utils.checkpoint(layer) if self.checkpoint and not last else layer
+            x, kv = run(x, positions, mask, kv_only=last, fused_norm=fused_norm)
             cache.append(kv)
         return cache
 
@@ -195,12 +197,8 @@ class GemmaStack(nn.Module):
                 x, _ = layer(x, positions, mask, None, cache[i], mods=mods[i], attention_layout=attention_layout)
             return self.norm.apply(x, mods[-1])[0]
         for i, layer in enumerate(self.layers):
-            if self.checkpoint:
-                x = mx.checkpoint(lambda x_, k_, v_, c_, l_=layer: l_(x_, positions, mask, c_, (k_, v_))[0])(
-                    x, cache[i][0], cache[i][1], cond
-                )
-            else:
-                x, _ = layer(x, positions, mask, cond, cache[i], attention_layout=attention_layout)
+            run = nn.utils.checkpoint(layer) if self.checkpoint else layer
+            x, _ = run(x, positions, mask, cond, cache[i], attention_layout=attention_layout)
         x, _ = self.norm(x, cond)
         return x
 

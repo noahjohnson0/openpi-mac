@@ -40,3 +40,5 @@ uv run python -m openpi_mac.serving.server --config pi05_libero --checkpoint "$O
 ```
 
 The server binds to localhost on port 8000. Omit `--siglip-bf16-gelu` for the current plain default with fp32 GELU. Run CPU tests with `OPENPI_MAC_TEST_DEVICE=cpu uv run --group dev pytest`. [Rollout and parity commands](docs/PERF.md#reproduction) · [Experimental Neural Engine path](docs/ANE.md)
+
+To train a robot-specific adapter from LeRobot demonstrations, install the training extra and use the same robot transform for normalization, training and serving. [MLX LoRA training and towel smoke test](docs/TRAINING.md)
