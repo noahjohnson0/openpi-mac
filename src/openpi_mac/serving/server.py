@@ -120,7 +120,7 @@ def main() -> None:
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True, choices=sorted(CONFIGS))
-    ap.add_argument("--checkpoint", required=True, help="MLX-converted dir (openpi_mac.mlx_pi.convert output)")
+    ap.add_argument("--checkpoint", required=True, help="MLX-converted or openpi PyTorch-format checkpoint")
     ap.add_argument("--norm-stats", default=None, help="norm_stats.json, or a dir with <asset_id>/norm_stats.json")
     add_mlx_args(ap)
     ap.add_argument("--seed", type=int, default=None)

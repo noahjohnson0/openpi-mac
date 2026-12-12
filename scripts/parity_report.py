@@ -18,6 +18,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
+import sys
 
 import mlx.core as mx
 import numpy as np
@@ -26,17 +28,29 @@ from openpi_mac.mlx_pi.convert import load_pretrained
 from openpi_mac.mlx_pi.parity import compare
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+import harness  # noqa: E402
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ckpt")
     ap.add_argument("ref")
     ap.add_argument("--dtype", default="float32")
     ap.add_argument("--sparse", action="store_true", help="padded (non-dense) prefix path")
+    ap.add_argument("--out", type=Path, help="append a provenance and full-precision metrics record to JSONL")
     args = ap.parse_args()
+    if args.out:
+        env = harness.environment()
+        before = harness.system_snapshot()
     model = load_pretrained(args.ckpt, dtype=args.dtype)
     with np.load(os.path.expanduser(args.ref)) as reference:
         ref_model = str(reference["reference_model"]) if "reference_model" in reference else "unrecorded"
         steps = int(reference["steps"]) if "steps" in reference else 10
+        source = json.loads(str(reference["provenance"])) if "provenance" in reference else None
+        shape = {"cams": sum(k.startswith("pixels") for k in reference.files),
+                 "horizon": reference["noise"].shape[1], "prompt_tokens": int(reference["n_valid_tokens"]),
+                 "image_shape": list(reference["pixels0"].shape[1:])}
         res = compare(model, reference, dense=not args.sparse, num_steps=steps)
     groups: dict[str, float] = {}
     for k, v in res.items():
@@ -44,6 +58,16 @@ def main() -> None:
             raise ValueError(f"nonfinite parity metric in {k}")
         g = k.split("_")[0]
         groups[g] = max(groups.get(g, 0.0), v["rel_rms"])
+    if args.out:
+        after = harness.system_snapshot()
+        record = {"name": "mlx_reference_parity", "env": env, "system_before": before, "system_after": after,
+                  "checkpoint": harness.checkpoint_id(Path(args.ckpt)), "reference_dump": harness.checkpoint_id(Path(args.ref)),
+                  "reference_model": ref_model, "reference_provenance": source, "device": str(mx.default_device()),
+                  "dtype": model.cfg.dtype, "dense": not args.sparse, "steps": steps, **shape,
+                  "boundary": "prepared pixels, tokens, state and fixed noise through raw actions", "metrics": res}
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("a") as stream:
+            stream.write(harness.redact(json.dumps(record, allow_nan=False)) + "\n")
     print(json.dumps({
         "reference_model": ref_model, "ckpt": args.ckpt, "dtype": model.cfg.dtype, "dense": not args.sparse, "mlx": mx.__version__,
         "MLX_ENABLE_TF32": os.environ.get("MLX_ENABLE_TF32", "default"),

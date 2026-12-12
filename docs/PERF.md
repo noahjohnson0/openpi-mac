@@ -2,7 +2,7 @@
 
 ## M5 Max Mac Studio
 
-The [latency records](../results/mlx_m5_max.jsonl) were captured on a 128 GB M5 Max Mac Studio running macOS 27.2, Python 3.12.13 and MLX 0.32.4. The [provenance table](../results/README.md) maps the recorded source revision to standalone commit `8d12006`. Both variants used compiled MLX with bf16 transformer weights, fp32 action and time projections, bf16 SigLIP GELU and ten Euler updates.
+The [latency records](../results/mlx_m5_max.jsonl) were captured on a 128 GiB M5 Max Mac Studio running macOS 27.2, Python 3.12.13 and MLX 0.32.4. The [provenance table](../results/README.md) maps the recorded source revision to standalone commit `8d12006`. Both variants used compiled MLX with bf16 transformer weights, fp32 action and time projections, bf16 SigLIP GELU and ten Euler updates.
 
 Each invocation of the MLX policy starts at CPU uint8 RGB images, task text, normalized state and fixed noise, and finishes with the full raw action chunk on the CPU. Tokenization, pixel scaling and device synchronization are timed. Image capture, server queueing, websocket transport and output unnormalization are outside the boundary. Each run warmed up five times and timed 30 calls. The table reports the median of the three qualifying run medians, with their range. The round records also include rejected attempts and the original telemetry.
 
@@ -176,7 +176,7 @@ uv run python bench/ab.py --official --rounds 3 --no-fidelity --idle-before 4 \
 ```bash
 bash scripts/libero_env.sh
 flock "$cache/gpu.lock" uv run python bench/libero_eval.py --config pi05_libero \
-    --checkpoint "$cache/pi05_libero_mlx_bf16" --norm-stats "$cache/pi05_libero_jax/assets" \
+    --checkpoint "$cache/pi05_libero" --norm-stats "$cache/pi05_libero_jax/assets" \
     --trials 50 --parallel 4 --seed 0 --steps 10 "${historical[@]}" "${tuned[@]}" --tag tuned
 ```
 
@@ -187,7 +187,7 @@ PYTHONPATH="src:third_party/openpi/src:third_party/openpi/packages/openpi-client
     .scratch/venv-openpi-jax/bin/python scripts/dump_reference.py --upstream --device cpu --dtype float32 \
     --ckpt "$cache/pi05_base" --out "$cache/parity/upstream-base.npz"
 flock "$cache/gpu.lock" env MLX_ENABLE_TF32=0 uv run python scripts/parity_report.py \
-    "$cache/pi05_base" "$cache/parity/upstream-base.npz" --dtype float32
+    "$cache/pi05_base" "$cache/parity/upstream-base.npz" --dtype float32 --out .scratch/upstream-base.jsonl
 ```
 
 
