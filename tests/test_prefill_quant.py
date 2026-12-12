@@ -108,9 +108,28 @@ def test_expert_projection_modes_with_non_aligned_k(mode):
     assert error["rel_rms"] < (0.008 if mode == "split-k-nax" else 0.055), error
 
 
-def test_gemv_wide_projection_matches_plain_matmul():
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_gemv_wide_projection_matches_plain_matmul(dtype):
     from openpi_mac.mlx_pi.expert_linear import _GemvWideLinear
 
-    x = mx.random.normal((1, 50, 64))
+    x = mx.random.normal((1, 50, 64)).astype(dtype)
     linear = nn.Linear(64, 128, bias=False)
-    np.testing.assert_allclose(_GemvWideLinear(linear)(x), linear(x), atol=2e-6, rtol=1e-5)
+    linear.set_dtype(dtype)
+    actual = np.array(_GemvWideLinear(linear)(x).astype(mx.float32))
+    expected = np.array(linear(x).astype(mx.float32))
+    tolerance = 0.008 if dtype == mx.bfloat16 else 1e-6
+    assert metrics(actual, expected)["rel_rms"] < tolerance
+
+
+def test_omlx_projection_with_partial_quant_group():
+    from openpi_mac.mlx_pi.expert_linear import _NativeQuantizedLinear
+
+    if not has_tensor_units():
+        pytest.skip("requires M5 projection kernels")
+    pytest.importorskip("omlx.custom_kernels.nax_skinny_qmm")
+    x = mx.random.normal((1, 10, 272)).astype(mx.bfloat16)
+    linear = nn.Linear(272, 96, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    expected = np.array(linear(x).astype(mx.float32))
+    actual = np.array(_NativeQuantizedLinear(linear, "omlx-affine8")(x).astype(mx.float32))
+    assert metrics(actual, expected)["rel_rms"] < 0.02

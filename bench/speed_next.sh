@@ -90,6 +90,7 @@ case "$study" in
             export PYTHONPATH="$PYTHONPATH:$OPENPI_MAC_OMLX_SOURCE"
             OPENPI_MAC_OMLX_REVISION="$(git -C "$OPENPI_MAC_OMLX_SOURCE" rev-parse HEAD)"
             export OPENPI_MAC_OMLX_REVISION
+            flock "$lock" env MLX_ENABLE_TF32=0 "$python" -m pytest tests/test_prefill_quant.py -q -k omlx
             stock+=("omlx=--expert-linear omlx-affine8")
         fi
         run_shape 2 10 libero "${stock[@]}"
