@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
+import tempfile
+import fcntl
 from pathlib import Path
 import time
 
@@ -16,8 +19,23 @@ from openpi_mac.mlx_pi.config import SiglipConfig
 DEFAULT_MODEL = DATA_HOME / "ane" / "pi05_base_siglip.mlpackage"
 VISION = SiglipConfig()
 WIDTH, DEPTH, MLP, HEADS = VISION.width, VISION.depth, VISION.mlp_dim, VISION.num_heads
+LN_SCALE = 2.0**-5
 PATCH, IMG, EPS = VISION.patch_size, VISION.image_size, VISION.eps
+SCALED_LN_EPS = np.float16(max(EPS * LN_SCALE**2, 1e-7))
 HEAD_DIM, N_PATCH, OUT_WIDTH = WIDTH // HEADS, VISION.num_patches, GEMMA_2B.width
+
+
+def weight_digest(weights) -> str:
+    """Fingerprint named weights in their fp32 values and original tensor layout."""
+    import mlx.core as mx
+
+    digest = hashlib.sha256()
+    for name, tensor in sorted(weights, key=lambda item: item[0]):
+        array = np.ascontiguousarray(tensor if isinstance(tensor, np.ndarray)
+                                     else np.array(tensor.astype(mx.float32)), dtype="<f4")
+        digest.update(name.encode() + b"\0" + str(array.shape).encode() + b"\0")
+        digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
 
 
 def load_vision_weights(checkpoint: Path) -> dict[str, np.ndarray]:
@@ -34,7 +52,6 @@ def load_vision_weights(checkpoint: Path) -> dict[str, np.ndarray]:
         }
     if not weights:
         raise ValueError(f"expected a converted MLX checkpoint at {path}")
-    weights["embeddings.patch_embedding.weight"] = weights["embeddings.patch_embedding.weight"].transpose(0, 3, 1, 2)
     return weights
 
 
@@ -46,7 +63,7 @@ def build_program(w: dict[str, np.ndarray]):
     f16 = np.float16
     batch = 1
     # Late residuals reach |x| ~700. Scale before fp16 variance would overflow.
-    ln_scale = 2.0**-5
+    ln_scale = LN_SCALE
 
     def c(a):
         return np.ascontiguousarray(a, dtype=f16)
@@ -58,7 +75,7 @@ def build_program(w: dict[str, np.ndarray]):
         x = mb.mul(x=x, y=f16(ln_scale), name=name + "_prescale")
         return mb.layer_norm(
             x=x, axes=[1], gamma=c(w[prefix + ".weight"]), beta=c(w[prefix + ".bias"]),
-            epsilon=f16(max(EPS * ln_scale**2, 1e-7)), name=name,
+            epsilon=SCALED_LN_EPS, name=name,
         )
 
     @mb.program(
@@ -111,7 +128,14 @@ def export(checkpoint: Path, path: Path = DEFAULT_MODEL) -> Path:
     import coremltools as ct
 
     t0 = time.perf_counter()
-    prog = build_program(load_vision_weights(checkpoint))
+    path = path.expanduser()
+    if path.suffix != ".mlpackage" or path.exists():
+        raise ValueError("choose a new .mlpackage output path")
+    weights = load_vision_weights(checkpoint)
+    fingerprint = weight_digest(weights.items())
+    key = "embeddings.patch_embedding.weight"
+    weights[key] = weights[key].transpose(0, 3, 1, 2)
+    prog = build_program(weights)
     model = ct.convert(
         prog,
         convert_to="mlprogram",
@@ -123,9 +147,12 @@ def export(checkpoint: Path, path: Path = DEFAULT_MODEL) -> Path:
         skip_model_load=True,
     )
     model.short_description = "SigLIP So400m/14-224 with PaliGemma projector"
-    path = path.expanduser()
+    model.user_defined_metadata["openpi_vision_sha256"] = fingerprint
     path.parent.mkdir(parents=True, exist_ok=True)
-    model.save(str(path))
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        model.save(str(staged))
+        staged.rename(path)
     print(f"exported {path} in {time.perf_counter() - t0:.1f}s")
     return path
 
@@ -134,9 +161,18 @@ def compile_model(path: Path) -> Path:
     """Compile an .mlpackage to .mlmodelc next to it (cached); loading the .mlmodelc skips recompiling."""
     import coremltools as ct
 
-    out = path.with_suffix(".mlmodelc")
-    if not out.exists() or out.stat().st_mtime < path.stat().st_mtime:
-        out = Path(ct.utils.compile_model(str(path), str(out)))
+    digest = hashlib.sha256()
+    for child in sorted(p for p in path.rglob("*") if p.is_file()):
+        digest.update(child.relative_to(path).as_posix().encode() + b"\0")
+        with child.open("rb") as source:
+            digest.update(hashlib.file_digest(source, "sha256").digest())
+    out = path.with_name(f"{path.stem}-{digest.hexdigest()[:24]}.mlmodelc")
+    with path.with_suffix(".compile.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not out.is_dir():
+            with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+                built = Path(ct.utils.compile_model(str(path), str(Path(tmp) / "model.mlmodelc")))
+                built.rename(out)
     return out
 
 

@@ -127,7 +127,7 @@ def test_droid_puts_normalized_state_in_prompt():
     assert out["actions"].shape == (15, 8)
     state = tok.calls[-1][1]
     assert state is not None and state.shape == (8,)
-    raw = np.concatenate([obs["observation/joint_position"], [0.3]]).astype(np.float32)
+    raw = np.concatenate([obs["observation/joint_position"], [0.3]])
     np.testing.assert_allclose(state, normalize(raw, sp.norm["state"], True), rtol=1e-6)
 
 
@@ -156,6 +156,7 @@ def test_server_speaks_openpi_protocol():
                 meta = wire.unpackb(await ws.recv())
                 await ws.send(wire.packb(_libero_obs()))
                 reply = wire.unpackb(await ws.recv())
+        server.close()
         return meta, reply
 
     meta, reply = asyncio.run(run())
@@ -242,3 +243,290 @@ def test_calibrated_int8_policy_matches_dummy_bf16(tmp_path):
     assert policy.model.expert.layers[0].self_attn.q_proj.weight.dtype == mx.bfloat16
     error = metrics(policy(images, "test", state, noise), expected)
     assert error["rel_rms"] < 0.03 and error["cos"] > 0.999, error
+
+
+def test_upstream_image_transforms(monkeypatch):
+    monkeypatch.syspath_prepend(str(OPENPI / "packages/openpi-client/src"))
+    from openpi_client import image_tools
+    from openpi_mac.mlx_pi.runtime import to_model_pixels
+
+    for shape in [(224, 224, 3), (161, 313, 3), (313, 161, 3)]:
+        image = np.random.default_rng(1).integers(256, size=shape, dtype=np.uint8)
+        resized = image_tools.resize_with_pad(image, 224, 224)
+        np.testing.assert_array_equal(to_model_pixels(image), resized.astype(np.float32) / 255 * 2 - 1)
+
+
+def test_upstream_quantile_transform_and_tokenization(monkeypatch):
+    # Execute the pinned NumPy methods without loading the JAX training stack.
+    import ast
+    import logging
+
+    def upstream_method(filename, cls, name):
+        path = OPENPI / "src/openpi" / filename
+        tree = ast.parse(path.read_text())
+        owner = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls)
+        method = next(n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == name)
+        scope = {"np": np, "NormStats": NormStats, "logging": logging}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
+        return scope[name]
+
+    norm = upstream_method("transforms.py", "Normalize", "_normalize_quantile")
+    inverse = upstream_method("transforms.py", "Unnormalize", "_unnormalize_quantile")
+    stats = _stats(8)
+    raw = np.linspace(-2, 2, 8)
+    np.testing.assert_array_equal(normalize(raw, stats, True), norm(None, raw, stats))
+    x = np.tile(raw, (10, 4))
+    np.testing.assert_array_equal(unnormalize(x, stats, True), inverse(None, x, stats))
+
+    from openpi_mac.tokenizer import PaligemmaTokenizer
+    tokenize = upstream_method("models/tokenizer.py", "PaligemmaTokenizer", "tokenize")
+
+    class Encoder:
+        def encode(self, text, add_bos=False):
+            return ([1] if add_bos else []) + list(text.encode())
+
+    tok = PaligemmaTokenizer.__new__(PaligemmaTokenizer)
+    tok._tokenizer = Encoder()
+    for tok._max_len in (12, 200):
+        for state in (None, normalize(raw, stats, True)):
+            expected = tokenize(tok, "  pick_up\nthe cup ", state)
+            for actual, ref in zip(tok.tokenize("  pick_up\nthe cup ", state), expected, strict=True):
+                np.testing.assert_array_equal(actual, ref)
+
+
+def test_masked_camera_and_bucket_match_trimmed_policy():
+    from openpi_mac.mlx_pi.model import Prefix
+    from openpi_mac.mlx_pi.runtime import to_model_pixels
+    from openpi_mac.sample import fixed_inputs
+
+    model = Pi0(dummy_config(dtype="float32"))
+    images, state, noise = fixed_inputs(action_horizon=model.cfg.action_horizon)
+    del images["left_wrist_0_rgb"]
+    tok = _Tok()
+    ids, valid = tok.tokenize("task", state)
+    pixels = [mx.array(to_model_pixels(images.get(k, np.zeros((224, 224, 3), np.uint8)))[None])
+              for k in model.cfg.image_keys]
+    prefix = Prefix(pixels, [mx.array([k in images]) for k in model.cfg.image_keys],
+                    mx.array(ids[None], mx.int32), mx.array(valid[None]))
+    expected = np.array(model.sample_actions(prefix, mx.zeros((1, 32)), mx.array(noise), num_steps=2))[0]
+    for bucket in (0, 8):
+        policy = Policy(model, tok, PolicyConfig(token_bucket=bucket, num_steps=2, expert_attention="packed"))
+        np.testing.assert_allclose(policy(images, "task", state, noise[0]), expected, atol=2e-5, rtol=1e-4)
+
+
+def test_upstream_websocket_client_and_health(monkeypatch):
+    import urllib.request
+    from openpi_mac.serving.server import PolicyServer
+    from websockets.asyncio.server import serve
+
+    monkeypatch.syspath_prepend(str(OPENPI / "packages/openpi-client/src"))
+    from openpi_client.websocket_client_policy import WebsocketClientPolicy
+
+    async def run():
+        server = PolicyServer(policy_factory=lambda: _served()[0])
+        try:
+            async with serve(server._handler, "127.0.0.1", 0, process_request=server._health) as listener:
+                port = listener.sockets[0].getsockname()[1]
+
+                def client():
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as response:
+                        assert response.read() == b"OK\n"
+                    ws = WebsocketClientPolicy("127.0.0.1", port)
+                    try:
+                        assert ws.get_server_metadata()["action_horizon"] == 10
+                        assert ws.infer(_libero_obs())["actions"].shape == (10, 7)
+                        with pytest.raises(RuntimeError, match="Inference request failed") as error:
+                            ws.infer({})
+                        assert "Traceback" not in str(error.value)
+                    finally:
+                        ws._ws.close()
+
+                await asyncio.wait_for(asyncio.to_thread(client), 15)
+        finally:
+            server.close()
+
+    asyncio.run(run())
+
+
+def test_policy_contracts():
+    with pytest.raises(ValueError):
+        PolicyConfig(num_steps=-1)
+    with pytest.raises(ValueError):
+        PolicyConfig(token_bucket=-1)
+    sp, _ = _served()
+    with pytest.raises(ValueError, match="noise"):
+        sp.infer(_libero_obs(), noise=np.zeros((3, 32)))
+    with pytest.raises(ValueError, match="actions"):
+        ServedPolicy(sp.cfg, sp.policy, {"state": _stats(8), "actions": _stats(6)})
+    sp.policy.model._training_config = "pi05_droid"
+    with pytest.raises(ValueError, match="converted for pi05_droid"):
+        ServedPolicy(sp.cfg, sp.policy, sp.norm)
+    image = np.zeros((224, 224, 4), np.uint8)
+    with pytest.raises(ValueError, match="RGB"):
+        sp.infer({**_libero_obs(), "observation/image": image})
+
+
+def test_converted_config_round_trip(tmp_path):
+    from openpi_mac.mlx_pi.convert import load_pretrained, save_converted
+
+    cfg = dataclasses.replace(dummy_config(dtype="float32"), action_horizon=3)
+    model = Pi0(cfg)
+    model._training_config = "pi05_droid"
+    save_converted(model, tmp_path)
+    restored = load_pretrained(tmp_path)
+    assert restored.cfg == cfg and restored._training_config == "pi05_droid"
+    assert load_pretrained(tmp_path, dtype="float16").cfg == dataclasses.replace(cfg, dtype="float16")
+
+
+def test_wire_validates_numeric_arrays():
+    arr = np.arange(4, dtype=np.float32)
+    encoded = wire.pack_array(arr)
+    for edits in ({b"dtype": "|O"}, {b"shape": [-1]}, {b"data": b""}, {b"shape": [2**32]}):
+        with pytest.raises(ValueError):
+            wire.unpack_array({**encoded, **edits})
+
+
+@pytest.mark.parametrize("family", ["libero", "droid"])
+def test_upstream_robot_transforms(monkeypatch, family):
+    import runpy
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    # Only the base protocol and model type names require the upstream training stack.
+    package = ModuleType("openpi")
+    package.transforms = SimpleNamespace(DataTransformFn=object)
+    models = ModuleType("openpi.models")
+    models.model = SimpleNamespace(ModelType=SimpleNamespace(PI0=0, PI05=1, PI0_FAST=2))
+    monkeypatch.setitem(sys.modules, "openpi", package)
+    monkeypatch.setitem(sys.modules, "openpi.models", models)
+    ref = runpy.run_path(str(OPENPI / f"src/openpi/policies/{family}_policy.py"))
+    obs = ref[f"make_{family}_example"]()
+    for key in obs:
+        if "image" in key:
+            obs[key] = obs[key].transpose(2, 0, 1).astype(np.float32) / 255
+    if family == "droid":
+        obs["observation/joint_position"][0] = 0.00000049
+        obs["observation/gripper_position"] = np.float64(0.2)
+
+    cfg = CONFIGS[f"pi05_{family}"]
+    expected = ref[family.capitalize() + "Inputs"](model_type=1)(obs)
+    images, state = cfg.inputs(obs)
+    assert images.keys() == {k for k, valid in expected["image_mask"].items() if valid}
+    for k, im in images.items():
+        np.testing.assert_array_equal(im, expected["image"][k])
+    np.testing.assert_array_equal(state, expected["state"], strict=True)
+    actions = np.arange(320).reshape(10, 32)
+    out = ref[family.capitalize() + "Outputs"]()({"actions": actions})
+    np.testing.assert_array_equal(actions[..., :cfg.output_dims], out["actions"])
+
+
+def test_mlx_flags_round_trip():
+    import argparse
+    from openpi_mac.inference_options import add_mlx_args, inference_arguments
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    flags = "--dtype bfloat16 --bucket 0 --fused-vlm-norm --fused-expert-residual --evaluation overlap " \
+            "--siglip-pad-heads --expert-attention packed --fuse expert --kn vlm --siglip-bf16-gelu"
+    chosen = parser.parse_args(flags.split())
+    assert parser.parse_args(inference_arguments(chosen)) == chosen
+    assert not chosen.siglip_gelu_fp32 and parser.parse_args([]).siglip_gelu_fp32
+
+    int8 = parser.parse_args("--tuned --expert-attention split-kv --prefill-quant metal-int8 "
+                             "--prefill-calibration calibration.safetensors --smooth-alpha 0.6".split())
+    assert parser.parse_args(inference_arguments(int8)) == int8
+
+
+@pytest.mark.parametrize("boundary", ["end-to-end", "prepared"])
+def test_mlx_benchmark_records_prompt_geometry(monkeypatch, boundary):
+    import argparse
+
+    monkeypatch.syspath_prepend(str(OPENPI.parents[1] / "bench"))
+    from run import add_mlx_args, time_mlx_policy
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    args = parser.parse_args(["--dtype", "float32", "--steps", "1"])
+    args.cams, args.seed, args.warmup, args.iters = 2, 0, 0, 1
+    args.pipeline, args.boundary = False, boundary
+    model = Pi0(dummy_config(dtype="float32"))
+    config = PolicyConfig(num_steps=1, token_bucket=8, discrete_state_input=False)
+    policy = Policy(model, _Tok(), config)
+    try:
+        _, result = time_mlx_policy(args, policy)
+    finally:
+        policy.close()
+    image_tokens = 2 * model.cfg.vision.num_patches
+    assert result["boundary"] == boundary
+    assert result["prompt_tokens"] == 5
+    assert result["prefix_tokens"] == image_tokens + 5
+    assert result["stored_prefix_tokens"] == image_tokens + 8
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="requires Metal kernel dispatch")
+def test_metal_shared_modulation_and_short_masked_prefix():
+    from openpi_mac.mlx_pi.layers import AdaRMSNorm
+    from openpi_mac.mlx_pi.metal import residual_adarms
+    from openpi_mac.sample import fixed_inputs
+
+    mx.random.seed(3)
+    x, branch = mx.random.normal((2, 10, 72)), mx.random.normal((2, 10, 72))
+    mod = mx.random.normal((1, 216))
+    norm = AdaRMSNorm(72, 72)
+    rounded, fused = residual_adarms(x, branch, mod, mod, norm.eps)
+    expected = x + branch * mod[:, None, 144:]
+    np.testing.assert_allclose(np.array(rounded), np.array(expected), atol=2e-6)
+    np.testing.assert_allclose(np.array(fused), np.array(norm.apply(expected, mod)[0]), atol=3e-6)
+    model = Pi0(dataclasses.replace(dummy_config(dtype="float32"), action_horizon=10))
+    cfg = PolicyConfig(num_steps=2, token_bucket=8, discrete_state_input=False)
+    opts = dataclasses.replace(cfg, fused_expert_residual=True, fused_vlm_norm=True,
+                               expert_attention="packed", evaluation="overlap")
+    im, st, noise = fixed_inputs(cams=2, action_horizon=10)
+    ref = Policy(model, _Tok(), cfg)(im, "task", st, noise)
+    np.testing.assert_allclose(Policy(model, _Tok(), opts)(im, "task", st, noise), ref, atol=3e-5, rtol=2e-4)
+
+
+def test_server_health_during_inference_and_per_result_timing():
+    import threading
+    import urllib.request
+    from openpi_mac.serving.server import PolicyServer
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+
+    entered, release = threading.Event(), threading.Event()
+    thread_ids = []
+
+    class PolicyStub:
+        metadata = {}
+
+        def infer(self, obs):
+            thread_ids.append(threading.get_ident())
+            if obs["id"] == 1:
+                entered.set()
+                assert release.wait(5)
+            return {"actions": obs["id"], "policy_timing": {"id": obs["id"]}}
+
+    async def run():
+        server = PolicyServer(PolicyStub())
+        try:
+            async with serve(server._handler, "127.0.0.1", 0, process_request=server._health) as listener:
+                port = listener.sockets[0].getsockname()[1]
+                uri = f"ws://127.0.0.1:{port}"
+                async with connect(uri) as a, connect(uri) as b:
+                    await asyncio.gather(a.recv(), b.recv())
+                    await a.send(wire.packb({"id": 1}))
+                    assert await asyncio.to_thread(entered.wait, 2)
+                    await b.send(wire.packb({"id": 2}))
+                    def health():
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as response:
+                            return response.read()
+                    assert await asyncio.to_thread(health) == b"OK\n"
+                    release.set()
+                    replies = [wire.unpackb(m) for m in await asyncio.gather(a.recv(), b.recv())]
+                    assert [(r["actions"], r["policy_timing"]["id"]) for r in replies] == [(1, 1), (2, 2)]
+        finally:
+            release.set()
+            server.close()
+
+    asyncio.run(asyncio.wait_for(run(), 12))
+    assert len(thread_ids) == 2 and thread_ids[0] == thread_ids[1]

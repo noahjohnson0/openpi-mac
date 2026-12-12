@@ -18,7 +18,9 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-LOCK = Path("~/.cache/openpi-mac/gpu.lock").expanduser()
+from openpi_mac.config import DATA_HOME
+
+LOCK = DATA_HOME / "gpu.lock"
 
 
 def run(cmd: list[str], *, lock_held: bool, python: str, env: dict[str, str]) -> str:
@@ -33,6 +35,7 @@ def run(cmd: list[str], *, lock_held: bool, python: str, env: dict[str, str]) ->
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--max-retries", type=int, default=8)
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--no-fidelity", action="store_true")
     ap.add_argument("--official", action="store_true", help="retry contended runs until each round is official")
@@ -72,14 +75,21 @@ def main():
     for r in range(args.rounds):
         offset = r % len(configs)
         pending = configs[offset:] + configs[:offset]
+        retries = 0
+        attempts = {name: 0 for name, _ in configs}
         while pending:
             name, flags = pending.pop(0)
-            out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}"],
+            attempts[name] += 1
+            out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}",
+                       "--round", str(r + 1), "--attempt", str(attempts[name])],
                       lock_held=args.lock_held, python=pythons[name], env=environments[name])
             rec = next(json.loads(line) for line in out.splitlines() if line.startswith("{"))
             print(f"[round {r + 1}] {name:22s} {rec['median_ms']:6.2f} ms  ({rec['label']})", flush=True)
             if args.official and rec["label"] != "official":
                 print(out.splitlines()[-1], flush=True)
+                if retries >= args.max_retries:
+                    raise SystemExit("official-run retry budget exhausted")
+                retries += 1
                 pending.append((name, flags))
             else:
                 bench[name].append(rec)

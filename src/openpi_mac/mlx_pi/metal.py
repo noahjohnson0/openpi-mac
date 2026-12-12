@@ -67,6 +67,14 @@ def _launch_rms_affine(
     x: mx.array, affine: mx.array, eps: float, *, adaptive: bool, residual_inputs: tuple[mx.array, ...] = ()
 ) -> list[mx.array]:
     width = x.shape[-1]
+    if adaptive:
+        shape = (x.shape[0], 3 * width)
+        affine = mx.broadcast_to(affine, shape)
+        if residual_inputs:
+            branch, previous = residual_inputs
+            if branch.shape != x.shape:
+                raise ValueError("residual shape must match the activation")
+            residual_inputs = (branch, mx.broadcast_to(previous, shape))
     groups = (width + 127) // 128
     threads = groups * 32
     residual = bool(residual_inputs)

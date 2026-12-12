@@ -30,7 +30,7 @@ def load_norm_stats(path: str | Path) -> dict[str, NormStats]:
     raw = json.loads(p.read_text())["norm_stats"]
     out = {}
     for key, s in raw.items():
-        arr = {k: (np.asarray(v, dtype=np.float32) if v is not None else None) for k, v in s.items()}
+        arr = {k: (np.asarray(v) if v is not None else None) for k, v in s.items()}
         out[key] = NormStats(arr["mean"], arr["std"], arr.get("q01"), arr.get("q99"))
     return out
 

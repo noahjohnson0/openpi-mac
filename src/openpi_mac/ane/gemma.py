@@ -7,12 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
 from pathlib import Path
+import tempfile
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from openpi_mac.ane.export import compile_model
+from openpi_mac.ane.export import compile_model, weight_digest
 from openpi_mac.ane.export import compute_plan_report
 from openpi_mac.mlx_pi.config import GEMMA_2B
 from openpi_mac.mlx_pi.layers import gated_residual
@@ -88,6 +89,10 @@ class GemmaPrefill:
         for i, layer in enumerate(vlm.layers[:-1]):
             if any(type(getattr(layer.mlp, name, None)) is not nn.Linear for name in ("gate_proj", "up_proj", "down_proj")):
                 raise ValueError("ANE Gemma prefill requires unfused, unquantized VLM MLP projections")
+            part = mlp_weights(layer.mlp, 0, channels)
+            fingerprint = weight_digest(zip(("gate", "up", "down"), part, strict=True))
+            if meta.get("weight_sha256", {}).get(str(i)) != fingerprint:
+                raise ValueError(f"Gemma layer {i} weights differ or fingerprint is missing; export from this checkpoint")
             ane = ct.models.CompiledMLModel(str(compile_model(_block_path(path, i))),
                                             compute_units=ct.ComputeUnit.CPU_AND_NE)
             weights = tuple(mx.contiguous(w) for w in mlp_weights(layer.mlp, channels, vlm.cfg.mlp_dim))
@@ -96,6 +101,9 @@ class GemmaPrefill:
             gpu_mlp = partial(mlp, weights=weights)
             self._layers.append((ane, mx.compile(attention) if compile else attention,
                                  mx.compile(gpu_mlp) if compile else gpu_mlp))
+
+    def close(self):
+        self._worker.shutdown(wait=True, cancel_futures=True)
 
     def __call__(self, hidden: mx.array, mask: mx.array | None) -> list[mx.array]:
         cache = []
@@ -114,23 +122,32 @@ class GemmaPrefill:
 
 def export(checkpoint: Path, directory: Path, tokens: int, channels: int, plan: bool):
     directory = directory.expanduser()
-    directory.mkdir(parents=True, exist_ok=True)
+    if directory.exists():
+        raise FileExistsError(f"choose a new Gemma export directory: {directory}")
+    directory.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = checkpoint.expanduser()
     if checkpoint.is_dir():
         checkpoint = checkpoint / "model.safetensors"
-    with mx.stream(mx.cpu):
+    digests = {}
+    with tempfile.TemporaryDirectory(dir=directory.parent) as tmp, mx.stream(mx.cpu):
+        staged = Path(tmp) / "layers"
+        staged.mkdir()
         raw = mx.load(str(checkpoint))
         width = GEMMA_2B.width
         for i in range(GEMMA_2B.depth - 1):
             base = f"vlm.layers.{i}.mlp."
             weights = [raw[base + name + "_proj.weight"] for name in ("gate", "up", "down")]
             gate, up, down = weights
-            path = _block_path(directory, i)
-            save_block((gate[:channels], up[:channels], down[:, :channels]), (1, width, 1, tokens), path)
+            part = (gate[:channels], up[:channels], down[:, :channels])
+            digests[str(i)] = weight_digest(zip(("gate", "up", "down"), part, strict=True))
+            path = _block_path(staged, i)
+            save_block(part, (1, width, 1, tokens), path)
             compile_model(path)
             if plan:
                 print(json.dumps({"layer": i, **compute_plan_report(path)}))
-        (directory / "config.json").write_text(json.dumps({"tokens": tokens, "channels": channels}) + "\n")
+        meta = {"tokens": tokens, "channels": channels, "weight_sha256": digests}
+        (staged / "config.json").write_text(json.dumps(meta) + "\n")
+        staged.rename(directory)
 
 
 def main():

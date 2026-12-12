@@ -10,10 +10,10 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
-from openpi_mac.config import CHECKPOINT_DIR
+from openpi_mac.config import CHECKPOINT_DIR, DATA_HOME
 import pytest
 
-PARITY_DIR = Path(os.environ.get("OPENPI_MAC_PARITY", Path.home() / ".cache/openpi-mac/parity"))
+PARITY_DIR = Path(os.environ.get("OPENPI_MAC_PARITY", DATA_HOME / "parity"))
 REF_FP32 = PARITY_DIR / "ref_pi05_fp32.npz"
 CKPT = CHECKPOINT_DIR / "model.safetensors"
 
@@ -40,7 +40,7 @@ def test_fp32_layerwise(model_fp32, dense):
 
     res = compare(model_fp32, np.load(REF_FP32), dense=dense)
     print(json.dumps({k: round(v["rel_rms"], 7) for k, v in res.items()}, indent=0))
-    bad = {k: v for k, v in res.items() if v["rel_rms"] > FP32_TOL[_group(k)]}
+    bad = {k: v for k, v in res.items() if not np.isfinite(v["rel_rms"]) or v["rel_rms"] > FP32_TOL[_group(k)]}
     assert not bad, bad
     assert res["actions"]["max_abs"] < 1e-3
 

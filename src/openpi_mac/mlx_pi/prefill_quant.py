@@ -25,7 +25,7 @@ def add_prefill_quant_args(parser):
 
 
 def has_tensor_units() -> bool:
-    if not mx.metal.is_available():
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return False
     architecture = mx.device_info().get("architecture", "")
     match = re.fullmatch(r"applegpu_g(\d+)([a-z]*)", architecture)

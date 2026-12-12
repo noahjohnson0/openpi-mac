@@ -40,6 +40,7 @@ def load_model(
     device: torch.device | str = "mps",
     key_prefix: str = "",
     tensor_source=None,
+    model_factory=PI0Pytorch,
 ) -> PI0Pytorch:
     """Build PI0Pytorch and stream weights in key by key (keeps peak RAM near one model copy).
 
@@ -49,7 +50,7 @@ def load_model(
     config = config or Pi0Config()
     device = torch.device(device)
     t0 = time.perf_counter()
-    model = PI0Pytorch(config)
+    model = model_factory(config)
     params = dict(model.named_parameters())
     loaded = set()
     if tensor_source is None:
@@ -89,6 +90,7 @@ def make_observation(
     device,
     pi05: bool = True,
     action_dim: int = 32,
+    discrete_state_input: bool | None = None,
 ) -> Observation:
     """images: HWC 224x224 uint8 or float in [0,1] (model takes BCHW in [-1,1]); state: normalized to ~[-1, 1]."""
     imgs, masks = {}, {}
@@ -104,7 +106,8 @@ def make_observation(
     padded = np.zeros(action_dim, dtype=np.float32)
     padded[: len(state)] = state
     # openpi tokenizes the unpadded state (TokenizePrompt runs before PadStatesAndActions).
-    tokens, mask = tokenizer.tokenize(prompt, np.asarray(state, dtype=np.float32) if pi05 else None)
+    include_state = pi05 if discrete_state_input is None else discrete_state_input
+    tokens, mask = tokenizer.tokenize(prompt, np.asarray(state) if include_state else None)
     return Observation(
         images=imgs,
         image_masks=masks,

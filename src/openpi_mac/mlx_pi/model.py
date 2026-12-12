@@ -203,11 +203,13 @@ class Pi0(nn.Module):
     def sample_actions(
         self, prefix: Prefix, state: mx.array, noise: mx.array, num_steps: int | None = None, dense: bool = False
     ) -> mx.array:
-        num_steps = num_steps or self.cfg.num_steps
+        num_steps = self.cfg.num_steps if num_steps is None else num_steps
         cache = self.prefill(prefix, dense=dense)
         return self.denoise(cache, state, noise, num_steps)
 
     def denoise(self, cache: PrefixCache, state: mx.array, noise: mx.array, num_steps: int) -> mx.array:
+        if num_steps < 1:
+            raise ValueError("num_steps must be positive")
         b = noise.shape[0]
         dt = -1.0 / num_steps
         x_t = noise
