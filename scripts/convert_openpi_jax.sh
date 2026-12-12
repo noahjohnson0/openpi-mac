@@ -55,11 +55,17 @@ if [ -d "$CKPT/assets" ]; then
 fi
 
 # Check that the staged file contains the action expert before publishing.
-"$ENV/bin/python" - "$STAGE/model/model.safetensors" <<'EOF'
+"$ENV/bin/python" - "$STAGE/model/model.safetensors" "$CONFIG" <<'EOF'
+import json
+from pathlib import Path
 import sys
 from safetensors import safe_open
 keys = list(safe_open(sys.argv[1], "pt").keys())
 assert any(k.startswith("paligemma_with_expert.gemma_expert.") for k in keys), "no action expert tensors"
+config = Path(sys.argv[1]).with_name("config.json")
+metadata = json.loads(config.read_text())
+metadata["training_config"] = sys.argv[2]
+config.write_text(json.dumps(metadata, indent=2) + "\n")
 print(f"ok: {len(keys)} tensors in {sys.argv[1]}")
 EOF
 python3 - "$STAGE/model" "$OUT" <<'PYTHON'

@@ -93,6 +93,9 @@ class ServedPolicy:
         self.norm = norm_stats
         self.rng = np.random.default_rng(seed)
         m = policy.model.cfg
+        training_config = getattr(policy.model, "_training_config", None)
+        if training_config is not None and training_config != cfg.name:
+            raise ValueError(f"checkpoint was converted for {training_config}, requested {cfg.name}")
         if not m.pi05 or cfg.action_horizon != m.action_horizon:
             raise ValueError("checkpoint does not match the configured pi0.5 policy")
         for key, dims in (("actions", cfg.output_dims), ("state", 8)):

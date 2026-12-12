@@ -93,10 +93,12 @@ def load_pretrained(
     t0 = time.perf_counter()
     file = _resolve(path)
     cfg_file = file.parent / "openpi_mac_config.json"
+    upstream = file.parent / "config.json"
+    metadata_file = cfg_file if cfg_file.exists() else upstream
+    meta = json.loads(metadata_file.read_text()) if metadata_file.is_file() else {}
     raw = mx.load(str(file))
     if cfg is None:
         if cfg_file.exists():
-            meta = json.loads(cfg_file.read_text())
             if "config" in meta:
                 fields = dict(meta["config"])
                 for name in ("vlm", "expert"):
@@ -107,9 +109,8 @@ def load_pretrained(
                 cfg = (pi05_config if meta["pi05"] else pi0_config)(dtype=meta.get("dtype", "bfloat16"))
         else:
             cfg = (pi05_config if detect_pi05(raw) else pi0_config)(dtype=dtype or "bfloat16")
-            upstream = file.parent / "config.json"
-            if upstream.is_file() and action_horizon is None:
-                action_horizon = json.loads(upstream.read_text()).get("action_horizon")
+            if action_horizon is None:
+                action_horizon = meta.get("action_horizon")
     if dtype is not None:
         cfg = dataclasses.replace(cfg, dtype=dtype)
     if action_horizon is not None:
@@ -118,6 +119,7 @@ def load_pretrained(
         cfg = dataclasses.replace(cfg, action_horizon=action_horizon)
     tensors = raw if cfg_file.exists() else convert_tensors(raw, _DTYPES[cfg.dtype])
     model = Pi0(cfg)
+    model._training_config = meta.get("training_config")
     model.load_weights(list(tensors.items()), strict=True)
     model.set_dtype_policy(_DTYPES[cfg.dtype])
     mx.eval(model.parameters())
@@ -132,6 +134,8 @@ def save_converted(model: Pi0, out_dir: str | Path) -> None:
     flat = dict(nn.utils.tree_flatten(model.parameters()))
     mx.save_safetensors(str(out / "model.safetensors"), flat, metadata={"format": "openpi_mac.mlx"})
     meta = {"pi05": model.cfg.pi05, "dtype": model.cfg.dtype, "config": dataclasses.asdict(model.cfg)}
+    if training_config := getattr(model, "_training_config", None):
+        meta["training_config"] = training_config
     (out / "openpi_mac_config.json").write_text(json.dumps(meta, indent=2))
     (out / "NOTICE").write_text(
         "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms\n"
