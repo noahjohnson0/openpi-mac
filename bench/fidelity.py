@@ -119,6 +119,7 @@ def main():
     ap.add_argument("--name", default="baseline")
     ap.add_argument("--out", type=Path, help="diagnostic JSONL destination (default: beside the reference arrays)")
     add_mlx_args(ap)
+    ap.add_argument("--checkpoint", type=Path, help="checkpoint for the MLX candidate")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     if args.mode == "dump-torch":

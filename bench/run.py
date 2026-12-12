@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import dataclasses
+import hashlib
 from pathlib import Path
 import statistics
 import sys
@@ -33,6 +34,7 @@ MLX_CKPT = DATA_HOME / "pi05_base_mlx_bf16"
 def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     """MLX policy from CLI args; shared by the benchmark and bench/fidelity.py."""
     from openpi_mac.mlx_pi.convert import load_pretrained
+
     src = getattr(args, "checkpoint", None) or (MLX_CKPT if args.dtype == "bfloat16" else CHECKPOINT_DIR)
     model = load_pretrained(src, dtype=args.dtype, action_horizon=action_horizon)
     return policy_from_options(model, args, discrete_state_input)
@@ -47,9 +49,38 @@ def time_mlx_policy(args, pol):
     import mlx.core as mx
 
     images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
-    discrete = pol.model.cfg.pi05 if pol.cfg.discrete_state_input is None else pol.cfg.discrete_state_input
-    _, mask = pol.tok.tokenize(PROMPT, state if discrete else None)
+    tokens, key_mask, length, st = pol._prepare_prompt(len(images), PROMPT, state)
+    image_tokens = len(images) * pol.model.cfg.vision.num_patches
+    prefix_tokens = image_tokens + tokens.shape[-1] if key_mask is None else int(mx.sum(key_mask).item())
     splits: dict[str, list[float]] = {}
+
+    if args.boundary == "prepared":
+        from openpi_mac.mlx_pi.runtime import to_model_pixels
+        import numpy as np
+
+        pixels = np.stack([to_model_pixels(image) for image in images.values()])
+        lang = np.array(pol._embed_language(tokens).astype(mx.float32))
+        state_host = np.array(st)
+        prefill = mx.compile(pol._prefill_embedded) if pol.cfg.compile else pol._prefill_embedded
+
+        def prepared():
+            t0 = time.perf_counter()
+            args = mx.array(pixels), mx.array(lang, dtype=pol.model.dtype), key_mask
+            kv = prefill(*args)
+            overlap = pol.cfg.evaluation == "overlap"
+            if overlap:
+                mx.async_eval(kv)
+                actions = pol._denoise(kv, key_mask, length, mx.array(state_host), mx.array(noise))
+            mx.eval(kv)
+            t1 = time.perf_counter()
+            if not overlap:
+                actions = pol._denoise(kv, key_mask, length, mx.array(state_host), mx.array(noise))
+            mx.eval(actions)
+            t2 = time.perf_counter()
+            pol.last_timing = {"prefill_ms": (t1 - t0) * 1e3, "denoise_ms": (t2 - t1) * 1e3}
+            return np.array(actions[0])
+
+        np.testing.assert_array_equal(prepared(), pol(images, PROMPT, state, noise))
 
     pending = None
     submitted = 0.0
@@ -66,6 +97,8 @@ def time_mlx_policy(args, pol):
             pending = pol.submit_vision(images)
             pol(current, PROMPT, state, noise)
             latencies.append((time.perf_counter() - started) * 1e3)
+        elif args.boundary == "prepared":
+            prepared()
         else:
             pol(images, PROMPT, state, noise)
         for k, value in pol.last_timing.items():
@@ -82,18 +115,26 @@ def time_mlx_policy(args, pol):
 
     for k, v in splits.items():
         res[k.replace("_ms", "_median_ms")] = round(statistics.median(v[timed]), 2)
-    res.update(prompt_tokens=int(mask.sum()), boundary="CPU uint8 RGB, text, normalized state and noise to raw CPU actions")
+    res["boundary_details"] = (
+        "Prepared CPU pixels, language embeddings, state and noise to raw CPU actions"
+        if args.boundary == "prepared" else "CPU uint8 RGB, text, normalized state and noise to raw CPU actions"
+    )
     res["peak_mem_gb"] = round(mx.get_peak_memory() / 1e9, 2)
     res["active_mem_gb"] = round(mx.get_active_memory() / 1e9, 2)
     res.update(
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
          "quant": args.quant, "kn": args.kn,
          "compile": not args.no_compile, "token_bucket": args.bucket,
-         "horizon": pol.model.cfg.action_horizon, **dataclasses.asdict(pol.cfg)}
+         "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary,
+         "seed": args.seed, "prompt_tokens": prefix_tokens - image_tokens, "prefix_tokens": prefix_tokens,
+         "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "action_dim": pol.model.cfg.action_dim,
+         **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
     ) + (f"_kn{args.kn.replace('+', '')}" if args.kn else "")
+    if args.prefill_calibration:
+        res["calibration_sha256"] = hashlib.sha256(Path(args.prefill_calibration).read_bytes()).hexdigest()
     if args.vision == "ane":
         name += f"_ane{args.ane_cameras or 'all'}" + ("_pipeline" if args.pipeline else "")
         res.update({"vision": "ane", "ane_cameras": args.ane_cameras, "ane_model": str(args.ane_model),
@@ -161,6 +202,7 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--idle-before", type=float, default=0, help="seconds to stay idle first (cold run)")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--boundary", choices=["end-to-end", "prepared"], default="end-to-end")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--attempt", type=int, default=1)
@@ -169,6 +211,8 @@ def main():
     args = ap.parse_args()
     if args.horizon is not None and args.horizon < 1:
         ap.error("--horizon must be positive")
+    if args.boundary == "prepared" and (args.target != "mlx" or args.vision != "mlx" or args.ane_gemma):
+        ap.error("prepared boundary requires MLX-only inference")
     if args.steps < 1 or args.warmup < 0 or args.iters < 1:
         ap.error("steps and timed calls must be positive, and warmups nonnegative")
     if args.pipeline and (args.target != "mlx" or args.vision != "ane"):

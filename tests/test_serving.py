@@ -209,6 +209,42 @@ def test_inference_options_match_plain_policy(pi05, opts):
         out = variant(images, "x", state, noise)
         np.testing.assert_allclose(out, ref, rtol=1e-4, atol=1e-5)
 
+
+def test_calibrated_int8_policy_matches_dummy_bf16(tmp_path):
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
+    from openpi_mac.mlx_pi.prefill_quant import observe_prefill
+    from openpi_mac.sample import fixed_inputs
+
+    if not has_tensor_units():
+        pytest.skip("requires Metal tensor units")
+    mx.random.seed(12)
+    model = Pi0(dummy_config(dtype="bfloat16"))
+    images, state, noise = fixed_inputs(seed=2, cams=2, action_horizon=model.cfg.action_horizon)
+    opts = PolicyConfig(num_steps=3, token_bucket=0)
+    expected = Policy(model, _Tok(), opts)(images, "test", state, noise)
+
+    calibration = tmp_path / "maxima.safetensors"
+    with observe_prefill(model) as observers:
+        observer = Policy(model, _Tok(), dataclasses.replace(opts, compile=False))
+        pixels, tokens, mask, _, _ = observer.prepare(images, "test", state)
+        mx.eval(observer._prefill(pixels, tokens, mask))
+        mx.save_safetensors(str(calibration), {path: site.maximum for path, site in observers.items()})
+
+    policy = Policy(model, _Tok(), dataclasses.replace(
+        opts, prefill_quant="metal-int8", prefill_calibration=str(calibration),
+    ))
+    vision = policy.model.vision
+    assert vision.layers[0].self_attn.q_proj.weight.dtype == mx.bfloat16
+    assert vision.layers[0].mlp.fc2.weight.dtype == mx.bfloat16
+    assert vision.projector.weight.dtype == mx.bfloat16
+    assert policy.model.vlm.layers[0].self_attn.q_proj.inverse is not None
+    assert policy.model.vlm.layers[0].mlp.down_proj.weight_kn.dtype == mx.bfloat16
+    assert policy.model.expert.layers[0].self_attn.q_proj.weight.dtype == mx.bfloat16
+    error = metrics(policy(images, "test", state, noise), expected)
+    assert error["rel_rms"] < 0.03 and error["cos"] > 0.999, error
+
+
 def test_upstream_image_transforms(monkeypatch):
     monkeypatch.syspath_prepend(str(OPENPI / "packages/openpi-client/src"))
     from openpi_client import image_tools
@@ -395,6 +431,36 @@ def test_mlx_flags_round_trip():
     chosen = parser.parse_args(flags.split())
     assert parser.parse_args(inference_arguments(chosen)) == chosen
     assert not chosen.siglip_gelu_fp32 and parser.parse_args([]).siglip_gelu_fp32
+
+    int8 = parser.parse_args("--tuned --expert-attention split-kv --prefill-quant metal-int8 "
+                             "--prefill-calibration calibration.safetensors --smooth-alpha 0.6".split())
+    assert parser.parse_args(inference_arguments(int8)) == int8
+
+
+@pytest.mark.parametrize("boundary", ["end-to-end", "prepared"])
+def test_mlx_benchmark_records_prompt_geometry(monkeypatch, boundary):
+    import argparse
+
+    monkeypatch.syspath_prepend(str(OPENPI.parents[1] / "bench"))
+    from run import add_mlx_args, time_mlx_policy
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    args = parser.parse_args(["--dtype", "float32", "--steps", "1"])
+    args.cams, args.seed, args.warmup, args.iters = 2, 0, 0, 1
+    args.pipeline, args.boundary = False, boundary
+    model = Pi0(dummy_config(dtype="float32"))
+    config = PolicyConfig(num_steps=1, token_bucket=8, discrete_state_input=False)
+    policy = Policy(model, _Tok(), config)
+    try:
+        _, result = time_mlx_policy(args, policy)
+    finally:
+        policy.close()
+    image_tokens = 2 * model.cfg.vision.num_patches
+    assert result["boundary"] == boundary
+    assert result["prompt_tokens"] == 5
+    assert result["prefix_tokens"] == image_tokens + 5
+    assert result["stored_prefix_tokens"] == image_tokens + 8
 
 
 @pytest.mark.skipif(mx.default_device() != mx.gpu, reason="requires Metal kernel dispatch")

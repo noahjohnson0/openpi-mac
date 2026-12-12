@@ -7,7 +7,16 @@
 | [mlx_m5_max_experiments.jsonl](mlx_m5_max_experiments.jsonl) | Exploratory single-option sweeps and subsequent combinations, including unsuccessful options, the interrupted first sweep and rejected rounds. |
 | [bench.jsonl](bench.jsonl) | Two earlier contended plain measurements with identifiable code. They are excluded from latency estimates. |
 | [upstream_fixture.jsonl](upstream_fixture.jsonl) | Direct CPU action-error measurement on a deterministic small model versus the pinned upstream PyTorch implementation. |
+| [bf16_headline.jsonl](bf16_headline.jsonl) | Additional three-shape MLX bf16 control sweep, including rejected attempts. |
 | [flashrt_bf16.jsonl](flashrt_bf16.jsonl) | Original two-camera BF16 Metal comparison at horizons 10 and 50. The benchmark code maps from `a64aa94` to standalone `0f84159`. |
+| [flashrt_int8_matched.jsonl](flashrt_int8_matched.jsonl) | Single official sweep interleaving corrected MLX INT8, tuned MLX bf16, and FlashRT BF16 and INT8 at all three shapes. Includes action errors and rejected timing attempts. |
+| [flashrt_compare.jsonl](flashrt_compare.jsonl) | Matched BF16 and INT8 FlashRT comparisons using shared inputs, both timing boundaries and raw-action error. |
+| [libero_int8.jsonl](libero_int8.jsonl) | Corrected grouped INT8 LIBERO-10 run with totals, task rates and full inference options. |
+| [mlx_int8_accuracy.jsonl](mlx_int8_accuracy.jsonl) | Raw-action accuracy for fixed fixtures and separate held-out and reserved observation sets, including per-sample errors for retained configurations. |
+| [mlx_int8_bisect.jsonl](mlx_int8_bisect.jsonl) | Layer, projection and calibration ablations used to isolate the all-projection W8A8 accuracy failure. |
+| [mlx_int8_corrected.jsonl](mlx_int8_corrected.jsonl) | Interleaved timing of corrected INT8 and tuned bf16 across three shapes and both timing boundaries. Includes contended attempts and Spotlight state. |
+| [mlx_int8.jsonl](mlx_int8.jsonl) | Initial W8A8, MLX-version, kernel and runtime ablations, including rejected configurations. |
+| [mlx_int8_profile.jsonl](mlx_int8_profile.jsonl) | Operator microbenchmarks for the initial INT8 study. The header contains the source revision for the following rows. |
 
 The latency experiments used the 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The historical run methods specify macOS 27.2, Python 3.12.13, MLX 0.32.4, NumPy 2.5.4, a fixed seed of zero and the converted bf16 base checkpoint. The historical harness recorded power and contention snapshots. Its original labels are preserved, including its treatment of unavailable power readings. The source checkout identifies the checkpoint by name. The historical runs did not calculate a weight digest. The new driver hashes the weights. Process identifiers and names were removed from all recovered snapshots. [Original method and workloads](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md) · [Current timing and accuracy commands](../docs/PERF.md#reproduction)
 
@@ -27,3 +36,5 @@ The rollout client used upstream’s LIBERO entry point through the macOS render
 ## Excluded historical data
 
 The former MPS sweep lacks a source revision and one action file was overwritten by a different camera configuration. The CUDA runs lack a source revision. Several older MLX and fidelity runs used a dirty tree or cite an unresolvable revision. A separate bf16 fidelity summary has a sample count and metrics but lacks the executing commit and run telemetry. Those data are retained in Git history at `1a9f936:results/` and excluded from the active evidence set. The surviving historical action arrays there are lossless NumPy conversions. The earlier clean revision corresponding to former `90a67c8` is `711b63b`; that mapping cannot reconstruct the uncommitted changes.
+
+Published revision `e1e7206` has the same executable files used for the corrected timing sweep. The rollout command archived at that revision uses portable paths.

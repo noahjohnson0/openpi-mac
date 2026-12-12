@@ -16,11 +16,14 @@ from PIL import Image
 
 from openpi_mac.mlx_pi.config import GEMMA_2B
 from openpi_mac.mlx_pi.config import SiglipConfig
+from openpi_mac.mlx_pi.gemma import AttentionLayout
 from openpi_mac.mlx_pi.model import Pi0
 from openpi_mac.mlx_pi.model import Prefix
 from openpi_mac.mlx_pi.model import PrefixCache
 from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
+from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
+from openpi_mac.mlx_pi.prefill_quant import quantize_prefill
 from openpi_mac.tokenizer import PaligemmaTokenizer
 
 
@@ -144,7 +147,10 @@ class PolicyConfig:
     # openpi's pi05_libero is trained with discrete_state_input=False: prompt only, state unused.
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
-    expert_attention: Literal["plain", "packed"] = "plain"
+    expert_attention: AttentionLayout = "plain"
+    prefill_quant: PrefillQuant | None = None
+    prefill_calibration: str | None = None
+    smooth_alpha: float = 0.5
     siglip_pad_heads: bool = False
     # SigLIP GELU in float32 (as PyTorch computes it). False = bf16 GELU, used for the published LIBERO run.
     siglip_gelu_fp32: bool = True
@@ -171,6 +177,16 @@ class Policy:
         self.model = model
         self.cfg = cfg or PolicyConfig()
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
+        if self.cfg.prefill_calibration is not None and self.cfg.prefill_quant is None:
+            raise ValueError("prefill_calibration requires prefill_quant")
+        if self.cfg.prefill_quant is not None:
+            if self.cfg.ane_model is not None or self.cfg.ane_gemma is not None:
+                raise ValueError("prefill quantization requires MLX vision and Gemma")
+            quantize_prefill(
+                model, self.cfg.prefill_calibration, self.cfg.smooth_alpha,
+                grouped_down=self.cfg.prefill_quant == "metal-int8" and model.cfg.action_horizon == 10,
+            )
+            kn_layout(model, parts=("vlm",))  # The remaining BF16 linears.
         self._ane = None
         self._gemma = None
         self._reported_fallback = False
@@ -251,7 +267,7 @@ class Policy:
         for i in range(self.cfg.num_steps):
             velocity = m.velocity(
                 cache, state, x_t, self._temb[i], self._mods[i],
-                pack_queries=self.cfg.expert_attention == "packed", fused_residual=self.cfg.fused_expert_residual,
+                attention_layout=self.cfg.expert_attention, fused_residual=self.cfg.fused_expert_residual,
             )
             x_t = x_t + dt * velocity
         return x_t

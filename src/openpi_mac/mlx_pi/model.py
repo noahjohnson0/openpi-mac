@@ -17,6 +17,7 @@ import numpy as np
 
 from openpi_mac.mlx_pi.config import Pi0Config
 from openpi_mac.mlx_pi.gemma import KV
+from openpi_mac.mlx_pi.gemma import AttentionLayout
 from openpi_mac.mlx_pi.gemma import GemmaStack
 from openpi_mac.mlx_pi.siglip import SiglipVision
 
@@ -183,7 +184,7 @@ class Pi0(nn.Module):
 
     def velocity(
         self, cache: PrefixCache, state: mx.array, x_t: mx.array, time_emb: mx.array, mods: list | None = None,
-        *, pack_queries: bool = False, fused_residual: bool = False,
+        *, pack_queries: bool = False, fused_residual: bool = False, attention_layout: AttentionLayout = "plain",
     ) -> mx.array:
         if mods is not None:
             embs = self.action_in_proj(x_t.astype(mx.float32)).astype(self.dtype)
@@ -194,7 +195,7 @@ class Pi0(nn.Module):
         positions = cache.length if cache.contiguous else cache.length[:, None] + mx.arange(s)[None, :]
         mask = self._suffix_mask(cache, b, s)
         out = self.expert.decode(embs, positions, mask, cache.kv, cond, mods,
-                                 pack_queries=pack_queries, fused_residual=fused_residual)
+                                 attention_layout="packed" if pack_queries else attention_layout, fused_residual=fused_residual)
         out = out[:, -self.cfg.action_horizon :].astype(mx.float32)
         return self.action_out_proj(out)
 

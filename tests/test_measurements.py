@@ -13,8 +13,14 @@ def records(name):
 
 
 def test_recorded_revisions_exist():
-    revisions = {record["env"]["git_commit"] for path in (ROOT / "results").glob("*.jsonl")
-                 for record in records(path.name)}
+    revisions = set()
+    for path in (ROOT / "results").glob("*.jsonl"):
+        rows = records(path.name)
+        if path.name == "mlx_int8_profile.jsonl":
+            header, *samples = rows
+            assert "start" in header and all("env" not in row for row in samples)
+            rows = [header]
+        revisions.update(record["env"]["git_commit"] for record in rows)
     for revision in revisions:
         subprocess.run(["git", "cat-file", "-e", f"{revision}^{{commit}}"], cwd=ROOT, check=True)
 
@@ -54,3 +60,58 @@ def test_plain_latency_table():
         times = [r["median_ms"] for r in group]
         tokens, = {r["prompt_tokens"] for r in group}
         assert f"| {cams} | {horizon} | {tokens} | {statistics.median(times):.2f} ({min(times):.2f}–{max(times):.2f}) |" in perf
+
+
+def test_readme_int8_claims(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    from libero_eval import wilson95
+
+    readme = (ROOT / "README.md").read_text()
+    runs = records("mlx_int8_corrected.jsonl")
+    for tag in ("bf16", "int8"):
+        group = [r["result"] for r in runs
+                 if r["label"] == "official" and r["name"].endswith(f"_ab-{tag}")
+                 and (r["result"]["cams"], r["result"]["horizon"], r["result"]["boundary"]) == (2, 10, "end-to-end")]
+        assert len(group) == 3
+        assert all((r["warmup"], r["iters"], r["steps"]) == (5, 30, 10) for r in group)
+        assert f'{statistics.median(r["median_ms"] for r in group):.2f} ms' in readme
+    run, = [row for row in records("libero_int8.jsonl") if row["env"]["git_commit"] == "31e5462"]
+    rollout = run["result"]
+    successes = round(rollout["success_rate"] * rollout["episodes"])
+    trials = run["protocol"]["trials_per_task"]
+    assert rollout["episodes"] == len(rollout["tasks"]) * trials
+    assert successes == rollout["successes"] == sum(t["successes"] for t in rollout["tasks"])
+    assert all(t["episodes"] == trials and t["prompt_tokens"] > 0 for t in rollout["tasks"])
+    assert f'{successes} of {rollout["episodes"]}' in readme
+    lo, hi = wilson95(successes, rollout["episodes"])
+    assert f"{100 * lo:.2f}–{100 * hi:.2f}%" in readme
+
+
+def test_matched_flashrt_and_corrected_int8_controls():
+    perf = (ROOT / "docs/PERF.md").read_text()
+    runs = [r for r in records("flashrt_int8_matched.jsonl") if r["label"] == "official"]
+    assert {r["env"]["mlx"] for r in runs} == {"0.32.5"}
+    assert len({r["env"]["git_commit"] for r in runs}) == 1
+    assert len(runs) == 72
+    variants = {"mlx-bf16": "Tuned MLX BF16", "mlx-int8": "Corrected MLX INT8",
+                "flashrt-bf16": "FlashRT BF16", "flashrt-int8": "FlashRT INT8"}
+    for cams, horizon in ((2, 10), (2, 50), (3, 50)):
+        shape = [r["result"] for r in runs if (r["result"]["cams"], r["result"]["horizon"]) == (cams, horizon)]
+        assert len({r["fp32_reference_sha256"] for r in shape}) == 1
+        assert len({r["checkpoint"]["sha256"] for r in shape}) == 1
+        assert all((r["steps"], r["warmup"], r["iters"], r["input_seed"], r["noise_seed"]) == (10, 5, 30, 0, 0)
+                   for r in shape)
+        for variant, label in variants.items():
+            cells = []
+            for boundary in ("end-to-end", "prepared"):
+                matches = [r for r in shape if r["backend"] == variant and r["boundary"] == boundary]
+                assert len(matches) == 3 and {r["round"] for r in matches} == {1, 2, 3}
+                times = [r["median_ms"] for r in matches]
+                p90 = statistics.median(r["p90_ms"] for r in matches)
+                cells.append(f"{statistics.median(times):.2f} ({min(times):.2f}–{max(times):.2f}), {p90:.2f}")
+                for r in matches:
+                    assert r["accuracy"]["fp32"]["rel_rms"] >= 0
+                    if variant == "mlx-int8":
+                        assert r["mlx_policy"]["expert_attention"] == ("split-kv" if horizon == 10 else "packed")
+                        assert r["mlx_policy"]["prefill_quant"] == ("metal-int8" if horizon == 10 else "metal-int8-selective")
+            assert f"| {cams} | {horizon} | {label} | {' | '.join(cells)} |" in perf

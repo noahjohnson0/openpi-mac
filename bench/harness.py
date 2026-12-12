@@ -149,8 +149,10 @@ def environment() -> dict:
         else round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30),
         "os": platform.mac_ver()[0] if MAC else platform.platform(),
         "python": platform.python_version(),
-        "mlx_env": {k: os.environ[k] for k in ("MLX_ENABLE_TF32", "MLX_METAL_GPU_ARCH", "MLX_SDPA_PAD_HEAD_DIM")
-                    if k in os.environ},
+        "mlx_env": {k: os.environ[k] for k in (
+            "MLX_ENABLE_TF32", "MLX_METAL_GPU_ARCH", "MLX_SDPA_PAD_HEAD_DIM",
+            "MLX_ENABLE_INT8_QMM", "MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
+        ) if k in os.environ},
     }
     if MAC:
         displays = _sh("system_profiler SPDisplaysDataType -json")
@@ -161,7 +163,16 @@ def environment() -> dict:
             env["gpu_cores"] = int(card["sppci_cores"])
         except (KeyError, ValueError, StopIteration, TypeError):
             env["gpu_cores"] = None
-    for package in ("mlx", "torch", "transformers", "coremltools", "numpy", "pillow", "sentencepiece"):
+        services = _sh(f"launchctl print-disabled gui/{os.getuid()}")
+        knowledge = re.search(r'"com\.apple\.spotlightknowledged"\s*=>\s*(enabled|disabled)', services)
+        indexing = re.search(r"Indexing (enabled|disabled)", _sh("mdutil -s /"))
+        env["spotlight"] = {
+            "indexing": indexing[1] if indexing else None,
+            "knowledge_service": knowledge[1] if knowledge else None,
+        }
+    if note := os.environ.get("OPENPI_MAC_BENCH_HOST_NOTE"):
+        env["host_note"] = note
+    for package in ("mlx", "torch", "transformers", "coremltools", "numpy", "pillow", "sentencepiece", "pyarrow"):
         try:
             env[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -236,8 +247,8 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
     out = out or RESULTS / "bench.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "a") as f:
-        f.write(redact(json.dumps(rec)) + "\n")
-    print(json.dumps({"name": name, "label": rec["label"], **result}))
+        f.write(redact(json.dumps(rec, default=str)) + "\n")
+    print(json.dumps({"name": name, "label": rec["label"], **result}, default=str))
     if rec["label"] == "contended":
         print("  contended:", "; ".join(reasons))
     return rec

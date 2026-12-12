@@ -115,6 +115,21 @@ def test_bf16_inference_options_match_plain_policy(bf16_policy_case, opts):
     assert error["rel_rms"] < 0.022 and error["cos"] > 0.9997, error
 
 
+def test_split_kv_expert_matches_plain_at_libero_horizon():
+    from openpi_mac.mlx_pi.convert import load_pretrained
+    from openpi_mac.mlx_pi.parity import metrics
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.mlx_pi.runtime import PolicyConfig
+    from openpi_mac.sample import PROMPT, fixed_inputs
+
+    model = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16", action_horizon=10)
+    images, state, noise = fixed_inputs(cams=2, action_horizon=10)
+    plain = Policy(model, cfg=PolicyConfig(token_bucket=0, discrete_state_input=False))
+    split = Policy(model, cfg=PolicyConfig(token_bucket=0, discrete_state_input=False, expert_attention="split-kv"))
+    error = metrics(split(images, PROMPT, state, noise), plain(images, PROMPT, state, noise))
+    assert error["rel_rms"] < 0.022 and error["cos"] > 0.9997, error
+
+
 @pytest.mark.skipif(not TRAJ_BF16.exists(), reason="needs scripts/dump_trajectory.py output")
 @pytest.mark.parametrize("full", [False, True], ids=["core", "full"])
 def test_tuned_bf16_policy_error_vs_fp32(fp32_trajectories, full):

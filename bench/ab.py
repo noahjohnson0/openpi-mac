@@ -23,11 +23,11 @@ from openpi_mac.config import DATA_HOME
 LOCK = DATA_HOME / "gpu.lock"
 
 
-def run(cmd: list[str], *, lock_held: bool) -> str:
-    full = [sys.executable, *cmd]
+def run(cmd: list[str], *, lock_held: bool, python: str, env: dict[str, str]) -> str:
+    full = [python, *cmd]
     if not lock_held:
         full = ["flock", str(LOCK), *full]
-    p = subprocess.run(full, check=False, capture_output=True, text=True, env=os.environ)
+    p = subprocess.run(full, check=False, capture_output=True, text=True, env=os.environ | env)
     if p.returncode:
         raise RuntimeError(f"{' '.join(cmd)} failed:\n{p.stderr[-2000:]}")
     return p.stdout
@@ -42,6 +42,8 @@ def main():
     ap.add_argument("--lock-held", action="store_true", help="use only when the driver itself is running under flock")
     ap.add_argument("--idle-before", type=float, default=3, help="seconds before each official run's system snapshot")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--case-python", action="append", default=[], metavar="NAME=PYTHON")
+    ap.add_argument("--case-env", action="append", default=[], metavar="NAME=KEY=VALUE")
     ap.add_argument("configs", nargs="+", metavar="NAME=FLAGS")
     args = ap.parse_args()
     configs = []
@@ -50,6 +52,20 @@ def main():
         if not sep or not name or any(name == n for n, _ in configs):
             ap.error(f"expected a unique NAME=FLAGS, got {config!r}")
         configs.append((name, shlex.split(flags)))
+    cases = dict(configs)
+    pythons = dict.fromkeys(cases, sys.executable)
+    environments: dict[str, dict[str, str]] = {name: {} for name in cases}
+    for entry in args.case_python:
+        name, sep, value = entry.partition("=")
+        if not sep or not value or name not in cases:
+            ap.error(f"expected NAME=PYTHON for a configured case, got {entry!r}")
+        pythons[name] = value
+    for entry in args.case_env:
+        name, sep, assignment = entry.partition("=")
+        key, eq, value = assignment.partition("=")
+        if not sep or not eq or not key or name not in cases:
+            ap.error(f"expected NAME=KEY=VALUE for a configured case, got {entry!r}")
+        environments[name][key] = value
     if args.rounds < 1:
         ap.error("--rounds must be positive")
     common = ["--out", str(args.out)] if args.out else []
@@ -65,7 +81,8 @@ def main():
             name, flags = pending.pop(0)
             attempts[name] += 1
             out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}",
-                       "--round", str(r + 1), "--attempt", str(attempts[name])], lock_held=args.lock_held)
+                       "--round", str(r + 1), "--attempt", str(attempts[name])],
+                      lock_held=args.lock_held, python=pythons[name], env=environments[name])
             rec = next(json.loads(line) for line in out.splitlines() if line.startswith("{"))
             print(f"[round {r + 1}] {name:22s} {rec['median_ms']:6.2f} ms  ({rec['label']})", flush=True)
             if args.official and rec["label"] != "official":
@@ -79,7 +96,8 @@ def main():
     fidelity = {}
     if not args.no_fidelity:
         for name, flags in configs:
-            out = run([str(HERE / "fidelity.py"), "check", "--name", name, *flags], lock_held=args.lock_held)
+            out = run([str(HERE / "fidelity.py"), "check", "--name", name, *flags],
+                      lock_held=args.lock_held, python=pythons[name], env=environments[name])
             fidelity[name] = json.loads(out[out.index("{"):])
     print(f"\n{'config':22s} {'median':>7s} {'range':>17s} {'p90':>7s} {'prefill':>8s} {'denoise':>8s}  "
           f"{'cos_min/base':>12s} {'maxabs/base':>11s} {'cos_min/fp32':>12s} {'maxabs/fp32':>11s}")

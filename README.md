@@ -18,7 +18,9 @@ https://github.com/user-attachments/assets/be23d540-ef22-438c-aa0a-10612fbc27d5
 
 The video uses openpi’s LIBERO entry point through the macOS offscreen renderer. DROID has a weight-free observation and action-shape test. [Wrapper](scripts/libero_main_mac.py) · [Serving tests](tests/test_serving.py)
 
-The M5 Max latency study used the base checkpoint and synthetic observations. Its tuned configuration still needs a matched fp32 action-error measurement and a closed-loop LIBERO evaluation on the fine-tuned checkpoint. The experimental options, timing boundaries and negative results are documented alongside the records. [Performance study](docs/PERF.md) · [All final timing attempts](results/mlx_m5_max.jsonl)
+**The opt-in Gemma INT8 configuration completed 460 of 500 LIBERO-10 episodes (92.0%, 95% Wilson interval 89.29–94.07%).** At the same two-camera, horizon-10 shape on synthetic `pi05_base` inputs, the median was **66.92 ms end to end** across three official runs on the same Mac Studio, compared with **79.80 ms** for tuned MLX bf16 in the interleaved sweep. The fixed input had **1.96% relative RMS action error** against fp32. On 33 reserved observations using the `pi05_libero` checkpoint, aggregate error was **0.51%**. [Rollout record](results/libero_int8.jsonl) · [Timing records](results/mlx_int8_corrected.jsonl) · [Action-error records](results/mlx_int8_accuracy.jsonl)
+
+The full study covers the calibrated INT8 serving options, both timing boundaries, same-machine FlashRT results and the historical MLX bf16 experiments. [INT8 investigation](docs/PERF.md#int8-fidelity-investigation) · [Performance study](docs/PERF.md) · [Measurement index](results/README.md)
 
 ## Run it
 

@@ -17,9 +17,13 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 import time
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from openpi_mac.mlx_pi.gemma import AttentionLayout
+    from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
 
 from openpi_mac.serving.norm import NormStats
 from openpi_mac.serving.norm import load_norm_stats
@@ -147,7 +151,10 @@ def find_norm_stats(path: Path, asset_id: str) -> Path:
 
 def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Path | None = None, *,
                        num_steps: int = 10, dtype: str = "bfloat16", seed: int | None = None,
-                       quant: str | None = None, options=None) -> ServedPolicy:
+                       quant: str | None = None, prefill_quant: PrefillQuant | None = None,
+                       prefill_calibration: str | None = None, smooth_alpha: float = 0.5,
+                       tuned: bool = False, expert_attention: AttentionLayout | None = None,
+                       options=None) -> ServedPolicy:
     """checkpoint: MLX-converted dir (or PyTorch safetensors). norm_stats: a norm_stats.json or the
     openpi checkpoint dir (then assets/<asset_id>/norm_stats.json is used)."""
     from openpi_mac.mlx_pi.convert import load_pretrained
@@ -159,6 +166,8 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
         add_mlx_args(parser)
         options = parser.parse_args([])
         options.dtype, options.steps, options.quant = dtype, num_steps, quant
+        options.prefill_quant, options.prefill_calibration = prefill_quant, prefill_calibration
+        options.smooth_alpha, options.tuned, options.expert_attention = smooth_alpha, tuned, expert_attention
     cfg = CONFIGS[config]
     ckpt = Path(checkpoint).expanduser()
     stats = load_norm_stats(find_norm_stats(Path(norm_stats or ckpt).expanduser(), cfg.asset_id))

@@ -1,0 +1,13 @@
+{"env": {"git_commit": "1d436df", "git_dirty": false, "machine": "Apple M5 Max", "gpu": null, "mem_gb": 128, "os": "27.2", "python": "3.12.13", "mlx_env": {}, "mlx": "0.32.5", "torch": "2.14.1", "transformers": "4.53.2"}, "start": {"time": "2026-12-11T17:23:10", "top_cpu_pct": [1.2, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.1, 0.1], "other_cpu_pct": 4.4, "gpu_util_pct": 1, "memory_pressure": "System-wide memory free percentage: 94%", "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded", "power": "Now drawing from 'AC Power'", "low_power_mode": false, "contended": false, "contention_reasons": []}}
+{"probe": "vision", "iters": 30, "warmup": 5, "median_ms": 15.4, "p90_ms": 15.44, "p99_ms": 15.51, "min_ms": 15.36, "max_ms": 15.51, "mean_ms": 15.41}
+{"probe": "vlm", "iters": 30, "warmup": 5, "median_ms": 45.22, "p90_ms": 45.32, "p99_ms": 45.36, "min_ms": 45.02, "max_ms": 45.36, "mean_ms": 45.21}
+{"probe": "vision_sdpa", "iters": 30, "warmup": 5, "median_ms": 0.2, "p90_ms": 0.22, "p99_ms": 0.27, "min_ms": 0.18, "max_ms": 0.27, "mean_ms": 0.2}
+{"probe": "vision_sdpa_padded", "iters": 30, "warmup": 5, "median_ms": 0.2, "p90_ms": 0.2, "p99_ms": 0.26, "min_ms": 0.17, "max_ms": 0.26, "mean_ms": 0.2}
+{"probe": "vlm_rmsnorm", "iters": 30, "warmup": 5, "median_ms": 0.64, "p90_ms": 0.68, "p99_ms": 0.76, "min_ms": 0.62, "max_ms": 0.76, "mean_ms": 0.66}
+{"probe": "vlm_sdpa", "iters": 30, "warmup": 5, "median_ms": 0.28, "p90_ms": 0.31, "p99_ms": 0.33, "min_ms": 0.27, "max_ms": 0.33, "mean_ms": 0.29}
+{"probe": "vlm_sdpa_fused", "iters": 30, "warmup": 5, "median_ms": 0.29, "p90_ms": 0.3, "p99_ms": 0.32, "min_ms": 0.27, "max_ms": 0.32, "mean_ms": 0.29}
+{"probe": "expert_concat_sdpa", "iters": 30, "warmup": 5, "median_ms": 0.39, "p90_ms": 0.47, "p99_ms": 0.48, "min_ms": 0.33, "max_ms": 0.48, "mean_ms": 0.4}
+{"probe": "expert_concat", "iters": 30, "warmup": 5, "median_ms": 0.14, "p90_ms": 0.17, "p99_ms": 0.19, "min_ms": 0.13, "max_ms": 0.19, "mean_ms": 0.15}
+{"probe": "expert_adarms", "iters": 30, "warmup": 5, "median_ms": 0.19, "p90_ms": 0.22, "p99_ms": 0.27, "min_ms": 0.17, "max_ms": 0.27, "mean_ms": 0.19}
+{"probe": "expert_gate_gemm", "iters": 30, "warmup": 5, "median_ms": 0.83, "p90_ms": 0.89, "p99_ms": 0.93, "min_ms": 0.73, "max_ms": 0.93, "mean_ms": 0.83}
+{"probe": "expert_gate_gemm_kn", "iters": 30, "warmup": 5, "median_ms": 0.56, "p90_ms": 0.67, "p99_ms": 0.73, "min_ms": 0.52, "max_ms": 0.73, "mean_ms": 0.58}
