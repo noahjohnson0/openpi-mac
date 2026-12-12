@@ -1291,6 +1291,7 @@ Wide GEMV and split-K TensorOps increased horizon-50 latency.
 
 
 
+
 ### Closed-loop qualification
 
 Each row uses 500 LIBERO-10 episodes, with 50 trials per task and a fresh
@@ -1309,6 +1310,7 @@ PyTorch 1.11.0, NumPy 1.22.4, Numba 0.58.1 and openpi-client 0.1.0.
 | 5 flow steps | 459/500 | 91.8% | 89.06–93.90% | Overlaps control | `f6f1ae8` |
 | 2 flow steps | 457/500 | 91.4% | 88.62–93.55% | Overlaps control | `f6f1ae8` |
 | 1 flow step | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
+| 75% image tokens | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
 
 Per-task outcomes still vary. The two-moka-pot task completed 35/50, 28/50, 28/50 and 30/50 episodes at 10, 5, 2 and 1 steps, respectively.
 
