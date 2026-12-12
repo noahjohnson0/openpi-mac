@@ -1306,6 +1306,16 @@ for study in prune down expert gates; do
 done
 ```
 
+The closed-loop follow-up uses the merged 473/500 result as the ten-step
+control. After the step gates, it checks 75% retention and oMLX independently.
+MXFP8 weights are the fallback expert configuration if oMLX falls outside the
+acceptance interval. It interleaves the control and the qualifying settings,
+then evaluates the combined policy when at least two settings qualify.
+
+```bash
+bash bench/speed_next_followup.sh .scratch/speed-next results/libero_int8.jsonl
+```
+
 Use the individual timing and action-error records to choose the settings
 for the combined candidate. Run `bash bench/speed_next.sh candidate
 .scratch/speed-next-combined` with those inference flags appended. It
