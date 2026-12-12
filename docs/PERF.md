@@ -863,7 +863,7 @@ PR #253 adds bounded prompt-length replay using mutable extents and compact KV a
 RoPE positions. Reusing the recorded plan across lengths is relevant for serving
 inputs with variable prompts. The same PR reported 104.503 ms prepared p50 with its
 exact-length INT8 SmoothQuant configuration on M5 Pro, alongside 141.535 ms for BF16
-at the same shape. The Studio comparison below uses the merged BF16 build at
+at the same shape. The Mac Studio comparison below uses the merged BF16 build at
 `b774cc11` and exact-length replay with `dynamic_prompt=False`. [FlashRT PR #253](https://github.com/flashrt-project/FlashRT/pull/253)
 
 Both Studio backends load the same cached `pi05_base/model.safetensors`, process the same
@@ -1234,7 +1234,7 @@ done
 
 ### Measured lever comparisons
 
-The Studio ran MLX and mlx-metal 0.32.5 at `f6f1ae8`. Each comparison has three
+The Mac Studio ran MLX and mlx-metal 0.32.5 at `f6f1ae8`. Each comparison has three
 interleaved official runs per configuration, five warmups and 30 timed calls.
 The tables report the median of those runs and the range of their medians.
 The raw files retain the 51 official and 15 contended runs. Seed zero is the
@@ -1369,7 +1369,9 @@ with raw CPU actions. [Interleaved timing records](../results/speed_next_final_t
 
 The preset completed **464/500 LIBERO-10 episodes** with a 95% Wilson interval
 of **90.19–94.75%**, overlapping the control's **92.26–96.26%** interval
-(473/500). This qualifies the preset under the specified LIBERO-10 protocol.
+(473/500). The success-rate point estimate was 1.8 percentage points lower
+(−1.8 pp). The preset qualifies under the specified interval-overlap rule.
+Six candidates were gated against the same ten-step control.
 [Fast preset rollout](../results/speed_next_rollouts.jsonl) · [Control rollout](../results/libero_int8.jsonl)
 
 The preset changes the numerical behavior of the policy. Mean relative RMS
@@ -1409,7 +1411,7 @@ bash bench/speed_next.sh candidate .scratch/speed-next-preset --fast
 ### Run the individual comparisons
 
 Use the base and LIBERO calibration files from
-[calibration setup](#calibration-setup). Run each phase on an idle Studio.
+[calibration setup](#calibration-setup). Run each phase on an idle Mac Studio.
 The phases acquire the GPU lock. To add the oMLX variant, put its pinned source
 checkout under `.scratch` and set `OPENPI_MAC_OMLX_SOURCE`.
 

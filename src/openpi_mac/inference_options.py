@@ -47,12 +47,6 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
 
 def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Namespace:
     """Resolve the fast preset before model loading or serializing benchmark settings."""
-    args = parser.parse_args(argv)
-    if not args.fast:
-        return args
-    if args.prefill_calibration is None:
-        parser.error("--fast requires --prefill-calibration")
-
     settings = {
         "dtype": "bfloat16", "steps": 1, "tuned": True,
         "expert_attention": "split-kv", "expert_linear": "omlx-affine8",
@@ -60,10 +54,19 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
         "fuse": None, "quant": None, "kn": None, "hadamard_down": False, "no_compile": False,
         "vision": "mlx", "ane_cameras": None, "ane_gemma": None,
     }
+    # argparse keeps pre-existing namespace values when an option is omitted.
+    unset = object()
+    args = parser.parse_args(argv, namespace=argparse.Namespace(**dict.fromkeys(settings, unset)))
+    if args.fast and args.prefill_calibration is None:
+        parser.error("--fast requires --prefill-calibration")
     for name, value in settings.items():
-        if getattr(args, name) not in (parser.get_default(name), value):
-            parser.error(f"--fast conflicts with --{name.replace('_', '-')}")
-        setattr(args, name, value)
+        supplied = getattr(args, name)
+        if args.fast:
+            if supplied is not unset and supplied != value:
+                parser.error(f"--fast conflicts with --{name.replace('_', '-')}")
+            setattr(args, name, value)
+        elif supplied is unset:
+            setattr(args, name, parser.get_default(name))
     return args
 
 

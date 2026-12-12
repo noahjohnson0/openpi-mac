@@ -58,7 +58,7 @@ run_shape() {
         discrete=--discrete-state-input
     fi
     local full="$cache/pi05_$name" weights="$cache/pi05_${name}_mlx_bf16"
-    local score_flags=(--steps 10 --tuned --expert-attention "$layout" --prefill-quant "$mode"
+    local score_flags=(--tuned --expert-attention "$layout" --prefill-quant "$mode"
                        --prefill-calibration ".scratch/$name-calibration.safetensors")
     local common
     printf -v common '%q ' --checkpoint "$weights" --cams "$cams" --horizon "$horizon" "$discrete" "${score_flags[@]}"
@@ -75,7 +75,7 @@ run_gate() {
     shift
     flock "$lock" "$python" -u bench/libero_eval.py --checkpoint "$cache/pi05_libero_mlx_bf16" \
         --norm-stats "$cache/pi05_libero_jax/assets" --suites libero_10 --trials 50 \
-        --steps 10 --seed 0 --parallel 1 --port 18743 --tuned --expert-attention split-kv \
+        --seed 0 --parallel 1 --port 18743 --tuned --expert-attention split-kv \
         --prefill-quant metal-int8 --prefill-calibration .scratch/libero-calibration.safetensors \
         --out "$out/rollout-logs" --records "$out/rollouts.jsonl" --tag "$tag" "$@"
 }

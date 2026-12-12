@@ -134,6 +134,8 @@ def time_mlx_policy(args, pol):
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
     ) + (f"_kn{args.kn.replace('+', '')}" if args.kn else "")
+    if getattr(args, "fast", False):
+        res["fast_preset"] = True
     if args.prefill_calibration:
         res["calibration_sha256"] = hashlib.sha256(Path(args.prefill_calibration).read_bytes()).hexdigest()
     if args.vision == "ane":

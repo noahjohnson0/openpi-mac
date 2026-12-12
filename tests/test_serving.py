@@ -459,6 +459,7 @@ def test_fast_preset_resolves_to_measured_options():
     fast = parse_mlx_args(parser, f"--fast {calibration}".split())
     explicit = parse_mlx_args(parser, f"{measured} {calibration}".split())
     assert inference_arguments(fast) == inference_arguments(explicit)
+    assert parse_mlx_args(parser, f"--fast {measured} {calibration}".split()) == fast
     assert parse_mlx_args(parser, inference_arguments(fast)) == explicit
     assert parse_mlx_args(parser, []) == parser.parse_args([])
     assert parse_mlx_args(parser, []).steps == 10
@@ -467,6 +468,8 @@ def test_fast_preset_resolves_to_measured_options():
 @pytest.mark.parametrize(("flags", "error"), [
     ("", "--fast requires --prefill-calibration"),
     ("--prefill-calibration calib.safetensors --steps 2", "--fast conflicts with --steps"),
+    ("--steps=10 --prefill-calibration calib.safetensors", "--fast conflicts with --steps"),
+    ("--prefill-calibration calib.safetensors --image-keep-ratio 1.0", "--fast conflicts with --image-keep-ratio"),
 ])
 def test_fast_preset_rejects_invalid_options(flags, error, capsys):
     import argparse
