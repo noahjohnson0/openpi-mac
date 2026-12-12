@@ -189,8 +189,11 @@ Its 95% Wilson interval was 89.29–94.07%. The historical BF16 score
 was 456/500 (91.2%), with a 95% Wilson interval of 88.39–93.38%. The tested
 INT8 score lies inside that acceptance interval. The run used ten tasks with
 50 trials each, the `pi05_libero` checkpoint, and revision `31e5462`.
-This run predates the shared serving path. A 500-episode rerun on the shipped
-path is pending. The archived task rates recover the integer success counts.
+The merged serving path at `08edb4c` completed **473/500 (94.6%)** with a
+95% Wilson interval of 92.26–96.26%. Its inference and benchmark source
+matches the merge on `main` at `1854f40`. The rerun used the same calibration
+digest, checkpoint and evaluation protocol. The archived task rates from
+the original run recover its integer success counts.
 Prompt lengths use the matching task strings and tokenizer in the plain run.
 The calibration digest matches the retained file and the grouped accuracy records.
 [INT8 records](../results/libero_int8.jsonl) and [BF16 records](../results/libero.jsonl).
@@ -378,6 +381,8 @@ done
 Use the LIBERO checkpoint's calibration for simulation. The per-suite protocol
 uses ten tasks, 50 trials each, client seed 7, server seed 0, five actions per
 replan, and ten flow steps.
+Replay the merged-path run at `08edb4c` with `--tag shipped_int8`
+and the same inference options below.
 
 ```bash
 git switch --detach 31e5462
