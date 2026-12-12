@@ -217,9 +217,14 @@ add GPU core counts, package inventories, and SHA-256 checksums for weights, nor
 stats and tokenizer.
 
 Each archival run names its source revision, LIBERO submodule revision and contemporaneous
-OS, Python and MLX versions. The source revisions are from the pre-standalone tree,
-outside this branch's ancestry. The commands below exercise the current port. The
-committed records reproduce the numbers in the historical tables directly.
+OS, Python and MLX versions. The record's `source_git_commit` identifies the
+executing revision. Its `archive_git_commit` identifies the corresponding public
+source snapshot under the archive tag. The snapshots preserve the historical
+policy, client, fixtures and dependency pins. They omit unrelated files and
+original commit metadata and use portable report machine labels. The archive
+hashes reflect those changes. The commands below exercise the current port. The
+committed records reproduce the historical tables directly.
+[Archived source tag](https://github.com/noahjohnson0/openpi-mac/tree/archive/rtc-pre-standalone)
 Historical command paths use a source-tree placeholder and machine IDs identify
 the chip class. The hardware inventory, package inventory and asset
 hashes were recovered from the benchmark machines after the runs. The original
@@ -231,12 +236,12 @@ bucket size, since the state-dependent per-call lengths were unlogged.
 The current harness captures before/after system snapshots and records idle verification
 status for new runs.
 
-| Campaign | Hardware ID | Historical source revision |
-| --- | --- | --- |
-| Original timing, fixed-delay, measured-latency, and m4-pro parity and smoke | m4-pro / m5-max | `aa8bb11d49c0ca1f670b3f23ca6f219cd074fe78` |
-| M5 Max parity and smoke repeat | m5-max | `f042301ac173ce6a6524ca840854c282f3f6e8ba` |
-| FutureRTC fixed-handoff probe and smoke | m5-max | `6d2ddffffe3b821a3b48cfacd887ac47cd315e27` |
-| EAPN low-delay scheduling probe | m4-pro | `b7b193ffbb490bb620bd9030cefe83383946e29b` |
+| Campaign | Hardware ID | Original run revision | Public archive snapshot |
+| --- | --- | --- | --- |
+| Original timing, fixed-delay, measured-latency, and m4-pro parity and smoke | m4-pro / m5-max | `aa8bb11` | [`f7684d3`](https://github.com/noahjohnson0/openpi-mac/commit/f7684d3f23289ca903333db9357103de1de66711) |
+| M5 Max parity and smoke repeat | m5-max | `f042301` | [`30eab63`](https://github.com/noahjohnson0/openpi-mac/commit/30eab631e0c0fcf04071b4a1b0f93163d8e89146) |
+| FutureRTC fixed-handoff probe and smoke | m5-max | `6d2ddff` | [`f8ac925`](https://github.com/noahjohnson0/openpi-mac/commit/f8ac9259f83a204c94b2cf4832ebd993821ff7fe) |
+| EAPN low-delay scheduling probe | m4-pro | `b7b193f` | [`3973a32`](https://github.com/noahjohnson0/openpi-mac/commit/3973a32340ea1a00fb2b586193a8689191f1d936) |
 
 ### Claim-to-record index
 
@@ -277,7 +282,7 @@ The traces included the ten settling steps.
 The synchronous and zero-delay naive clients also matched every action digest across the
 20 fixed-delay sweep episodes in each suite. Those digests matched the corresponding
 measured-latency synchronous runs on m4-pro. The m5-max parity and smoke checks verified the
-final client refactor at `f042301`.
+final client refactor in snapshot [`30eab63`](https://github.com/noahjohnson0/openpi-mac/commit/30eab631e0c0fcf04071b4a1b0f93163d8e89146).
 
 ### Policy-side timing (historical_unverified)
 
@@ -291,7 +296,7 @@ with the same observation and noise.
 | m4-pro (M4 Pro) | 439.2 / 439.8 | 538.9 / 540.0 | 99.6 (99.3–100.3) | 386.5 / 386.5 | 52.3 / 152.0 |
 | m5-max (M5 Max) | 85.3 / 85.4 | 141.5 / 141.7 | 56.3 (56.2–56.4) | 57.7 / 57.6 | 27.1 / 83.4 |
 
-Both Macs ran MLX 0.32.4 with the bf16 checkpoint. The run commit was `aa8bb11`.
+Both Macs ran MLX 0.32.4 with the bf16 checkpoint. The run revision is preserved in snapshot [`f7684d3`](https://github.com/noahjohnson0/openpi-mac/commit/f7684d3f23289ca903333db9357103de1de66711).
 The [paired timing samples](../results/rtc-historical/realtime_inference.jsonl) include MLX and OS versions.
 
 ### Rollouts (historical_unverified)
@@ -360,7 +365,7 @@ scripts had not been written. Both were relaunched.
 
 #### FutureRTC comparison (historical_unverified)
 
-The MLX probe completed 320 episodes on m5-max at commit `6d2ddff`. Each delay
+The MLX probe completed 320 episodes on m5-max using archived source snapshot [`f8ac925`](https://github.com/noahjohnson0/openpi-mac/commit/f8ac9259f83a204c94b2cf4832ebd993821ff7fe). Each delay
 has 80 episodes across the four suites. The published percentages and execution
 steps come from the π0.5 inference-time RTC row. The paper and launch code supply
 aggregate references and protocol context. Only the MLX column has episode-level
@@ -388,7 +393,7 @@ episodes at delay 5 also succeeded, one in Spatial and one in Long
 
 #### EAPN comparison (historical_unverified)
 
-The low-delay MLX probe completed 320 episodes on m4-pro at commit `b7b193f`.
+The low-delay MLX probe completed 320 episodes on m4-pro using archived source snapshot [`3973a32`](https://github.com/noahjohnson0/openpi-mac/commit/3973a32340ea1a00fb2b586193a8689191f1d936).
 Each delay has 80 episodes across the four suites. All runs completed with zero
 holds, stale replies or runtime errors. The MLX column uses the OpenPI 10-action
 checkpoint and the EAPN $K=5$ schedule. EAPN reports percentages for trained
@@ -418,6 +423,13 @@ episode sample, which includes two states from each task. Differences in trainin
 evaluation limit the conclusions that can be drawn from the EAPN comparison.
 
 ## Reproduction
+
+Fetch the source archive to inspect the revisions cited above or run the record
+revision checks in a checkout that tracks only the active branch.
+
+```bash
+git fetch origin tag archive/rtc-pre-standalone
+```
 
 Regenerate both CSVs and print the paired timing summaries directly from the
 committed evidence. These commands require no checkpoint, GPU or remote logs.
