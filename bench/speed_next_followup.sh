@@ -73,8 +73,20 @@ sys.exit(0 if a <= hi and lo <= b else 1)
 PY
 }
 
+score() {
+    local records="$1"
+    shift
+    flock "$lock" "$python" -u bench/policy_accuracy.py --checkpoint "$cache/pi05_libero" \
+        --candidate-checkpoint "$weights" --cams 2 --horizon 10 --no-discrete-state-input \
+        --reference-steps 10 --seeds 16 --reference "$out/prune-2-10-fp32.npz" \
+        --out "$records" "${common[@]}" "$@"
+}
+
 for n in 5 2 1; do
     run_gate "int8_steps$n" --steps "$n"
+done
+for n in 10 5 2 1; do
+    score "$out/steps-2-10-accuracy.jsonl" --steps "$n"
 done
 run_gate prune_keep75 --image-keep-ratio 0.75
 run_gate expert_omlx --expert-linear omlx-affine8
@@ -88,24 +100,20 @@ else
     fi
 fi
 
-flags=()
 cases=()
 case_count=0
 for n in 1 2 5; do
     if qualified "int8_steps$n"; then
-        flags+=(--steps "$n")
         cases+=("steps=--steps $n")
         case_count=$((case_count + 1))
         break
     fi
 done
 if qualified prune_keep75; then
-    flags+=(--image-keep-ratio 0.75)
     cases+=("prune=--image-keep-ratio 0.75")
     case_count=$((case_count + 1))
 fi
 if [[ -n "$expert" ]]; then
-    flags+=(--expert-linear "$expert")
     cases+=("expert=--expert-linear $expert")
     case_count=$((case_count + 1))
 fi
@@ -120,18 +128,65 @@ timing_cases=("control=$baseline")
 for entry in "${cases[@]}"; do
     timing_cases+=("${entry%%=*}=$baseline${entry#*=}")
 done
+add_combination() {
+    local tag=combo flags="" entry
+    for entry in "$@"; do
+        tag="$tag-${entry%%=*}"
+        flags="$flags ${entry#*=}"
+    done
+    timing_cases+=("$tag=$baseline$flags")
+    combined_cases+=("$tag=$flags")
+}
+combined_cases=()
 if (( case_count > 1 )); then
-    printf -v combined '%q ' "${flags[@]}"
-    timing_cases+=("combined=$baseline$combined")
+    add_combination "${cases[@]}"
 fi
+if (( case_count == 3 )); then
+    add_combination "${cases[0]}" "${cases[1]}"
+    add_combination "${cases[0]}" "${cases[2]}"
+    add_combination "${cases[1]}" "${cases[2]}"
+fi
+
 echo "Starting final interleaved sweep"
 flock "$lock" "$python" -u bench/ab.py --lock-held --official --rounds 3 --max-retries 48 \
     --no-fidelity --idle-before 4 --out "$out/final-2-10-timing.jsonl" "${timing_cases[@]}"
+score "$out/final-2-10-accuracy.jsonl"
+for entry in "${cases[@]}" ${combined_cases[@]+"${combined_cases[@]}"}; do
+    read -r -a variant_flags <<< "${entry#*=}"
+    score "$out/final-2-10-accuracy.jsonl" "${variant_flags[@]}"
+done
 if (( case_count > 1 )); then
-    flock "$lock" "$python" -u bench/policy_accuracy.py --checkpoint "$cache/pi05_libero" \
-        --candidate-checkpoint "$weights" --cams 2 --horizon 10 --no-discrete-state-input \
-        --reference-steps 10 --seeds 16 --reference "$out/prune-2-10-fp32.npz" \
-        --out "$out/final-2-10-accuracy.jsonl" "${common[@]}" "${flags[@]}"
-    run_gate combined "${flags[@]}"
+    ranked="$("$python" - "$out/final-2-10-timing.jsonl" <<'PYRANK'
+from collections import defaultdict
+import json
+import statistics
+import sys
+
+timings = defaultdict(list)
+for line in open(sys.argv[1]):
+    row = json.loads(line)
+    if row["label"] == "official":
+        key = row["name"].rsplit("_ab-", 1)[1]
+        timings[key].append(row["result"]["median_ms"])
+assert all(len(times) == 3 for times in timings.values())
+medians = {name: statistics.median(values) for name, values in timings.items()}
+best_single = min(ms for name, ms in medians.items() if not name.startswith("combo-"))
+for name in sorted(medians, key=medians.get):
+    if name.startswith("combo-") and medians[name] < best_single:
+        print(name)
+PYRANK
+)"
+    for tag in $ranked; do
+        for entry in "${combined_cases[@]}"; do
+            if [[ "${entry%%=*}" == "$tag" ]]; then
+                read -r -a combined_flags <<< "${entry#*=}"
+                run_gate "$tag" "${combined_flags[@]}"
+                break
+            fi
+        done
+        if qualified "$tag"; then
+            break
+        fi
+    done
 fi
 echo "Completed closed-loop follow-up"
