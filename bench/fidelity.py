@@ -24,7 +24,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
-from run import add_mlx_args  # noqa: E402
+from openpi_mac.inference_options import add_mlx_args, parse_mlx_args  # noqa: E402
 from run import build_policy  # noqa: E402
 
 from openpi_mac.mlx_pi.runtime import resize_with_pad  # noqa: E402
@@ -120,7 +120,7 @@ def main():
     ap.add_argument("--out", type=Path, help="diagnostic JSONL destination (default: beside the reference arrays)")
     add_mlx_args(ap)
     ap.add_argument("--checkpoint", type=Path, help="checkpoint for the MLX candidate")
-    args = ap.parse_args()
+    args = parse_mlx_args(ap)
     OUT.mkdir(parents=True, exist_ok=True)
     if args.mode == "dump-torch":
         np.save(OUT / "torch_fp32.npy", run_torch())

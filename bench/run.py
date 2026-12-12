@@ -26,7 +26,7 @@ from openpi_mac.sample import PROMPT  # noqa: E402
 from openpi_mac.sample import fixed_inputs  # noqa: E402
 
 from openpi_mac.config import CHECKPOINT_DIR, DATA_HOME
-from openpi_mac.inference_options import add_mlx_args, policy_from_options
+from openpi_mac.inference_options import add_mlx_args, parse_mlx_args, policy_from_options
 
 MLX_CKPT = DATA_HOME / "pi05_base_mlx_bf16"
 
@@ -209,7 +209,9 @@ def main():
     ap.add_argument("--attempt", type=int, default=1)
     ap.add_argument("--pipeline", action="store_true", help="submit the next observation's ANE frames one chunk ahead")
     ap.add_argument("--out", type=Path, help="JSONL output path (default: results/bench.jsonl)")
-    args = ap.parse_args()
+    args = parse_mlx_args(ap)
+    if args.fast and args.target != "mlx":
+        ap.error("--fast requires the MLX target")
     if args.horizon is not None and args.horizon < 1:
         ap.error("--horizon must be positive")
     if args.boundary == "prepared" and (args.target != "mlx" or args.vision != "mlx" or args.ane_gemma):

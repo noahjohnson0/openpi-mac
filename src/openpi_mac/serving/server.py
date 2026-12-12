@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
-from openpi_mac.inference_options import add_mlx_args
+from openpi_mac.inference_options import add_mlx_args, parse_mlx_args
 from openpi_mac.serving import wire
 
 log = logging.getLogger("openpi_mac.serve")
@@ -126,7 +126,7 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--log-timing", action="store_true", help="log policy timing for every request")
-    args = ap.parse_args()
+    args = parse_mlx_args(ap)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     factory = partial(load_served_policy, args.config, args.checkpoint, args.norm_stats, seed=args.seed,
                       options=args)

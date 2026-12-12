@@ -1357,15 +1357,54 @@ The harness retained 48 official runs and 47 contended attempts.
 | 10 | 75% | BF16 | 61.36 (61.31–61.48) | 61.46 | 7.06% | 2.94% | 463/500 |
 | 10 | 100% | oMLX affine8 | 61.68 (61.66–61.69) | 61.74 | 1.78% | 2.11% | 465/500 |
 
-The lowest median among the qualified settings was **41.32 ms** with one flow
-step, 75% image token retention and the oMLX affine8 expert.
-It completed **464/500** LIBERO-10 episodes with a
-95% Wilson interval of 90.19–94.75%.
-Median latency was 38.1% lower than the matched 66.80 ms control.
-The combined policy's mean relative RMS on the synthetic fixture set was
-80.59% against the 10-step FP32 reference. The overlap criterion qualifies
-the policy for this LIBERO-10 protocol. The screened combinations remain
-in the timing and fixture records.
+### Opt-in fast preset
+
+The preset uses one flow step, 75% image token retention and the oMLX affine8
+expert with tuned MLX, split-K/V expert attention and calibrated grouped INT8
+Gemma prefill. On the M5 Max Mac Studio, the matched median end-to-end latency
+fell from **66.80 to 41.32 ms (−38.1%)**. Both policies used the same two-camera,
+horizon-10 `pi05_libero` input. The control used ten steps, full image retention
+and BF16 expert projections. The boundary starts with CPU inputs and ends
+with raw CPU actions. [Interleaved timing records](../results/speed_next_final_timing.jsonl)
+
+The preset completed **464/500 LIBERO-10 episodes** with a 95% Wilson interval
+of **90.19–94.75%**, overlapping the control's **92.26–96.26%** interval
+(473/500). This qualifies the preset under the specified LIBERO-10 protocol.
+[Fast preset rollout](../results/speed_next_rollouts.jsonl) · [Control rollout](../results/libero_int8.jsonl)
+
+The preset changes the numerical behavior of the policy. Mean relative RMS
+action error was **80.59% against 10-step FP32** across the 16 synthetic
+fixtures. The rollout interval describes success on the fixed task set.
+[Action-error records](../results/speed_next_final_accuracy.jsonl) · [Rollout protocol and results](#closed-loop-qualification)
+
+On an M5-class Mac, create `.scratch/libero-calibration.safetensors` using
+[calibration setup](#calibration-setup). Use the converted checkpoint and
+normalization assets from the [README](../README.md#run-it). The commands below
+use the measured MLX and oMLX versions.
+[Timing environment](../results/speed_next_final_timing.jsonl) · [Pinned oMLX source](https://github.com/jundot/omlx/tree/954f00a449c81aef5a8e2d01d867cace93af6324)
+
+```bash
+uv sync --locked --python 3.12 --group dev --extra torch --extra bench
+uv pip install --python .venv/bin/python mlx==0.32.5
+mkdir -p .scratch
+git clone --filter=blob:none https://github.com/jundot/omlx.git .scratch/omlx
+git -C .scratch/omlx switch --detach 954f00a449c81aef5a8e2d01d867cace93af6324
+export OPENPI_MAC_OMLX_SOURCE="$PWD/.scratch/omlx"
+export PYTHONPATH="$OPENPI_MAC_OMLX_SOURCE${PYTHONPATH:+:$PYTHONPATH}"
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+
+.venv/bin/python -m openpi_mac.serving.server --config pi05_libero \
+    --checkpoint "$cache/pi05_libero_mlx_bf16" --norm-stats "$cache/pi05_libero_jax/assets" \
+    --seed 0 --fast --prefill-calibration .scratch/libero-calibration.safetensors
+```
+
+Stop the server before running the idle-machine comparison. With the
+[LIBERO client environment](#reproduction) available, replay the matched pair,
+fixture comparison and preset rollout using the same flag.
+
+```bash
+bash bench/speed_next.sh candidate .scratch/speed-next-preset --fast
+```
 
 ### Run the individual comparisons
 

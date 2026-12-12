@@ -17,6 +17,9 @@
 | [mlx_int8_corrected.jsonl](mlx_int8_corrected.jsonl) | Interleaved timing of corrected INT8 and tuned bf16 across three shapes and both timing boundaries. Includes contended attempts and Spotlight state. |
 | [mlx_int8.jsonl](mlx_int8.jsonl) | Initial W8A8, MLX-version, kernel and runtime ablations, including rejected configurations. |
 | [mlx_int8_profile.jsonl](mlx_int8_profile.jsonl) | Operator microbenchmarks for the initial INT8 study. The header contains the source revision for the following rows. |
+| [speed_next_final_timing.jsonl](speed_next_final_timing.jsonl) | Official interleaved timing and contended attempts for the fast preset, tuned INT8 control and screened combinations. |
+| [speed_next_final_accuracy.jsonl](speed_next_final_accuracy.jsonl) | Relative RMS action error against the shared FP32 fixture for each timed combination. |
+| [speed_next_rollouts.jsonl](speed_next_rollouts.jsonl) | LIBERO-10 rollout counts and Wilson intervals for the fast preset and individual changes, paired with the control in `libero_int8.jsonl`. |
 | [realtime_runs.jsonl](rtc-historical/realtime_runs.jsonl) | Historical RTC parity, fixed-delay, measured-delay and literature rollouts with per-episode records. [Mac overview](rtc-historical/realtime_libero.csv) · [Literature overview](rtc-historical/realtime_literature.csv) |
 | [realtime_inference.jsonl](rtc-historical/realtime_inference.jsonl) | Historical paired BF16 policy timings for plain and RTC sampling. |
 | [realtime_environment.jsonl](rtc-historical/realtime_environment.jsonl) | Hardware identities, recovered package inventories and checkpoint digests for the historical RTC archive. |

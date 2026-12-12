@@ -24,6 +24,8 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--tuned", action="store_true", help="use the tuned MLX inference preset")
+    ap.add_argument("--fast", action="store_true",
+                    help="approximate LIBERO preset: one step, 75%% image tokens, oMLX affine8 expert")
     ap.add_argument("--expert-attention", choices=["plain", "packed", "split-kv"],
                     help="expert attention layout (default: plain, or packed with --tuned)")
     add_prefill_quant_args(ap)
@@ -41,6 +43,28 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--ane-model", type=Path, default=DATA_HOME / "ane/pi05_base_siglip.mlpackage")
     ap.add_argument("--ane-cameras", type=int, help="number of cameras to offload (default: all)")
     ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
+
+
+def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Namespace:
+    """Resolve the fast preset before model loading or serializing benchmark settings."""
+    args = parser.parse_args(argv)
+    if not args.fast:
+        return args
+    if args.prefill_calibration is None:
+        parser.error("--fast requires --prefill-calibration")
+
+    settings = {
+        "dtype": "bfloat16", "steps": 1, "tuned": True,
+        "expert_attention": "split-kv", "expert_linear": "omlx-affine8",
+        "prefill_quant": "metal-int8", "smooth_alpha": 0.5, "image_keep_ratio": 0.75,
+        "fuse": None, "quant": None, "kn": None, "hadamard_down": False, "no_compile": False,
+        "vision": "mlx", "ane_cameras": None, "ane_gemma": None,
+    }
+    for name, value in settings.items():
+        if getattr(args, name) not in (parser.get_default(name), value):
+            parser.error(f"--fast conflicts with --{name.replace('_', '-')}")
+        setattr(args, name, value)
+    return args
 
 
 def policy_from_options(model, args, discrete_state_input=None, *, lerobot_preprocessing=False, adapter=None):

@@ -447,6 +447,38 @@ def test_mlx_flags_round_trip():
     assert parser.parse_args(inference_arguments(int8)) == int8
 
 
+def test_fast_preset_resolves_to_measured_options():
+    import argparse
+    from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    calibration = "--prefill-calibration calibration.safetensors"
+    measured = "--tuned --expert-attention split-kv --prefill-quant metal-int8 " \
+               "--steps 1 --image-keep-ratio 0.75 --expert-linear omlx-affine8"
+    fast = parse_mlx_args(parser, f"--fast {calibration}".split())
+    explicit = parse_mlx_args(parser, f"{measured} {calibration}".split())
+    assert inference_arguments(fast) == inference_arguments(explicit)
+    assert parse_mlx_args(parser, inference_arguments(fast)) == explicit
+    assert parse_mlx_args(parser, []) == parser.parse_args([])
+    assert parse_mlx_args(parser, []).steps == 10
+
+
+@pytest.mark.parametrize(("flags", "error"), [
+    ("", "--fast requires --prefill-calibration"),
+    ("--prefill-calibration calib.safetensors --steps 2", "--fast conflicts with --steps"),
+])
+def test_fast_preset_rejects_invalid_options(flags, error, capsys):
+    import argparse
+    from openpi_mac.inference_options import add_mlx_args, parse_mlx_args
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    with pytest.raises(SystemExit):
+        parse_mlx_args(parser, ["--fast", *flags.split()])
+    assert error in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("boundary", ["end-to-end", "prepared"])
 def test_mlx_benchmark_records_prompt_geometry(monkeypatch, boundary):
     import argparse

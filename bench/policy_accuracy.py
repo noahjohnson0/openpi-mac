@@ -12,7 +12,7 @@ import numpy as np
 
 import harness
 from openpi_mac.config import TOKENIZER_PATH
-from openpi_mac.inference_options import add_mlx_args, inference_arguments
+from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
 from openpi_mac.mlx_pi.parity import metrics
 from openpi_mac.sample import PROMPT, fixed_inputs
 from run import build_policy
@@ -43,7 +43,7 @@ def main():
     files = parser.add_mutually_exclusive_group()
     files.add_argument("--save-reference", action="store_true", help="write the FP32 arrays to --out")
     files.add_argument("--reference", type=Path, help="score the candidate against saved FP32 arrays")
-    args = parser.parse_args()
+    args = parse_mlx_args(parser)
     if min(args.horizon, args.seeds, args.steps, args.reference_steps) < 1:
         parser.error("horizon, seeds and flow steps must be positive")
     if not args.checkpoint.is_dir():
