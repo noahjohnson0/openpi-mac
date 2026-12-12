@@ -103,6 +103,7 @@ def main():
         res["mps_driver_gb"] = round(torch.mps.driver_allocated_memory() / 1e9, 2)
     if args.out:
         directory = Path(args.out).parent
+        directory.mkdir(parents=True, exist_ok=True)
         prefix = f"{Path(args.out).stem}_{args.device}_{args.dtype}_{args.attn}_s{args.steps}_c{args.cams}_"
         with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".npy", dir=directory, delete=False) as f:
             np.save(f, out.detach().float().cpu().numpy(), allow_pickle=False)

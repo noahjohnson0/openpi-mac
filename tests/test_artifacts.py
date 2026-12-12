@@ -180,7 +180,6 @@ def test_fidelity_check_keeps_both_references(tmp_path, monkeypatch):
     import fidelity
 
     monkeypatch.setattr(fidelity, "OUT", tmp_path)
-    monkeypatch.setattr(fidelity.harness, "RESULTS", tmp_path)
     monkeypatch.setattr(fidelity.harness, "environment", lambda: {"git_commit": "test"})
     reference = np.ones((1, 2, 8))
     for name in ("baseline", "torch_fp32"):

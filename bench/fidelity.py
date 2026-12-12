@@ -8,7 +8,7 @@ synthetic `fixed_inputs(seed)` observations, each with its own fixed noise.
   python bench/fidelity.py check --name fuse-expert --fuse expert [--steps 5 ...]
 
 `check` computes the candidate actions in memory and prints MSE / max-abs / cosine vs the baseline and vs torch, appending a
-record to results/fidelity.jsonl. Baseline-vs-torch is the bf16 noise floor for the exact tier.
+diagnostic record beside the cached references. Baseline-vs-torch is the bf16 noise floor for the exact tier.
 """
 
 from __future__ import annotations
@@ -117,6 +117,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["dump-torch", "dump", "check"])
     ap.add_argument("--name", default="baseline")
+    ap.add_argument("--out", type=Path, help="diagnostic JSONL destination (default: beside the reference arrays)")
     add_mlx_args(ap)
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -127,12 +128,14 @@ def main():
     if args.mode == "dump":
         np.save(OUT / f"{args.name}.npy", acts)
         return
-    rec = {"name": args.name, "config": {k: v for k, v in vars(args).items() if k not in ("mode", "name")}}
+    rec = {"name": args.name, "config": {k: v for k, v in vars(args).items() if k not in ("mode", "name", "out")}}
     for ref in ("baseline", "torch_fp32"):
         f = OUT / f"{ref}.npy"
         rec[f"vs_{ref}"] = metrics(acts, np.load(f))
-    rec["env"] = {"git_commit": harness.environment()["git_commit"]}
-    with open(harness.RESULTS / "fidelity.jsonl", "a") as fh:
+    rec["env"] = harness.environment()
+    target = args.out or OUT / "fidelity.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a") as fh:
         fh.write(harness.redact(json.dumps(rec, default=str)) + "\n")
     print(json.dumps({k: v for k, v in rec.items() if k.startswith("vs_")}, indent=1))
 
