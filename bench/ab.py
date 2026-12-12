@@ -60,9 +60,12 @@ def main():
         offset = r % len(configs)
         pending = configs[offset:] + configs[:offset]
         retries = 0
+        attempts = {name: 0 for name, _ in configs}
         while pending:
             name, flags = pending.pop(0)
-            out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}"], lock_held=args.lock_held)
+            attempts[name] += 1
+            out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}",
+                       "--round", str(r + 1), "--attempt", str(attempts[name])], lock_held=args.lock_held)
             rec = next(json.loads(line) for line in out.splitlines() if line.startswith("{"))
             print(f"[round {r + 1}] {name:22s} {rec['median_ms']:6.2f} ms  ({rec['label']})", flush=True)
             if args.official and rec["label"] != "official":

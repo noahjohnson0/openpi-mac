@@ -73,7 +73,8 @@ def test_benchmark_requires_known_status_and_sample_counts(tmp_path, monkeypatch
     monkeypatch.syspath_prepend(str(ROOT / "bench"))
     import harness
 
-    env = {"git_commit": "abcdef1", "git_dirty": False}
+    env = {"git_commit": "abcdef1", "git_dirty": False, "machine": "test", "gpu": "test", "gpu_cores": 1,
+           "mem_gb": 16, "os": "test", "python": "3.12"}
     monkeypatch.setattr(harness, "environment", lambda: env)
     def record(warmups=5, iters=30, cpu=1):
         return harness.record("sample", {"warmup": warmups, "iters": iters},
@@ -180,3 +181,11 @@ def test_fidelity_check_keeps_both_references(tmp_path, monkeypatch):
         np.testing.assert_array_equal(np.load(tmp_path / f"{name}.npy"), reference)
         assert result[f"vs_{name}"]["max_abs"] == 2
     assert isinstance(result["config"]["ane_model"], str)
+
+
+def test_wilson_interval(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    from libero_eval import wilson95
+    assert wilson95(494, 500) == pytest.approx([0.97407, 0.99449], abs=0.0001)
+    with pytest.raises(ValueError):
+        wilson95(1, 0)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import getpass
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -109,6 +110,15 @@ def system_snapshot() -> dict:
     return snap
 
 
+def checkpoint_id(path: Path) -> dict:
+    file = path.expanduser()
+    if file.is_dir():
+        file = file / "model.safetensors"
+    with file.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {"file": "/".join(file.parts[-2:]), "sha256": digest}
+
+
 def environment() -> dict:
     root = RESULTS.parent
     def git(*args):
@@ -132,7 +142,17 @@ def environment() -> dict:
         "mlx_env": {k: os.environ[k] for k in ("MLX_ENABLE_TF32", "MLX_METAL_GPU_ARCH", "MLX_SDPA_PAD_HEAD_DIM")
                     if k in os.environ},
     }
-    for package in ("mlx", "torch", "transformers", "coremltools", "numpy"):
+    if MAC:
+        displays = _sh("system_profiler SPDisplaysDataType -json")
+        try:
+            cards = json.loads(displays)["SPDisplaysDataType"]
+            card = next(card for card in cards if card.get("sppci_cores"))
+            env["gpu"] = card.get("sppci_model") or card.get("_name")
+            env["gpu_cores"] = int(card["sppci_cores"])
+        except (KeyError, ValueError, StopIteration, TypeError):
+            env["gpu_cores"] = None
+    for package in ("mlx", "torch", "transformers", "coremltools", "numpy", "pillow", "sentencepiece"):
+
         try:
             env[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -183,6 +203,8 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
         reasons.append("post-run CPU measurement missing or busy")
     if not re.fullmatch(r"[0-9a-f]{7,40}", env["git_commit"] or "") or env["git_dirty"] is not False:
         reasons.append("unknown or dirty source revision")
+    if not all(env.get(k) for k in ("machine", "gpu", "mem_gb", "os", "python")) or (MAC and not env.get("gpu_cores")):
+        reasons.append("incomplete hardware or software identification")
     if result.get("warmup", 0) < 5 or result.get("iters", 0) < 30:
         reasons.append("requires five warmups and thirty timed calls")
     rec = {

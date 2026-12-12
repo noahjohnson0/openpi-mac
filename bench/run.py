@@ -41,7 +41,9 @@ def bench_mlx(args) -> tuple[str, dict]:
     import mlx.core as mx
 
     pol = build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)
-    images, state, noise = fixed_inputs(cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
+    images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
+    discrete = pol.model.cfg.pi05 if pol.cfg.discrete_state_input is None else pol.cfg.discrete_state_input
+    _, mask = pol.tok.tokenize(PROMPT, state if discrete else None)
     splits: dict[str, list[float]] = {}
 
     pending = None
@@ -75,6 +77,7 @@ def bench_mlx(args) -> tuple[str, dict]:
 
     for k, v in splits.items():
         res[k.replace("_ms", "_median_ms")] = round(statistics.median(v[timed]), 2)
+    res.update(prompt_tokens=int(mask.sum()), boundary="CPU uint8 RGB, text, normalized state and noise to raw CPU actions")
     res["peak_mem_gb"] = round(mx.get_peak_memory() / 1e9, 2)
     res["active_mem_gb"] = round(mx.get_active_memory() / 1e9, 2)
     res.update(
@@ -113,7 +116,7 @@ def bench_torch(args) -> tuple[str, dict]:
         cfg = dataclasses.replace(cfg, action_horizon=args.horizon)
     model = load_model(cfg, device=dev)
     tok = PaligemmaTokenizer(cfg.max_token_len)
-    images, state, noise = fixed_inputs(cams=args.cams, action_horizon=cfg.action_horizon)
+    images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=cfg.action_horizon)
     obs = make_observation(images, PROMPT, state, tok, dev)
     nz = torch.from_numpy(noise).to(dev)
 
@@ -130,6 +133,7 @@ def bench_torch(args) -> tuple[str, dict]:
     else:
         res["cuda_peak_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
         res["gpu"] = torch.cuda.get_device_name()
+    res.update(prompt_tokens=int(obs.tokenized_prompt_mask.sum()), boundary="device-prepared observation and noise to synchronized device actions")
     res.update({"framework": f"torch-{dev.type}", "dtype": args.dtype, "attn": args.attn, "steps": args.steps,
                 "cams": args.cams, "compile": args.torch_compile, "torch": torch.__version__,
                 "horizon": cfg.action_horizon})
@@ -151,6 +155,9 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--idle-before", type=float, default=0, help="seconds to stay idle first (cold run)")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--round", type=int, default=1)
+    ap.add_argument("--attempt", type=int, default=1)
     ap.add_argument("--pipeline", action="store_true", help="submit the next observation's ANE frames one chunk ahead")
     ap.add_argument("--out", type=Path, help="JSONL output path (default: results/bench.jsonl)")
     args = ap.parse_args()
@@ -169,6 +176,9 @@ def main():
     if args.idle_before:
         res["cold_after_idle_s"] = args.idle_before
     after = harness.system_snapshot()
+    checkpoint = MLX_CKPT if args.target == "mlx" and args.dtype == "bfloat16" else CHECKPOINT_DIR
+    res.update(checkpoint=harness.checkpoint_id(checkpoint), input_seed=args.seed, noise_seed=args.seed,
+               round=args.round, attempt=args.attempt, image_shape=[224, 224, 3])
     harness.record(name + (f"_{args.tag}" if args.tag else ""), res, before, after, out=args.out)
 
 

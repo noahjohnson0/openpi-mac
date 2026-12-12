@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,7 +31,9 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
-from openpi_mac.config import DATA_HOME
+from openpi_mac.config import DATA_HOME, TOKENIZER_PATH
+from openpi_mac.serving.policy import find_norm_stats
+from openpi_mac.tokenizer import PaligemmaTokenizer
 from openpi_mac.inference_options import add_mlx_args, inference_arguments
 
 MAC = Path(__file__).resolve().parents[1]  # this repository
@@ -63,6 +66,18 @@ def parse_client_log(text: str) -> dict:
     episodes = re.findall(r"Total episodes: (\d+)", text)
     return {"success_rate": float(total[-1]) if total else None,
             "episodes": int(episodes[-1]) if episodes else None, "tasks": tasks}
+
+
+def wilson95(successes: int, episodes: int) -> list[float]:
+    """Two-sided Wilson score interval for the episode success fraction."""
+    if episodes < 1 or not 0 <= successes <= episodes:
+        raise ValueError("invalid success counts")
+    z = statistics.NormalDist().inv_cdf(0.975)
+    p = successes / episodes
+    den = 1 + z**2 / episodes
+    center = (p + z**2 / (2 * episodes)) / den
+    half = z * math.sqrt(p * (1 - p) / episodes + z**2 / (4 * episodes**2)) / den
+    return [max(0., center - half), min(1., center + half)]
 
 
 def parse_server_log(text: str) -> dict:
@@ -106,6 +121,15 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
     if (rc or "Caught exception:" in log_text or res["episodes"] != len(args.task_ids) * args.trials
             or len(res["tasks"]) != len(args.task_ids) or res["success_rate"] is None):
         raise RuntimeError(f"incomplete {suite} evaluation (exit={rc}, episodes={res['episodes']}); see {log_dir}")
+    successes = re.findall(r"# successes: (\d+)", log_text)
+    if not successes or int(successes[-1]) != round(res["success_rate"] * res["episodes"]):
+        raise ValueError(f"inconsistent success counts in {log_dir}")
+    res["successes"] = int(successes[-1])
+    res["wilson95"] = wilson95(res["successes"], res["episodes"])
+    tokenizer = PaligemmaTokenizer(200)
+    for task_id, task in zip(args.task_ids, res["tasks"], strict=True):
+        task["task_id"] = task_id
+        task["prompt_tokens"] = int(tokenizer.tokenize(task["task"])[1].sum())
     res.update({"suite": suite, "client_rc": rc, "wall_s": round(time.time() - t0, 1),
                 "latency": parse_server_log((log_dir / "server.log").read_text()),
                 "server_cmd": shlex.join(server_cmd), "client_cmd": shlex.join(client_cmd), "logs": str(log_dir)})
@@ -115,7 +139,7 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", default="pi05_libero")
+    ap.add_argument("--config", choices=["pi05_libero"], default="pi05_libero")
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--norm-stats", default=None)
     ap.add_argument("--suites", nargs="+", choices=SUITES, default=list(SUITES))
@@ -142,6 +166,9 @@ def main() -> None:
     root = Path(args.out).resolve()
     root.mkdir(parents=True, exist_ok=True)
     out_dir = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=root))
+    norm = find_norm_stats(Path(args.norm_stats or args.checkpoint).expanduser(), "physical-intelligence/libero")
+    assets = {"checkpoint": harness.checkpoint_id(Path(args.checkpoint)), "norm_stats": harness.checkpoint_id(norm),
+              "tokenizer": harness.checkpoint_id(TOKENIZER_PATH)}
     before = harness.system_snapshot()
     env = harness.environment()  # before the run: the commit the servers actually load
     with cf.ThreadPoolExecutor(args.parallel) as ex:
@@ -152,6 +179,8 @@ def main() -> None:
         for r in results:
             rec = {"name": f"libero_{r['suite']}" + (f"_{args.tag}" if args.tag else ""), "result": r,
                    "protocol": {"trials_per_task": args.trials, "max_tasks": args.max_tasks or None,
+                                "cams": 2, "image_shape": [224, 224, 3], "horizon": 10, "dtype": args.dtype,
+                                "boundary": "closed-loop simulator episodes", **assets,
                                 "num_steps": args.steps, "quant": args.quant, "inference_argv": inference_arguments(args),
                                 "task_ids": args.task_ids, "parallel": args.parallel,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
