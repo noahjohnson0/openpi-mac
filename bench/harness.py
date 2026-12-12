@@ -127,6 +127,15 @@ def environment() -> dict:
         display = _sh("system_profiler SPDisplaysDataType -detailLevel mini")
         cores = re.search(r"Total Number of Cores:\s*(\d+)", display)
         env["gpu_cores"] = int(cores[1]) if cores else None
+        services = _sh(f"launchctl print-disabled gui/{os.getuid()}")
+        knowledge = re.search(r'"com\.apple\.spotlightknowledged"\s*=>\s*(enabled|disabled)', services)
+        indexing = re.search(r"Indexing (enabled|disabled)", _sh("mdutil -s /"))
+        env["spotlight"] = {
+            "indexing": indexing[1] if indexing else None,
+            "knowledge_service": knowledge[1] if knowledge else None,
+        }
+    if note := os.environ.get("OPENPI_MAC_BENCH_HOST_NOTE"):
+        env["host_note"] = note
     from importlib.metadata import PackageNotFoundError, version
 
     for package in ("mlx", "torch", "transformers", "numpy", "pillow", "sentencepiece", "pyarrow"):
