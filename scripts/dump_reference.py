@@ -41,7 +41,11 @@ def main():
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--out", required=True)
     ap.add_argument("--upstream", action="store_true", help="use pinned openpi PyTorch in the CPU conversion environment")
+    ap.add_argument("--discrete-state-input", action=argparse.BooleanOptionalAction, default=None,
+                    help="include state in the text (default: follow the tagged checkpoint configuration)")
     args = ap.parse_args()
+    if args.steps < 1:
+        ap.error("--steps must be positive")
 
     pi05 = not args.pi0
     cfg = Pi0Config(pi05=pi05, dtype=args.dtype, attn_impl="eager", max_token_len=200 if pi05 else 48)
@@ -49,8 +53,11 @@ def main():
     ckpt = ckpt / "model.safetensors" if ckpt.is_dir() else ckpt
     device = torch.device(args.device)
     config_path = ckpt.parent / "config.json"
-    if config_path.is_file():
-        cfg.action_horizon = json.loads(config_path.read_text()).get("action_horizon", cfg.action_horizon)
+    metadata = json.loads(config_path.read_text()) if config_path.is_file() else {}
+    cfg.action_horizon = metadata.get("action_horizon", cfg.action_horizon)
+    discrete = args.discrete_state_input
+    if discrete is None:
+        discrete = pi05 and metadata.get("training_config") != "pi05_libero"
     factory = PI0Pytorch
     if args.upstream:
         from openpi.models_pytorch.pi0_pytorch import PI0Pytorch as UpstreamPi0
@@ -58,11 +65,11 @@ def main():
         factory = UpstreamPi0
     provenance = {"env": harness.environment(), "system_before": harness.system_snapshot(),
                   "checkpoint": harness.checkpoint_id(ckpt), "device": str(device), "dtype": args.dtype,
-                  "input_seed": 0, "noise_seed": 0, "key_prefix": args.key_prefix}
+                  "input_seed": 0, "noise_seed": 0, "key_prefix": args.key_prefix, "discrete_state_input": discrete}
     model = load_model(cfg, checkpoint=ckpt, device=device, key_prefix=args.key_prefix, model_factory=factory)
     tok = PaligemmaTokenizer(cfg.max_token_len)
     images, state, noise_np = fixed_inputs(action_horizon=cfg.action_horizon)
-    obs = make_observation(images, PROMPT, state, tok, device, pi05=pi05)
+    obs = make_observation(images, PROMPT, state, tok, device, pi05=pi05, discrete_state_input=discrete)
     noise = torch.from_numpy(noise_np).to(device)
 
     rec = {"reference_model": np.array(factory.__module__), "steps": np.array(args.steps)}
