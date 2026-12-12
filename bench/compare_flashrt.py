@@ -128,6 +128,7 @@ def main():
     if args.check:
         return
 
+    checkpoint = harness.checkpoint_id(args.checkpoint)
     order = list(calls)
     for round_index in range(3):
         pending = order[round_index:] + order[:round_index]
@@ -139,7 +140,7 @@ def main():
             result = harness.time_it(calls[backend, boundary])
             after = harness.system_snapshot()
             result.update(
-                backend=backend, boundary=boundary, cams=2, steps=10, horizon=args.horizon, dtype="bfloat16",
+                backend=backend, boundary=boundary, checkpoint=checkpoint, input_seed=0, noise_seed=0, cams=2, steps=10, horizon=args.horizon, dtype="bfloat16",
                 prompt_tokens=len(tokens), flashrt_commit=revision, flashrt_library_sha256=build,
                 round=round_index + 1, flashrt_vs_mlx_actions=error,
             )

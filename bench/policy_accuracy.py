@@ -20,7 +20,10 @@ from run import build_policy
 def evaluate(args, images_and_noise, horizon, discrete):
     policy = build_policy(args, action_horizon=horizon, discrete_state_input=discrete)
     try:
-        return [policy(images, PROMPT, state, noise) for images, state, noise in images_and_noise]
+        outputs = [policy(images, PROMPT, state, noise) for images, state, noise in images_and_noise]
+        tokens = [int(policy.tok.tokenize(PROMPT, state if discrete else None)[1].sum())
+                  for _, state, _ in images_and_noise]
+        return outputs, tokens
     finally:
         policy.close()
 
@@ -50,20 +53,18 @@ def main():
     inputs = [fixed_inputs(seed=i, cams=args.cams, action_horizon=args.horizon) for i in range(args.seeds)]
     environment = harness.environment()
     before = harness.system_snapshot()
-    truth = evaluate(reference, inputs, args.horizon, args.discrete_state_input)
+    truth, reference_tokens = evaluate(reference, inputs, args.horizon, args.discrete_state_input)
     gc.collect()
-    candidate = evaluate(args, inputs, args.horizon, args.discrete_state_input)
+    candidate, prompt_tokens = evaluate(args, inputs, args.horizon, args.discrete_state_input)
     after = harness.system_snapshot()
-    from openpi_mac.tokenizer import PaligemmaTokenizer
-
-    tok = PaligemmaTokenizer(200)
+    if prompt_tokens != reference_tokens:
+        raise ValueError("token counts differ between candidate and reference")
     samples = []
     for seed, (actual, expected) in enumerate(zip(candidate, truth, strict=True)):
-        state = inputs[seed][1] if args.discrete_state_input else None
         error = metrics(actual, expected)
         if not np.isfinite(list(error.values())).all():
             raise ValueError(f"nonfinite metric for seed {seed}")
-        samples.append({"seed": seed, "prompt_tokens": int(tok.tokenize(PROMPT, state)[1].sum()), **error})
+        samples.append({"seed": seed, "prompt_tokens": prompt_tokens[seed], **error})
     record = {"name": "mlx_policy_accuracy", "env": environment, "checkpoint": harness.checkpoint_id(args.checkpoint),
               "tokenizer": harness.checkpoint_id(TOKENIZER_PATH), "cams": args.cams, "image_shape": [224, 224, 3],
               "horizon": args.horizon, "steps": args.steps, "dtype": args.dtype, "reference_dtype": reference.dtype,

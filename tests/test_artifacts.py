@@ -76,11 +76,23 @@ def test_benchmark_requires_known_status_and_sample_counts(tmp_path, monkeypatch
     env = {"git_commit": "abcdef1", "git_dirty": False, "machine": "test", "gpu": "test", "gpu_cores": 1,
            "mem_gb": 16, "os": "test", "python": "3.12"}
     monkeypatch.setattr(harness, "environment", lambda: env)
+    before = {"other_cpu_pct": 1, "gpu_util_pct": 0, "power": "AC Power", "low_power_mode": False,
+              "git_commit": "abcdef1", "git_dirty": False}
+    workload = {"checkpoint": "fixture", "input_seed": 0, "noise_seed": 0, "boundary": "policy",
+                "cams": 2, "prompt_tokens": 4, "horizon": 10, "steps": 10, "dtype": "float32"}
+
     def record(warmups=5, iters=30, cpu=1):
-        return harness.record("sample", {"warmup": warmups, "iters": iters},
-                              {"contention_reasons": []}, {"other_cpu_pct": cpu}, tmp_path / "runs")["label"]
+        return harness.record("sample", {**workload, "warmup": warmups, "iters": iters}, before,
+                              {**before, "other_cpu_pct": cpu}, tmp_path / "runs")["label"]
+
     assert record() == "official"
     assert record(cpu=None) == record(iters=29) == record(warmups=4) == "contended"
+    before["gpu_util_pct"] = None
+    assert record() == "contended"
+    before["gpu_util_pct"] = 0
+    workload["checkpoint"] = None
+    assert record() == "contended"
+    workload["checkpoint"] = "fixture"
     env["git_commit"] = ""
     assert record() == "contended"
     monkeypatch.setattr(harness, "_sh", lambda cmd: "")
@@ -189,3 +201,21 @@ def test_wilson_interval(monkeypatch):
     assert wilson95(494, 500) == pytest.approx([0.97407, 0.99449], abs=0.0001)
     with pytest.raises(ValueError):
         wilson95(1, 0)
+
+
+def test_rollout_log_counts_each_task(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    from libero_eval import parse_client_log
+
+    parsed = parse_client_log("""Task: A
+# episodes completed so far: 2
+# successes: 1 (50%)
+Current task success rate: 0.5
+Task: B
+# episodes completed so far: 4
+# successes: 3 (75%)
+Current task success rate: 1
+Total success rate: 0.75
+Total episodes: 4""")
+    assert [(t["episodes"], t["successes"]) for t in parsed["tasks"]] == [(2, 1), (2, 2)]
+    assert parsed["episodes"] == 4 and parsed["success_rate"] == 0.75

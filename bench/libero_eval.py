@@ -57,11 +57,18 @@ def _wait_server(port: int, proc: subprocess.Popen, logfile: Path, timeout: floa
 
 def parse_client_log(text: str) -> dict:
     tasks, cur = [], None
+    completed = successes = previous_completed = previous_successes = 0
     for line in text.splitlines():
         if m := re.search(r"Task: (.+)$", line):
             cur = m.group(1).strip()
+        elif m := re.search(r"# episodes completed so far: (\d+)", line):
+            completed = int(m.group(1))
+        elif m := re.search(r"# successes: (\d+)", line):
+            successes = int(m.group(1))
         elif (m := re.search(r"Current task success rate: ([\d.]+)", line)) and cur:
-            tasks.append({"task": cur, "success_rate": float(m.group(1))})
+            tasks.append({"task": cur, "success_rate": float(m.group(1)),
+                          "episodes": completed - previous_completed, "successes": successes - previous_successes})
+            previous_completed, previous_successes = completed, successes
     total = re.findall(r"Total success rate: ([\d.]+)", text)
     episodes = re.findall(r"Total episodes: (\d+)", text)
     return {"success_rate": float(total[-1]) if total else None,
@@ -128,6 +135,8 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
     res["wilson95"] = wilson95(res["successes"], res["episodes"])
     tokenizer = PaligemmaTokenizer(200)
     for task_id, task in zip(args.task_ids, res["tasks"], strict=True):
+        if task["episodes"] != args.trials or not math.isclose(task["success_rate"], task["successes"] / args.trials):
+            raise ValueError(f"inconsistent task counts for {suite}/{task_id}")
         task["task_id"] = task_id
         task["prompt_tokens"] = int(tokenizer.tokenize(task["task"])[1].sum())
     res.update({"suite": suite, "client_rc": rc, "wall_s": round(time.time() - t0, 1),

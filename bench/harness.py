@@ -94,20 +94,26 @@ def system_snapshot() -> dict:
             "gpu_state": _sh("nvidia-smi --query-gpu=temperature.gpu,clocks.sm,power.draw,pstate,memory.used "
                              "--format=csv,noheader").strip(),
         })
-    reasons = []
-    if not rows or snap["gpu_util_pct"] is None or snap["low_power_mode"] is None:
-        reasons.append("missing utilization or power measurements")
-    if other_cpu >= 10:
-        reasons.append(f"other processes use {other_cpu:.0f}% CPU")
-    if (snap["gpu_util_pct"] or 0) > 5:
-        reasons.append(f"GPU busy ({snap['gpu_util_pct']}%)")
-    if "AC Power" not in snap["power"]:
-        reasons.append("not on AC power")
-    if snap["low_power_mode"]:
-        reasons.append("Low Power Mode on")
-    snap["contended"] = bool(reasons)
-    snap["contention_reasons"] = reasons
+    snap.update(source_state())
+    snap["contention_reasons"] = pre_run_reasons(snap)
+    snap["contended"] = bool(snap["contention_reasons"])
     return snap
+
+
+def pre_run_reasons(snapshot):
+    reasons = []
+    cpu, gpu = snapshot.get("other_cpu_pct"), snapshot.get("gpu_util_pct")
+    if cpu is None or gpu is None or snapshot.get("low_power_mode") is None:
+        reasons.append("missing utilization or power measurements")
+    if cpu is not None and cpu >= 10:
+        reasons.append(f"other processes use {cpu:.0f}% CPU")
+    if gpu is not None and gpu > 5:
+        reasons.append(f"GPU busy ({gpu}%)")
+    if "AC Power" not in (snapshot.get("power") or ""):
+        reasons.append("not on AC power")
+    if snapshot.get("low_power_mode"):
+        reasons.append("Low Power Mode on")
+    return reasons
 
 
 def checkpoint_id(path: Path) -> dict:
@@ -119,8 +125,9 @@ def checkpoint_id(path: Path) -> dict:
     return {"file": "/".join(file.parts[-2:]), "sha256": digest}
 
 
-def environment() -> dict:
+def source_state() -> dict:
     root = RESULTS.parent
+
     def git(*args):
         try:
             result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=20)
@@ -129,9 +136,12 @@ def environment() -> dict:
         return result.stdout.strip() if result.returncode == 0 else None
 
     status = git("status", "--porcelain", "--", ".", ":(exclude)results")
+    return {"git_commit": git("rev-parse", "--short", "HEAD"), "git_dirty": bool(status) if status is not None else None}
+
+
+def environment() -> dict:
     env = {
-        "git_commit": git("rev-parse", "--short", "HEAD"),
-        "git_dirty": bool(status) if status is not None else None,
+        **source_state(),
         "machine": _sh("sysctl -n machdep.cpu.brand_string").strip() if MAC
         else _sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip(),
         "gpu": None if MAC else _sh("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader").strip(),
@@ -152,7 +162,6 @@ def environment() -> dict:
         except (KeyError, ValueError, StopIteration, TypeError):
             env["gpu_cores"] = None
     for package in ("mlx", "torch", "transformers", "coremltools", "numpy", "pillow", "sentencepiece"):
-
         try:
             env[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -198,13 +207,21 @@ def _contended_after(after: dict | None) -> bool:
 
 def record(name: str, result: dict, before: dict, after: dict | None = None, out: Path | None = None) -> dict:
     env = environment()
-    reasons = list(before["contention_reasons"])
+    reasons = pre_run_reasons(before)
     if _contended_after(after):
         reasons.append("post-run CPU measurement missing or busy")
     if not re.fullmatch(r"[0-9a-f]{7,40}", env["git_commit"] or "") or env["git_dirty"] is not False:
         reasons.append("unknown or dirty source revision")
     if not all(env.get(k) for k in ("machine", "gpu", "mem_gb", "os", "python")) or (MAC and not env.get("gpu_cores")):
         reasons.append("incomplete hardware or software identification")
+    if any(not snap or snap.get("git_commit") != env["git_commit"] or snap.get("git_dirty") is not False
+           for snap in (before, after)):
+        reasons.append("source revision unavailable or changed during measurement")
+    controls = ("checkpoint", "input_seed", "boundary", "cams", "prompt_tokens")
+    if result.get("kind") != "component profile":
+        controls += ("horizon", "steps", "dtype", "noise_seed")
+    if any(result.get(k) is None for k in controls):
+        reasons.append("missing workload, precision, seed or measurement boundary")
     if result.get("warmup", 0) < 5 or result.get("iters", 0) < 30:
         reasons.append("requires five warmups and thirty timed calls")
     rec = {
