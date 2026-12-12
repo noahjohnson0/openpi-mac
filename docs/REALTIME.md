@@ -262,9 +262,12 @@ checks exercised split-KV RTC and checked synchronous action traces against the
 pinned client. [Standalone functional records](../results/rtc_validation.jsonl),
 [verification driver](../bench/rtc_verify.py)
 
-Metal INT8 Gemma prefill runs on hardware with Metal tensor units. Its RTC
-integration test is conditional on that capability. The M4 Pro verification
-exercised MLX affine expert quantization. [Metal INT8 integration test](../tests/test_serving.py)
+On M5 Max, the calibrated native Metal INT8 test passed its projection and
+BF16 agreement checks and exercised RTC through the quantized prefill. The
+native WebSocket fixture also returned finite towel actions and preserved its
+committed prefix exactly with the generated adapter. Both checks ran under
+the GPU lock at `348248e`. [Native test report](../results/rtc_native_metal_test.xml),
+[WebSocket action record and environment](../results/rtc_validation.jsonl)
 
 ### Synchronous parity (historical_unverified)
 
@@ -497,6 +500,19 @@ adapter and normalization statistics.
 mkdir -p .scratch
 flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python bench/rtc_verify.py \
     --out .scratch/towel-rtc-verification.jsonl
+```
+
+On an Apple GPU with Metal tensor units, add `--metal-int8` to run the same
+functional fixture with native INT8 Gemma prefill. Use a fresh output file.
+The check verifies finite WebSocket actions and reproduces the committed prefix
+in wire units. The calibrated dummy-model test checks the native projection
+types, plain-action error against BF16 and the guided sampler under the same hardware.
+
+```bash
+flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python -m pytest \
+    tests/test_serving.py -q -k calibrated_int8_policy_matches_dummy_bf16
+flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python bench/rtc_verify.py \
+    --metal-int8 --out .scratch/towel-rtc-metal-int8.jsonl
 ```
 
 ### Literature runs
