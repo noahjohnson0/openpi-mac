@@ -194,12 +194,11 @@ INT8 score lies inside that acceptance interval. The run used ten tasks with
 ### Corrected configuration timing
 
 The corrected H10 path measured **66.92 ms end to end** and **66.79 ms
-prepared** on the same M5 Max Mac Studio, checkpoint, images, tokens, and noise
-as the FlashRT comparison. The end-to-end median is 16.1% lower
-than tuned MLX BF16 and 0.71 ms lower than FlashRT INT8. The prepared
-median is 0.53 ms lower than FlashRT INT8. The H50 rows
-use BF16 Gemma down projections and describe fixed-shape timing and action
-fidelity. The closed-loop evaluation used the H10 LIBERO configuration.
+prepared** at the synthetic two-camera shape on the M5 Max Mac Studio.
+The end-to-end median is 16.1% lower than the tuned MLX BF16 control
+from this sweep. The H50 rows use BF16 Gemma down projections and
+packed expert attention. They measure fixed-shape latency. The earlier H50
+action-error rows used split-KV. Closed-loop acceptance applies to the H10 LIBERO configuration.
 
 Each row summarizes three official runs with five warmups and 30 timed calls.
 The sweep interleaved configurations within each round under the GPU lock.
@@ -208,7 +207,7 @@ The environment records show macOS indexing disabled and
 before the complete sweep because it had been using a full CPU core while
 indexing was disabled. The harness recorded both settings and retried
 contended attempts. Only official records at `e1e7206` contribute to the table.
-The timing records retain the original run revision `7d80f4f` in `env.measured_git_commit`. Published revision `e1e7206` has the same executable files and portable paths in the archived rollout command.
+Published revision `e1e7206` has the same executable files used for the sweep. The rollout command archived at that revision uses portable paths.
 [Post-fix timing records](../results/mlx_int8_corrected.jsonl)
 
 | Cameras | Horizon | Policy | Boundary | p50 (ms) | Spread (ms) | p90 (ms) | Prefill (ms) | Denoise (ms) | Label | Commit |
@@ -1012,7 +1011,7 @@ export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
 mkdir -p .scratch
 scratch="$PWD/.scratch"
 git worktree add --detach "$scratch/openpi-benchmark" db4ee1f80e105de19a52707c5dbff00696a02b43
-cp bench/compare_flashrt_smoothquant.py "$scratch/"
+git show f20112d:bench/compare_flashrt_smoothquant.py > "$scratch/compare_flashrt_smoothquant.py"
 git clone --filter=blob:none https://github.com/flashrt-project/FlashRT.git "$scratch/FlashRT"
 git -C "$scratch/FlashRT" switch --detach b774cc11bb866e1a593581ba889645b184c9f5e1
 (

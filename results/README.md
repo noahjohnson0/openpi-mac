@@ -36,4 +36,4 @@ The rollout client used upstream’s LIBERO entry point through the macOS render
 
 The former MPS sweep lacks a source revision and one action file was overwritten by a different camera configuration. The CUDA runs lack a source revision. Several older MLX and fidelity runs used a dirty tree or cite an unresolvable revision. A separate bf16 fidelity summary has a sample count and metrics but lacks the executing commit and run telemetry. Those data are retained in Git history at `1a9f936:results/` and excluded from the active evidence set. The surviving historical action arrays there are lossless NumPy conversions. The earlier clean revision corresponding to former `90a67c8` is `711b63b`; that mapping cannot reconstruct the uncommitted changes.
 
-The timing records retain the original run revision `7d80f4f` in `env.measured_git_commit`. Published revision `e1e7206` has the same executable files and portable paths in the archived rollout command.
+Published revision `e1e7206` has the same executable files used for the corrected timing sweep. The rollout command archived at that revision uses portable paths.

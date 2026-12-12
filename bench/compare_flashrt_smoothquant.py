@@ -1,6 +1,7 @@
 """Matched BF16/SmoothQuant replay on the standalone OpenPI Mac checkout."""
 import argparse
 from collections import Counter
+import dataclasses
 import hashlib
 import json
 import os
@@ -11,17 +12,18 @@ import time
 import harness
 import mlx.core as mx
 import numpy as np
-from openpi_mac.config import CHECKPOINT_DIR
+from openpi_mac.config import CHECKPOINT_DIR, TOKENIZER_PATH
+from openpi_mac.inference_options import add_mlx_args, policy_from_options
 from openpi_mac.mlx_pi.convert import load_pretrained
 from openpi_mac.mlx_pi.parity import metrics
-from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, fuse_projections, kn_layout, to_model_pixels
+from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, to_model_pixels
 from openpi_mac.sample import PROMPT, fixed_inputs
 from openpi_mac.tokenizer import PaligemmaTokenizer
 import torch
 
 STEPS = 10
 CALIBRATION_SEEDS = (1, 2, 3, 4)
-BACKENDS = ("mlx-bf16", "flashrt-bf16", "flashrt-int8")
+BACKENDS = ("mlx-bf16", "mlx-int8", "flashrt-bf16", "flashrt-int8")
 
 
 def token_ids(tokenizer, state, horizon):
@@ -33,29 +35,32 @@ def normalized_pixels(images):
     return np.stack([to_model_pixels(image) for image in images.values()])
 
 
-def mlx_calls(args, tokenizer, images, state, noise, tokens, pixels):
+def mlx_calls(args, images, state, noise, tokens, pixels, *, quantized):
     model = load_pretrained(CHECKPOINT_DIR, dtype="bfloat16", action_horizon=args.horizon)
-    fuse_projections(model, parts=("expert",))
-    kn_layout(model, parts=("vlm",))
-    policy = Policy(model, tokenizer, PolicyConfig(
-        num_steps=STEPS, discrete_state_input=args.horizon == 50, token_bucket=0,
-        fused_vlm_norm=True, fused_expert_residual=True, siglip_pad_heads=True,
-        siglip_gelu_fp32=False, expert_attention="packed", evaluation="overlap",
-    ))
+    parser = argparse.ArgumentParser(add_help=False)
+    add_mlx_args(parser)
+    flags = ["--tuned"]
+    if quantized:
+        prefill_mode = "metal-int8" if args.horizon == 10 else "metal-int8-selective"
+        expert_layout = "split-kv" if args.horizon == 10 else "packed"
+        flags.extend(["--prefill-quant", prefill_mode, "--prefill-calibration", str(args.mlx_calibration),
+                      "--expert-attention", expert_layout])
+    policy = policy_from_options(model, parser.parse_args(flags), discrete_state_input=args.horizon == 50)
+    device_tokens, key_mask, length, st = policy._prepare_prompt(len(images), PROMPT, state)
+    np.testing.assert_array_equal(np.array(device_tokens[0]), tokens)
     prefill = mx.compile(policy._prefill_embedded)
-    lang = np.array(policy._embed_language(mx.array(tokens[None])).astype(mx.float32))
-    state_host = np.pad(state, (0, model.cfg.action_dim - state.size))[None]
-    length = (len(images) * model.cfg.vision.num_patches) + len(tokens)
+    lang = np.array(policy._embed_language(device_tokens).astype(mx.float32))
+    state_host = np.array(st)
 
     def prepared():
-        kv = prefill(mx.array(pixels), mx.array(lang, dtype=model.dtype), None)
+        kv = prefill(mx.array(pixels), mx.array(lang, dtype=model.dtype), key_mask)
         mx.async_eval(kv)
-        actions = policy._denoise(kv, None, length, mx.array(state_host), mx.array(noise))
-        mx.eval(kv)
+        actions = policy._denoise(kv, key_mask, length, mx.array(state_host), mx.array(noise))
         mx.eval(actions)
         return np.array(actions[0])
 
-    return lambda: policy(images, PROMPT, state, noise), prepared
+    config = dataclasses.asdict(policy.cfg)
+    return (lambda: policy(images, PROMPT, state, noise), prepared), config
 
 
 def flashrt_calls(args, tokenizer, images, state, noise, tokens, pixels):
@@ -137,9 +142,15 @@ def main():
     ap.add_argument("--horizon", type=int, choices=[10, 50], required=True)
     ap.add_argument("--cams", type=int, choices=[2, 3], required=True)
     ap.add_argument("--reference", type=Path, required=True)
+    ap.add_argument("--mlx-calibration", type=Path, help="calibrated MLX prefix input maxima")
+    ap.add_argument("--max-retries", type=int, default=12, help="contended attempts allowed per round")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--mode", choices=["reference", "check", "benchmark"], default="benchmark")
     args = ap.parse_args()
+    if args.max_retries < 0:
+        ap.error("--max-retries must be nonnegative")
+    if args.mode != "reference" and args.mlx_calibration is None:
+        ap.error("--mlx-calibration is required when comparing INT8 backends")
     torch.set_num_threads(4)
 
     images, state, noise = fixed_inputs(cams=args.cams, action_horizon=args.horizon)
@@ -166,11 +177,12 @@ def main():
         for name, val in (("pixels", pixels), ("tokens", tokens), ("noise", noise)):
             np.testing.assert_array_equal(reference[name], val)
         truth = reference["actions"]
-    mlx = mlx_calls(args, tokenizer, images, state, noise, tokens, pixels)
+    mlx_bf16, mlx_bf16_cfg = mlx_calls(args, images, state, noise, tokens, pixels, quantized=False)
+    mlx_int8, mlx_int8_cfg = mlx_calls(args, images, state, noise, tokens, pixels, quantized=True)
     flash_bf16, flash_int8, meta = flashrt_calls(args, tokenizer, images, state, noise, tokens, pixels)
     calls = {}
     outputs = {}
-    for backend, (e2e, prepared) in zip(BACKENDS, (mlx, flash_bf16, flash_int8), strict=True):
+    for backend, (e2e, prepared) in zip(BACKENDS, (mlx_bf16, mlx_int8, flash_bf16, flash_int8), strict=True):
         calls[backend, "end-to-end"] = e2e
         calls[backend, "prepared"] = prepared
         output = e2e()
@@ -184,26 +196,41 @@ def main():
         "cams": args.cams, "horizon": args.horizon, "steps": STEPS, "prompt_tokens": len(tokens),
         "prefix_tokens": 256 * args.cams + len(tokens), "driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "fp32_reference_sha256": hashlib.sha256(args.reference.read_bytes()).hexdigest(),
-        "mlx_siglip_gelu_fp32": False, **meta,
+        "checkpoint": harness.checkpoint_id(CHECKPOINT_DIR), "tokenizer": harness.checkpoint_id(TOKENIZER_PATH),
+        "image_shape": [224, 224, 3], "input_seed": 0, "noise_seed": 0, **meta,
     }
     print(json.dumps({**info, "accuracy": errors}), flush=True)
     if args.mode == "check":
         return
 
+    backend_info = {
+        "mlx-bf16": {"mlx_policy": mlx_bf16_cfg, "weight_precision": "bf16"},
+        "mlx-int8": {"mlx_policy": mlx_int8_cfg, "weight_precision": "mixed int8/bf16",
+                     "mlx_calibration_sha256": hashlib.sha256(args.mlx_calibration.read_bytes()).hexdigest()},
+        "flashrt-bf16": {"weight_precision": "bf16"},
+        "flashrt-int8": {"weight_precision": "mixed int8/bf16"},
+    }
     order = list(calls)
     for rnd in range(3):
-        offset = rnd * 2
+        offset = rnd * 3
         pending = order[offset:] + order[:offset]
+        retries = 0
+        attempts = Counter()
         while pending:
             backend, boundary = pending.pop(0)
+            attempts[backend, boundary] += 1
             time.sleep(4)
             before = harness.system_snapshot()
             result = harness.time_it(calls[backend, boundary], warmup=5, iters=30)
             after = harness.system_snapshot()
-            result.update(info, backend=backend, boundary=boundary, round=rnd + 1, accuracy=errors[backend])
+            result.update(info, **backend_info[backend], backend=backend, dtype="bfloat16", boundary=boundary,
+                          round=rnd + 1, attempt=attempts[backend, boundary], accuracy=errors[backend])
             name = f"{backend}_{boundary}_c{args.cams}_h{args.horizon}"
             rec = harness.record(name, result, before, after, out=args.out)
             if rec["label"] != "official":
+                if retries >= args.max_retries:
+                    raise SystemExit(f"official-run retry budget exhausted in round {rnd + 1}")
+                retries += 1
                 pending.append((backend, boundary))
 
 
