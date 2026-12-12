@@ -1100,8 +1100,8 @@ the same build and SmoothQuant protocol as the earlier comparison.
 
 Corrected MLX INT8 had the lowest median in both boundaries at all three shapes.
 At two cameras and horizon 10, its end-to-end median was 0.33 ms lower than
-FlashRT INT8 and its prepared median was 1.73 ms lower. The three official
-run ranges were disjoint at that shape. The sweep retained 72 official runs and
+FlashRT INT8 and its prepared median was 1.73 ms lower. The two INT8 run
+ranges were disjoint within each boundary at that shape. The sweep retained 72 official runs and
 28 contended attempts.
 
 The driver checks that the end-to-end and prepared paths return exactly the
