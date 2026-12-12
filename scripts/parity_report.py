@@ -34,13 +34,17 @@ def main() -> None:
     ap.add_argument("--sparse", action="store_true", help="padded (non-dense) prefix path")
     args = ap.parse_args()
     model = load_pretrained(args.ckpt, dtype=args.dtype)
-    res = compare(model, np.load(os.path.expanduser(args.ref)), dense=not args.sparse)
+    with np.load(os.path.expanduser(args.ref)) as reference:
+        ref_model = str(reference["reference_model"]) if "reference_model" in reference else "unrecorded"
+        res = compare(model, reference, dense=not args.sparse)
     groups: dict[str, float] = {}
     for k, v in res.items():
+        if not np.isfinite(list(v.values())).all():
+            raise ValueError(f"nonfinite parity metric in {k}")
         g = k.split("_")[0]
         groups[g] = max(groups.get(g, 0.0), v["rel_rms"])
     print(json.dumps({
-        "ckpt": args.ckpt, "dtype": model.cfg.dtype, "dense": not args.sparse, "mlx": mx.__version__,
+        "reference_model": ref_model, "ckpt": args.ckpt, "dtype": model.cfg.dtype, "dense": not args.sparse, "mlx": mx.__version__,
         "MLX_ENABLE_TF32": os.environ.get("MLX_ENABLE_TF32", "default"),
         "worst_rel_rms": {g: float(f"{v:.3g}") for g, v in groups.items()},
         "velocity_step0": {k: float(f"{v:.4g}") for k, v in res["velocity_step0"].items()},

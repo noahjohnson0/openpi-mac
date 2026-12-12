@@ -8,6 +8,7 @@ the first denoise step, the first-step velocity, and the final action chunk.
 """
 
 import argparse
+import json
 from pathlib import Path
 import time
 
@@ -17,7 +18,7 @@ import torch
 from openpi_mac.config import CHECKPOINT_DIR
 from openpi_mac.config import Pi0Config
 from openpi_mac.tokenizer import PaligemmaTokenizer
-from openpi_mac.torch_model import pi0_pytorch as P
+from openpi_mac.torch_model.pi0_pytorch import PI0Pytorch
 from openpi_mac.torch_policy import load_model
 from openpi_mac.torch_policy import make_observation
 
@@ -34,6 +35,7 @@ def main():
     ap.add_argument("--key-prefix", default="")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--upstream", action="store_true", help="use pinned openpi PyTorch in the CPU conversion environment")
     args = ap.parse_args()
 
     pi05 = not args.pi0
@@ -41,13 +43,21 @@ def main():
     ckpt = Path(args.ckpt).expanduser()
     ckpt = ckpt / "model.safetensors" if ckpt.is_dir() else ckpt
     device = torch.device(args.device)
-    model = load_model(cfg, checkpoint=ckpt, device=device, key_prefix=args.key_prefix)
+    config_path = ckpt.parent / "config.json"
+    if config_path.is_file():
+        cfg.action_horizon = json.loads(config_path.read_text()).get("action_horizon", cfg.action_horizon)
+    factory = PI0Pytorch
+    if args.upstream:
+        from openpi.models_pytorch.pi0_pytorch import PI0Pytorch as UpstreamPi0
+
+        factory = UpstreamPi0
+    model = load_model(cfg, checkpoint=ckpt, device=device, key_prefix=args.key_prefix, model_factory=factory)
     tok = PaligemmaTokenizer(cfg.max_token_len)
     images, state, noise_np = fixed_inputs(action_horizon=cfg.action_horizon)
     obs = make_observation(images, PROMPT, state, tok, device, pi05=pi05)
     noise = torch.from_numpy(noise_np).to(device)
 
-    rec = {}
+    rec = {"reference_model": np.array(factory.__module__), "steps": np.array(args.steps)}
     pwe = model.paligemma_with_expert
     hooks = []
     feats = []

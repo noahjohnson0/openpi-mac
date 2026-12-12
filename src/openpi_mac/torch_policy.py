@@ -40,6 +40,7 @@ def load_model(
     device: torch.device | str = "mps",
     key_prefix: str = "",
     tensor_source=None,
+    model_factory=PI0Pytorch,
 ) -> PI0Pytorch:
     """Build PI0Pytorch and stream weights in key by key (keeps peak RAM near one model copy).
 
@@ -49,7 +50,7 @@ def load_model(
     config = config or Pi0Config()
     device = torch.device(device)
     t0 = time.perf_counter()
-    model = PI0Pytorch(config)
+    model = model_factory(config)
     params = dict(model.named_parameters())
     loaded = set()
     if tensor_source is None:
