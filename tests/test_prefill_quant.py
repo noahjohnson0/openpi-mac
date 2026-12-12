@@ -63,3 +63,54 @@ def test_metal_int8_matches_integer_reference_for_model_width(width, block):
         np.testing.assert_array_equal(actual, expected)
     else:
         np.testing.assert_allclose(actual, expected, rtol=0.008, atol=2e-5)
+
+
+def test_block_hadamard_preserves_linear_products():
+    from openpi_mac.mlx_pi.prefill_quant import _rotate_blocks
+
+    rng = np.random.default_rng(3)
+    x = mx.array(rng.normal(size=(10, 256)).astype(np.float32))
+    w = mx.array(rng.normal(size=(32, 256)).astype(np.float32))
+    np.testing.assert_allclose(_rotate_blocks(x, 128) @ _rotate_blocks(w, 128).T,
+                               x @ w.T, atol=3e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not has_tensor_units(), reason="requires Metal tensor units")
+def test_rotated_int8_handles_smoothquant_and_groups():
+    x = mx.random.normal((10, 512)).astype(mx.bfloat16)
+    linear = nn.Linear(512, 128, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    maxima = mx.max(mx.abs(x.astype(mx.float32)), axis=0)
+    rotated = _Int8Linear(linear, maxima, 0.5, block_size=256, rotation_width=128)
+    error = metrics(np.array(rotated(x).astype(mx.float32)), np.array(linear(x).astype(mx.float32)))
+    assert error["rel_rms"] < 0.02, error
+
+
+@pytest.mark.parametrize("mode", ["mxfp8", "mxfp8-a8", "split-k-nax", "hadamard-int8"])
+def test_expert_projection_modes_with_non_aligned_k(mode):
+    from openpi_mac.mlx_pi.expert_linear import _NativeQuantizedLinear, _SplitKLinear
+
+    if not has_tensor_units():
+        pytest.skip("requires M5 projection kernels")
+    rng = np.random.default_rng(4)
+    linear = nn.Linear(272, 64, bias=False)
+    linear.weight = mx.array(rng.normal(0, 0.06, (64, 272)), dtype=mx.bfloat16)
+    x = mx.array(rng.normal(size=(1, 10, 272)), dtype=mx.bfloat16)
+    expected = np.array(linear(x).astype(mx.float32))
+    if mode == "split-k-nax":
+        candidate = _SplitKLinear(linear)
+    elif mode == "hadamard-int8":
+        candidate = _Int8Linear(linear, None, 0.5, rotation_width=16)
+    else:
+        candidate = _NativeQuantizedLinear(linear, mode)
+    actual = np.array(candidate(x).astype(mx.float32))
+    error = metrics(actual, expected)
+    assert error["rel_rms"] < (0.008 if mode == "split-k-nax" else 0.055), error
+
+
+def test_gemv_wide_projection_matches_plain_matmul():
+    from openpi_mac.mlx_pi.expert_linear import _GemvWideLinear
+
+    x = mx.random.normal((1, 50, 64))
+    linear = nn.Linear(64, 128, bias=False)
+    np.testing.assert_allclose(_GemvWideLinear(linear)(x), linear(x), atol=2e-6, rtol=1e-5)

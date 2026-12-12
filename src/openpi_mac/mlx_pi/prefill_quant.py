@@ -162,8 +162,13 @@ def _int8_matmul():
     )
 
 
+def _rotate_blocks(x: mx.array, width: int) -> mx.array:
+    return mx.hadamard_transform(x.reshape(-1, width)).reshape(x.shape)
+
+
 class _Int8Linear(nn.Module):
-    def __init__(self, linear: nn.Linear, maxima: mx.array | None, alpha: float, block_size: int | None = None):
+    def __init__(self, linear: nn.Linear, maxima: mx.array | None, alpha: float, block_size: int | None = None,
+                 *, rotation_width: int | None = None):
         super().__init__()
         w = linear.weight.astype(mx.float32)
         if maxima is None:
@@ -182,6 +187,11 @@ class _Int8Linear(nn.Module):
         if self.padded_width * 127**2 >= 2**31:
             raise ValueError("INT8 projection exceeds the INT32 accumulator range")
         self.block_size = block_size
+        self.rotation_width = rotation_width
+        if rotation_width is not None:
+            if w.shape[-1] % rotation_width or (block_size is not None and block_size % rotation_width):
+                raise ValueError("Hadamard blocks must divide the original width and INT8 scale groups")
+            w = _rotate_blocks(w, rotation_width)
         if block_size is not None and (self.bias is not None or w.shape[-1] % block_size or block_size % 128):
             raise ValueError("grouped INT8 requires bias-free projections with aligned input width")
         widths = self.padded_width if block_size is None else block_size
@@ -198,6 +208,11 @@ class _Int8Linear(nn.Module):
         scale_input = self.inverse if self.inverse is not None else mx.ones((2,), dtype=mx.float32)
         width, threads = self.padded_width, 256
         smooth = self.inverse is not None
+        if self.rotation_width is not None:
+            x = x.astype(mx.float32)
+            if smooth:
+                x = x * scale_input
+            x, smooth = _rotate_blocks(x, self.rotation_width), False
         if self.block_size is not None:
             # Consecutive blocks in a token row keep their original storage
             # order. The GEMM reads the scale of each block independently.
@@ -237,6 +252,7 @@ class _Int8Linear(nn.Module):
 
 def quantize_prefill(
     model: Pi0, calibration: str | Path | None, alpha: float = 0.5, *, grouped_down: bool = True,
+    hadamard_down: bool = False,
 ) -> None:
     """Quantize Gemma prefix projections while preserving BF16 vision.
 
@@ -257,17 +273,18 @@ def quantize_prefill(
             return layer
         if path.startswith("vision."):
             return layer
-        block_size = None
+        block_size = rotation_width = None
         if path.endswith(".down_proj"):
             width = layer.weight.shape[-1]
-            if not grouped_down or width <= 4096 or width % 4096:
+            if not (grouped_down or hadamard_down) or width <= 4096 or width % 4096:
                 return layer
             block_size = 4096
+            rotation_width = 128 if hadamard_down else None
         # These projections share one activation before fusion.
         source = path.replace(".qkv_proj", ".k_proj").replace(".gate_up_proj", ".gate_proj")
         observed = None if maxima is None else maxima.get(source)
         if maxima is not None and (observed is None or observed.shape != (layer.weight.shape[-1],)):
             raise ValueError(f"calibration is missing a matching input scale for {path}")
-        return _Int8Linear(layer, observed, alpha, block_size)
+        return _Int8Linear(layer, observed, alpha, block_size, rotation_width=rotation_width)
 
     model.update_modules(tree_map_with_path(replace, model.leaf_modules(), is_leaf=nn.Module.is_module))

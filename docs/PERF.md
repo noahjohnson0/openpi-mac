@@ -1157,6 +1157,70 @@ flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" \
     done'
 ```
 
+## Flow steps and inference kernel experiments
+
+The flow-step pilot used the `pi05_libero` fine-tune and its grouped INT8
+calibration on the M5 Max Mac Studio with MLX and mlx-metal 0.32.5.
+The two-camera, horizon-10 fixture uses the fixed seed-zero observation, and
+the 16-input action-error check compares the raw 32-channel chunks with
+10-step FP32. The timing rows summarize three official medians with five
+warmups and 30 timed calls each at `a681db8`. The error pilot used TF32 off for
+both policies. The timing sweep used the default precision environment.
+The full LIBERO-10 gates for the shorter schedules are pending.
+[Timing attempts](../results/flow_steps_timing.jsonl) · [Action errors](../results/flow_steps_accuracy.jsonl)
+
+| Flow steps | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS vs FP32 | Mean relative RMS, 16 inputs |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 67.07 (66.92–67.07) | 67.12 | 44.64 | 22.01 | 1.76% | 2.08% |
+| 5 | 56.05 (56.05–56.07) | 56.13 | 44.57 | 11.10 | 4.56% | 6.87% |
+| 2 | 49.56 (49.55–49.57) | 49.61 | 44.55 | 4.63 | 19.21% | 33.50% |
+| 1 | 47.35 (47.33–47.38) | 47.42 | 44.53 | 2.46 | 94.54% | 80.15% |
+
+A one-trial setup check completed. A full control was interrupted during the
+PR review. The replay starts each schedule from the first task with client
+seed 7 and server seed 0. A shorter schedule qualifies for LIBERO-10 only if
+its 95% Wilson interval overlaps the 10-step control's interval.
+[Setup check](../results/flow_steps_smoke.jsonl)
+
+### Individual levers
+
+- Post-SigLIP pruning ranks image tokens per view using the last layer's
+  mean-query attention distribution. It retains the original positions for
+  those tokens, all text positions and the expert's position offset. The
+  sweep compares 75%, 50%, and 25% retention with the full prefix.
+  [JPT-Pruner](https://arxiv.org/abs/2612.05108)
+- Hadamard projections apply the same normalized block transform to weights
+  and activations after any SmoothQuant scaling. The down-projection sweep
+  keeps grouped W8A8 fixed at horizon 10 and tests the rotated W8A8 down
+  projections against BF16 down at horizon 50. The expert experiment
+  replaces its attention and MLP projections, leaving adaRMS and action
+  heads at the original precision. [FoldQuantVLA](https://arxiv.org/abs/2609.24433)
+- MLX 0.32.5 exposes activation quantization through
+  `Linear.to_quantized(quantize_input=True)` for MXFP8 and NVFP4. The
+  expert sweep compares MXFP8 weights with and without MXFP8 activations.
+  The BF16 alternatives are split-K TensorOps and grouping horizon-50
+  queries into 2–15 rows for MLX's `gemv_wide` dispatch. The optional
+  oMLX variant uses its 8-bit affine-weight kernel for 9–48 rows.
+  [MLX v0.32.5](https://github.com/ml-explore/mlx/releases/tag/v0.32.5) · [MLX Metal GEMM dispatch](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/matmul.cpp) · [oMLX skinny QMM](https://github.com/jundot/omlx/blob/954f00a449c81aef5a8e2d01d867cace93af6324/omlx/custom_kernels/nax_skinny_qmm.py)
+
+### Run the individual comparisons
+
+Use the base and LIBERO calibration files from
+[calibration setup](#calibration-setup). Run each phase on an idle Studio.
+The phases acquire the GPU lock. To add the oMLX variant, put its pinned source
+checkout under `.scratch` and set `OPENPI_MAC_OMLX_SOURCE`.
+
+```bash
+uv sync --locked --python 3.12 --group dev --extra torch --extra bench
+uv pip install --python .venv/bin/python mlx==0.32.5
+git clone --filter=blob:none https://github.com/jundot/omlx.git .scratch/omlx
+git -C .scratch/omlx switch --detach 954f00a449c81aef5a8e2d01d867cace93af6324
+export OPENPI_MAC_OMLX_SOURCE="$PWD/.scratch/omlx"
+for study in prune down expert gates; do
+    bash bench/speed_next.sh "$study"
+done
+```
+
 ## Reproduction
 
 Run these commands at the repository root in Bash. Install the lock utility with `brew install flock` on macOS. The [README](../README.md#run-it) creates the LIBERO assets and the CPU conversion environment. Set the cache root once per shell.

@@ -18,18 +18,25 @@ class SiglipAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.width, cfg.width)
         self.out_proj = nn.Linear(cfg.width, cfg.width)
 
-    def __call__(self, x: mx.array, *, pad_heads: bool = False) -> mx.array:
+    def __call__(self, x: mx.array, *, pad_heads: bool = False, score_tokens: bool = False):
         b, n, _ = x.shape
 
         def heads(t):
             return t.reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
 
         q, k, v = heads(self.q_proj(x)), heads(self.k_proj(x)), heads(self.v_proj(x))
+        scale = self.head_dim**-0.5
+        if score_tokens:
+            # Rank keys by the mean-query attention distribution in each head.
+            query = mx.mean(q.astype(mx.float32), axis=-2, keepdims=True)
+            logits = mx.sum(query * k.astype(mx.float32), axis=-1) * scale
+            scores = mx.mean(mx.softmax(logits, axis=-1), axis=1)
         if pad_heads and self.head_dim == 72 and x.dtype in (mx.bfloat16, mx.float16):
             pad = [(0, 0)] * 3 + [(0, 24)]
             q, k, v = (mx.pad(t, pad) for t in (q, k, v))
-        o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5)
-        return self.out_proj(o[..., : self.head_dim].transpose(0, 2, 1, 3).reshape(b, n, -1))
+        o = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
+        out = self.out_proj(o[..., : self.head_dim].transpose(0, 2, 1, 3).reshape(b, n, -1))
+        return (out, scores) if score_tokens else out
 
 
 class SiglipMLP(nn.Module):
@@ -56,9 +63,15 @@ class SiglipLayer(nn.Module):
         self.layer_norm2 = nn.LayerNorm(cfg.width, eps=cfg.eps)
         self.mlp = SiglipMLP(cfg)
 
-    def __call__(self, x: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True) -> mx.array:
-        x = x + self.self_attn(self.layer_norm1(x), pad_heads=pad_heads)
-        return x + self.mlp(self.layer_norm2(x), gelu_fp32=gelu_fp32)
+    def __call__(self, x: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True, score_tokens: bool = False):
+        normed = self.layer_norm1(x)
+        if score_tokens:
+            out, scores = self.self_attn(normed, pad_heads=pad_heads, score_tokens=True)
+        else:
+            out = self.self_attn(normed, pad_heads=pad_heads)
+        x = x + out
+        x = x + self.mlp(self.layer_norm2(x), gelu_fp32=gelu_fp32)
+        return (x, scores) if score_tokens else x
 
 
 class SiglipEmbeddings(nn.Module):
@@ -84,11 +97,18 @@ class SiglipVision(nn.Module):
         self.checkpoint = False
         self.dtype = mx.bfloat16  # compute dtype for the encoder; set by Pi0
 
-    def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True) -> mx.array:
+    def __call__(self, pixels_nhwc: mx.array, *, pad_heads: bool = False, gelu_fp32: bool = True,
+                 keep_tokens: int | None = None):
         """pixels in [-1, 1], [N, 224, 224, 3] -> [N, 256, out_width] (no 1/sqrt(d) scaling, as openpi)."""
         x = self.embeddings(pixels_nhwc)
         x = x.astype(self.dtype)
+        if keep_tokens is not None:
+            for layer in self.layers[:-1]:
+                x = layer(x, pad_heads=pad_heads, gelu_fp32=gelu_fp32)
+            x, scores = self.layers[-1](x, pad_heads=pad_heads, gelu_fp32=gelu_fp32, score_tokens=True)
+            selected = mx.sort(mx.argsort(scores, axis=1)[:, -keep_tokens:], axis=1)
+            x = mx.take_along_axis(x, selected[..., None], axis=1)
+            return self.projector(self.post_layernorm(x)), selected
         for layer in self.layers:
             x = mx.checkpoint(layer)(x) if self.checkpoint else layer(x, pad_heads=pad_heads, gelu_fp32=gelu_fp32)
-        x = self.post_layernorm(x)
-        return self.projector(x)
+        return self.projector(self.post_layernorm(x))

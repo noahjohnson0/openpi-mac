@@ -50,7 +50,7 @@ def time_mlx_policy(args, pol):
 
     images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
     tokens, key_mask, length, st = pol._prepare_prompt(len(images), PROMPT, state)
-    image_tokens = len(images) * pol.model.cfg.vision.num_patches
+    image_tokens = len(images) * pol.image_tokens_per_camera
     prefix_tokens = image_tokens + tokens.shape[-1] if key_mask is None else int(mx.sum(key_mask).item())
     splits: dict[str, list[float]] = {}
 
@@ -127,7 +127,8 @@ def time_mlx_policy(args, pol):
          "compile": not args.no_compile, "token_bucket": args.bucket,
          "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary,
          "seed": args.seed, "prompt_tokens": prefix_tokens - image_tokens, "prefix_tokens": prefix_tokens,
-         "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "action_dim": pol.model.cfg.action_dim,
+         "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "image_tokens": image_tokens,
+         "action_dim": pol.model.cfg.action_dim,
          **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (

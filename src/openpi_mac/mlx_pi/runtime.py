@@ -16,6 +16,7 @@ from PIL import Image
 
 from openpi_mac.mlx_pi.config import GEMMA_2B
 from openpi_mac.mlx_pi.config import SiglipConfig
+from openpi_mac.mlx_pi.expert_linear import ExpertLinear, set_expert_linears
 from openpi_mac.mlx_pi.gemma import AttentionLayout
 from openpi_mac.mlx_pi.model import Pi0
 from openpi_mac.mlx_pi.model import Prefix
@@ -148,10 +149,13 @@ class PolicyConfig:
     # None = the openpi default for the model (True for pi0.5).
     discrete_state_input: bool | None = None
     expert_attention: AttentionLayout = "plain"
+    expert_linear: ExpertLinear | None = None
     prefill_quant: PrefillQuant | None = None
     prefill_calibration: str | None = None
     smooth_alpha: float = 0.5
+    hadamard_down: bool = False
     siglip_pad_heads: bool = False
+    image_keep_ratio: float = 1.0
     # SigLIP GELU in float32 (as PyTorch computes it). False = bf16 GELU, used for the published LIBERO run.
     siglip_gelu_fp32: bool = True
     fused_vlm_norm: bool = False
@@ -165,6 +169,10 @@ class PolicyConfig:
     def __post_init__(self):
         if self.num_steps < 1 or self.token_bucket < 0:
             raise ValueError("steps must be positive and token bucket nonnegative")
+        if not 0 < self.image_keep_ratio <= 1:
+            raise ValueError("image_keep_ratio must be in (0, 1]")
+        if self.image_keep_ratio != 1 and (self.ane_model is not None or self.ane_gemma is not None):
+            raise ValueError("image token pruning requires MLX vision and Gemma")
 
 
 class Policy:
@@ -179,14 +187,21 @@ class Policy:
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
         if self.cfg.prefill_calibration is not None and self.cfg.prefill_quant is None:
             raise ValueError("prefill_calibration requires prefill_quant")
+        if self.cfg.hadamard_down and self.cfg.prefill_quant is None:
+            raise ValueError("Hadamard down projections require prefill quantization")
         if self.cfg.prefill_quant is not None:
             if self.cfg.ane_model is not None or self.cfg.ane_gemma is not None:
                 raise ValueError("prefill quantization requires MLX vision and Gemma")
             quantize_prefill(
                 model, self.cfg.prefill_calibration, self.cfg.smooth_alpha,
                 grouped_down=self.cfg.prefill_quant == "metal-int8" and model.cfg.action_horizon == 10,
+                hadamard_down=self.cfg.hadamard_down,
             )
             kn_layout(model, parts=("vlm",))  # The remaining BF16 linears.
+        if self.cfg.expert_linear:
+            if model.dtype != mx.bfloat16 and self.cfg.expert_linear != "gemv-wide":
+                raise ValueError("expert projection variants require a BF16 model")
+            set_expert_linears(model.expert, self.cfg.expert_linear)
         self._ane = None
         self._gemma = None
         self._reported_fallback = False
@@ -224,16 +239,31 @@ class Policy:
         return scale_language(m.vlm.embed_tokens(tokens), m.cfg.vlm.width, m.dtype)
 
     def _prefill_embedded(self, images: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
-        return self._prefill_features(self._encode(images), lang, key_mask)
+        full = self.model.cfg.vision.num_patches
+        if self.image_tokens_per_camera == full:
+            return self._prefill_features(self._encode(images), lang, key_mask)
+        feats, selected = self.model.vision(
+            images, pad_heads=self.cfg.siglip_pad_heads, gelu_fp32=self.cfg.siglip_gelu_fp32,
+            keep_tokens=self.image_tokens_per_camera,
+        )
+        image_positions = selected.astype(mx.int32) + full * mx.arange(images.shape[0])[:, None]
+        text_positions = full * images.shape[0] + mx.arange(lang.shape[1])
+        positions = mx.concatenate([image_positions.reshape(-1), text_positions])[None]
+        return self._prefill_features(feats, lang, key_mask, positions)
+
+    @property
+    def image_tokens_per_camera(self) -> int:
+        return max(1, round(self.model.cfg.vision.num_patches * self.cfg.image_keep_ratio))
 
     def _encode(self, images: mx.array) -> mx.array:
         return self.model.vision(images, pad_heads=self.cfg.siglip_pad_heads, gelu_fp32=self.cfg.siglip_gelu_fp32)
 
-    def _prefill_features(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
+    def _prefill_features(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None,
+                          positions=0) -> list[mx.array]:
         img = feats.astype(self.model.dtype).reshape(1, -1, feats.shape[-1])
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
-        return [t for kv in self.model.vlm.prefill(x, 0, mask, fused_norm=self.cfg.fused_vlm_norm) for t in kv]
+        return [t for kv in self.model.vlm.prefill(x, positions, mask, fused_norm=self.cfg.fused_vlm_norm) for t in kv]
 
     def _prefill_selected(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
         if self._gemma is None:
@@ -300,16 +330,18 @@ class Policy:
         tokens = tokens[mask.astype(bool)].astype(np.int32)
         n_tok = len(tokens)
         b = self.cfg.token_bucket
+        # Suffix RoPE starts at the unpruned prefix length. The mask tracks stored keys.
+        length = camera_count * self.model.cfg.vision.num_patches + n_tok
         if b:
             total = -(-n_tok // b) * b
             tokens = np.pad(tokens, (0, total - n_tok))
-            n_img = camera_count * self.model.cfg.vision.num_patches
+            n_img = camera_count * self.image_tokens_per_camera
             key_mask = np.zeros(n_img + total, dtype=bool)
             key_mask[: n_img + n_tok] = True
             key_mask = mx.array(key_mask[None])
-            length = mx.array([n_img + n_tok], dtype=mx.int32)
+            length = mx.array([length], dtype=mx.int32)
         else:
-            key_mask, length = None, camera_count * self.model.cfg.vision.num_patches + n_tok
+            key_mask = None
         return mx.array(tokens[None]), key_mask, length, mx.array(padded[None])
 
     def __call__(
