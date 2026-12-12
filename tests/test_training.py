@@ -195,3 +195,33 @@ def test_compiled_adamw_matches_eager_and_rejects_nonfinite(micro_sizes):
     assert trainer.optimizer.step.item() == 2
     for k, value in tree_flatten(trainer.model.trainable_parameters()):
         assert mx.array_equal(value, old_params[k]).item()
+
+
+def test_exported_towel_dataset(tmp_path):
+    from pathlib import Path
+    import runpy
+
+    pytest.importorskip("pyarrow")
+    export = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/export_towel.py"))["export"]
+    cfg = DATA_CONFIGS["towel_fold"]
+    files = []
+    for i in range(2):
+        path = tmp_path / f"episode_{i}.npz"
+        state = (np.arange(42, dtype=np.float32).reshape(3, 14) + 100 * i) / 100
+        action = state + 0.25
+        images = np.zeros((3, 224, 224, 3), np.uint8)
+        np.savez(path, state=state, action=action, high=images, left_wrist=images + 1, right_wrist=images + 2)
+        files.append(path)
+    export(files, tmp_path / "towel")
+    dataset = LeRobotDataset(tmp_path / "towel", cfg)
+    cams, state, delta, prompt = dataset[1]
+    assert prompt == cfg.serve.default_prompt and len(dataset) == 6
+    assert [int(im[0, 0, 0]) for im in cams.values()] == [0, 1, 2]
+    assert state.shape == (14,) and delta.shape == (20, 14)
+    with np.load(files[0]) as raw:
+        target = raw["action"][[1] + [2] * 19]
+    np.testing.assert_allclose(cfg.serve.outputs(delta, state), target, atol=1e-7)
+    np.testing.assert_array_equal(delta[:, [6, 13]], target[:, [6, 13]])
+    np.testing.assert_allclose(delta[:, 7:13], target[:, 7:13] - state[7:13])
+    stats = compute_stats(dataset, 1)
+    assert stats["actions"].mean.shape == stats["state"].mean.shape == (14,)

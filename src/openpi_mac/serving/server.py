@@ -118,7 +118,7 @@ def main() -> None:
     from openpi_mac.serving.policy import load_served_policy
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", required=True, help="pi05_libero, pi05_droid, or module:ServeConfig")
+    ap.add_argument("--config", required=True, help="pi05_libero, pi05_droid, towel_fold, or module:ServeConfig")
     ap.add_argument("--checkpoint", required=True, help="MLX-converted or openpi PyTorch-format checkpoint")
     ap.add_argument("--adapter", help="unmerged LoRA checkpoint file or directory")
     ap.add_argument("--norm-stats", default=None, help="norm_stats.json, or a dir with <asset_id>/norm_stats.json")

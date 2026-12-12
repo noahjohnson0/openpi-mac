@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from openpi_mac.mlx_pi.gemma import AttentionLayout
     from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
 
+from openpi_mac.serving import towel
 from openpi_mac.serving.norm import NormStats
 from openpi_mac.serving.norm import load_norm_stats
 from openpi_mac.serving.norm import normalize
@@ -93,6 +94,8 @@ class ServeConfig:
 
 # Values from openpi src/openpi/training/config.py.
 CONFIGS = {
+    "towel_fold": ServeConfig("towel_fold", towel.inputs, 14, action_horizon=20, discrete_state_input=True,
+                              asset_id="towel_fold", default_prompt=towel.TASK, outputs=towel.to_absolute, state_dims=14),
     "pi05_libero": ServeConfig("pi05_libero", libero_inputs, 7, action_horizon=10, discrete_state_input=False,
                                asset_id="physical-intelligence/libero", state_dims=8),
     "pi05_droid": ServeConfig("pi05_droid", droid_inputs, 8, action_horizon=15, discrete_state_input=True,

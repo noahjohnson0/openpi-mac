@@ -17,6 +17,7 @@ from PIL import Image, ImageEnhance
 
 from openpi_mac.mlx_pi.model import Prefix
 from openpi_mac.mlx_pi.runtime import resize_with_pad
+from openpi_mac.serving import towel
 from openpi_mac.serving.norm import normalize
 from openpi_mac.serving.policy import CONFIGS, ServeConfig, _prompt, droid_state, libero_state
 from openpi_mac.tokenizer import PaligemmaTokenizer
@@ -32,6 +33,9 @@ class DataConfig:
 
 
 DATA_CONFIGS = {
+    "towel_fold": DataConfig(CONFIGS["towel_fold"], {
+        **{k: f"observation.images.{k}" for k in towel.CAMERAS}, "state": "observation.state",
+    }, action_key="action", vector_state=towel.state, action_transform=towel.to_delta),
     "pi05_libero": DataConfig(CONFIGS["pi05_libero"], {
         "observation/image": "image", "observation/wrist_image": "wrist_image", "observation/state": "state",
     }, vector_state=libero_state),

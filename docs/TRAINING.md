@@ -1,10 +1,46 @@
 # Train a towel LoRA on Apple Silicon
 
-The training and serving config lives beside the simulator exporter in the cobot repository.
-The M4 setup uses cobot revision `3fb2ef2e6e6cc1f56107c8cd017f6b321be58ead` with
-`scripts/lora/export_lerobot.py` and
-`scripts/lora/towel_config.py`. The exporter creates LeRobot v2.1 episode parquet files
-with three embedded 224 × 224 RGB images per frame. At 10 Hz, a 20-action chunk spans two seconds.
+The built-in `towel_fold` configuration is shared by the trainer and the websocket server.
+It uses three RGB cameras at 224 × 224, two six-joint arms with grippers, and a 20-action
+horizon at 10 Hz. [Robot transforms](../src/openpi_mac/serving/towel.py)
+
+## Prepare demonstrations
+
+Record one episode per file. At each observation time, store the synchronized images, measured
+state, and the absolute command for the **next** control tick. Use the following frame-aligned
+arrays to create a LeRobot v2.1 layout with the provided exporter. Existing datasets with the
+same parquet columns and metadata can go directly to the trainer.
+
+| NPZ key | Parquet column | Shape per frame | Meaning |
+|---|---|---|---|
+| `high` | `observation.images.high` | 224 × 224 × 3 | Overhead RGB, uint8 |
+| `left_wrist` | `observation.images.left_wrist` | 224 × 224 × 3 | Left wrist RGB, uint8 |
+| `right_wrist` | `observation.images.right_wrist` | 224 × 224 × 3 | Right wrist RGB, uint8 |
+| `state` | `observation.state` | 14 | Measured left joints (6), left gap, right joints (6), right gap |
+| `action` | `action` | 14 | Next absolute joint references (rad) and commanded gaps (m), same order |
+
+For example, if the command log has one absolute target at the same timestamp as each
+observation, shift that log once when making each NPZ. For an already aligned next-command log,
+use it as `action` directly.
+
+```python
+import numpy as np
+
+next_command = np.concatenate([command[1:], command[-1:]], axis=0)
+np.savez("episode_000.npz", state=measured_state, action=next_command,
+         high=overhead_rgb, left_wrist=left_rgb, right_wrist=right_rgb)
+```
+
+With at least three episodes, run the following from the repository root. Files are assigned
+episode indices in argument order. The exporter embeds lossless PNGs, writes frame and episode
+indices, and labels the task “fold the towel in four”. [Exporter](../scripts/export_towel.py)
+
+```bash
+uv sync --locked --group dev --extra train
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+data="$cache/data/towel"
+.venv/bin/python scripts/export_towel.py --out "$data" episode_000.npz episode_001.npz episode_002.npz
+```
 
 The parquet `action` is already the **next absolute command**. The chunk begins at the current
 row and repeats the final command at the episode boundary. Before normalization, the robot
@@ -16,23 +52,18 @@ back. Use the same config and horizon on both sides.
 
 ## Reproduce the smoke run
 
-Install the trainer and point Python to the checkout containing the exporter and its config.
-Use the `d15` export described in the cobot progress log. In that export, episodes 0 and 1
-are seeds 100 and 101. Episode 2 is seed 102. Its frames are held out of both the optimizer
-and normalization. Confirm those identities in `meta/source.jsonl` when using another export.
+The example fits episodes 0 and 1 and validates on episode 2. Keep distinct demonstrations
+for validation and for any subsequent closed-loop evaluation. Install the `pi05_base` MLX
+weights and PaliGemma tokenizer in the cache (use the asset fetch and conversion commands in
+the [README](../README.md#run-it) with `pi05_base` in place of `pi05_libero`). Run the following
+in Bash. A normalization batch of one includes all recorded frames for any episode lengths.
 
 ```bash
-export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
-uv sync --locked --group dev --extra train
-export PYTHONPATH="$COBOT_REPO/scripts/lora"
-export TOWEL_HORIZON=20
-cache="$HOME/.cache/openpi-mac"
-data="$cache/data/towel-d15"
-out="$cache/train/towel-pr4-smoke"
+out="$cache/train/towel-smoke"
 base="$cache/pi05_base_mlx_bf16"
-split=(--config towel_config:DATA --dataset "$data" --episode 0 --episode 1 --validation-episode 2)
+split=(--config towel_fold --dataset "$data" --episode 0 --episode 1 --validation-episode 2)
 
-.venv/bin/python scripts/train_mlx.py norm "${split[@]}" --batch-size 4 --out "$out/norm_stats.json"
+.venv/bin/python scripts/train_mlx.py norm "${split[@]}" --batch-size 1 --out "$out/norm_stats.json"
 
 flock "$cache/gpu.lock" .venv/bin/python bench/train_updates.py \
     --records results/towel_lora_m4.jsonl --warmup 5 --iters 30 -- \
@@ -61,10 +92,10 @@ flock "$cache/gpu.lock" env MLX_ENABLE_TF32=0 \
     .venv/bin/python -m pytest tests/test_training_parity.py -k checkpoint_parameter_gradients -q
 
 flock "$cache/gpu.lock" .venv/bin/python -m openpi_mac.serving.server \
-    --config towel_config:SERVE --checkpoint "$base" --adapter "$out/step-000035" \
+    --config towel_fold --checkpoint "$base" --adapter "$out/step-000035" \
     --steps 10 --seed 0 --host 127.0.0.1 --port 8000
 ```
 
 The adapter directory contains its normalization statistics. The server loads the adapter
 before compiling the policy. To export a standalone checkpoint for optimized inference, use
-`scripts/train_mlx.py merge --config towel_config:DATA --base "$base" --adapter "$out/step-000035" --out "$out/merged"`.
+`scripts/train_mlx.py merge --config towel_fold --base "$base" --adapter "$out/step-000035" --out "$out/merged"`.

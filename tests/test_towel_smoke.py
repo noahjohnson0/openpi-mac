@@ -1,4 +1,4 @@
-"""Replay the external towel export contract on a real completed smoke checkpoint."""
+"""Replay the towel export contract on a real completed smoke checkpoint."""
 
 import json
 import os
@@ -53,7 +53,7 @@ def test_towel_export_and_saved_adapter():
     cams, state, _, prompt = val[0]
     assert set(cams) == {"base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"}
     assert all(c.shape == (224, 224, 3) and c.dtype == np.uint8 for c in cams.values())
-    policy = load_served_policy("towel_config:SERVE", args["base"], adapter=checkpoint, seed=0)
+    policy = load_served_policy("towel_fold", args["base"], adapter=checkpoint, seed=0)
     try:
         noise = np.random.default_rng(0).standard_normal((1, horizon, 32), dtype=np.float32)
         actions = policy.infer({"high": cams["base_0_rgb"], "left_wrist": cams["left_wrist_0_rgb"],
