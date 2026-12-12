@@ -114,6 +114,18 @@ grouped policy increased action error there. The explicit
 `--prefill-quant metal-int8-selective` option keeps down projections in BF16
 at any horizon. Both options leave the ordinary BF16 policy as the default.
 
+The server uses the same inference settings as the H10 benchmark. After
+creating the calibration and MLX 0.32.5 environment below, run it from the
+repository root with the LIBERO checkpoint.
+
+```bash
+.scratch/venv-0325/bin/python -m openpi_mac.serving.server --config pi05_libero \
+    --checkpoint "$HOME/.cache/openpi-mac/pi05_libero_mlx_bf16" \
+    --norm-stats "$HOME/.cache/openpi-mac/pi05_libero_jax/assets" --steps 10 \
+    --tuned --expert-attention split-kv --prefill-quant metal-int8 \
+    --prefill-calibration .scratch/libero-calibration.safetensors
+```
+
 ### Action fidelity of the corrected configuration
 
 | Checkpoint and observations | Policy | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
@@ -151,15 +163,44 @@ INT8 score lies inside that acceptance interval. The run used ten tasks with
 
 ### Corrected configuration timing
 
-The post-fix sweep has ten contended attempts at the two-camera, horizon-10
-shape. A macOS indexing process occupied roughly one full CPU core, and the
-harness rejected all ten attempts under the idle-machine rule. The corrected
-configuration has verified action fidelity and closed-loop success. Its
-official latency comparison remains pending until the machine is idle.
+The corrected H10 path measured **66.92 ms end to end** and **66.79 ms
+prepared** on the same M5 Max Mac Studio, checkpoint, images, tokens, and noise
+as the FlashRT comparison. The end-to-end median is 16.1% lower
+than tuned MLX BF16 and 0.71 ms lower than FlashRT INT8. The prepared
+median is 0.53 ms lower than FlashRT INT8. The H50 rows
+use BF16 Gemma down projections and describe fixed-shape timing and action
+fidelity. The closed-loop evaluation used the H10 LIBERO configuration.
+
+Each row summarizes three official runs with five warmups and 30 timed calls.
+The sweep interleaved configurations within each round under the GPU lock.
+The environment records show macOS indexing disabled and
+`spotlightknowledged` disabled through launchctl. The service was stopped
+before the complete sweep because it had been using a full CPU core while
+indexing was disabled. The harness recorded both settings and retried
+contended attempts. Only official records at `e1e7206` contribute to the table.
+The timing records retain the original run revision `7d80f4f` in `env.measured_git_commit`. Published revision `e1e7206` has the same executable files and portable paths in the archived rollout command.
 [Post-fix timing records](../results/mlx_int8_corrected.jsonl)
 
-The parity suite passed on MLX 0.32.4 and 0.32.5 at `d4dde6a`. Each run had
-35 passing tests and two optional ANE tests skipped.
+| Cameras | Horizon | Policy | Boundary | p50 (ms) | Spread (ms) | p90 (ms) | Prefill (ms) | Denoise (ms) | Label | Commit |
+|---:|---:|---|---|---:|---:|---:|---:|---:|---|---|
+| 2 | 10 | Tuned BF16 | end-to-end | 79.80 | 79.79–79.80 | 79.97 | 56.85 | 22.54 | official | `e1e7206` |
+| 2 | 10 | BF16 with split-KV | end-to-end | 79.23 | 79.08–79.29 | 79.34 | 56.89 | 21.95 | official | `e1e7206` |
+| 2 | 10 | Corrected INT8 prefill with packed expert | end-to-end | 67.73 | 67.68–67.74 | 67.82 | 44.63 | 22.66 | official | `e1e7206` |
+| 2 | 10 | Corrected INT8 | end-to-end | 66.92 | 66.90–66.96 | 66.99 | 44.65 | 21.85 | official | `e1e7206` |
+| 2 | 10 | INT8 with BF16 down projections and split-KV | end-to-end | 69.91 | 69.89–70.00 | 70.04 | 47.70 | 21.80 | official | `e1e7206` |
+| 2 | 10 | Tuned BF16 | prepared | 79.54 | 79.54–79.62 | 79.71 | 56.89 | 22.45 | official | `e1e7206` |
+| 2 | 10 | Corrected INT8 | prepared | 66.79 | 66.74–66.86 | 66.85 | 44.69 | 21.90 | official | `e1e7206` |
+| 2 | 50 | Tuned BF16 | end-to-end | 84.67 | 84.57–84.78 | 84.78 | 58.13 | 26.10 | official | `e1e7206` |
+| 2 | 50 | Corrected INT8 | end-to-end | 75.28 | 75.25–75.31 | 75.39 | 48.72 | 26.11 | official | `e1e7206` |
+| 2 | 50 | Tuned BF16 | prepared | 84.04 | 84.03–84.11 | 84.21 | 57.94 | 25.90 | official | `e1e7206` |
+| 2 | 50 | Corrected INT8 | prepared | 74.97 | 74.86–75.00 | 75.08 | 48.59 | 26.13 | official | `e1e7206` |
+| 3 | 50 | Tuned BF16 | end-to-end | 106.26 | 106.24–106.34 | 106.37 | 79.27 | 26.51 | official | `e1e7206` |
+| 3 | 50 | Corrected INT8 | end-to-end | 94.03 | 94.02–94.10 | 94.18 | 67.11 | 26.44 | official | `e1e7206` |
+| 3 | 50 | Tuned BF16 | prepared | 106.03 | 106.03–106.08 | 106.14 | 79.40 | 26.45 | official | `e1e7206` |
+| 3 | 50 | Corrected INT8 | prepared | 93.62 | 93.58–93.69 | 93.71 | 67.03 | 26.41 | official | `e1e7206` |
+
+The parity suite passed with 35 tests on MLX 0.32.4 and 0.32.5. Two optional
+ANE tests were skipped.
 
 ### Calibration setup
 
@@ -261,11 +302,14 @@ done
 
 ### Correctness and timing commands for the retained configuration
 
-The measurement worktree is `d4dde6a`, which includes the merged measurement
-rules and records the checkpoint, seed, token counts, and GPU core count.
+The timing worktree is `e1e7206`. It records the checkpoint, seed, token
+counts, GPU core count, Spotlight state, and package versions.
 
 ```bash
-git switch --detach d4dde6a
+git switch --detach e1e7206
+mdutil -s /
+launchctl print-disabled "gui/$(id -u)" | grep spotlightknowledged
+export OPENPI_MAC_BENCH_HOST_NOTE='spotlightknowledged was stopped and disabled via launchctl while indexing was disabled.'
 flock "$lock" env MLX_ENABLE_TF32=0 uv run --group dev pytest tests -q
 flock "$lock" env MLX_ENABLE_TF32=0 "$release" -m pytest tests -q
 

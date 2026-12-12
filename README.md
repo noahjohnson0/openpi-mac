@@ -47,6 +47,12 @@ Median of three official runs (idle machine verified by the harness), each 30 ti
 FlashRT BF16 build `b774cc11` used the same checkpoint, images, tokens, and noise at the
 end-to-end boundary. FlashRT INT8 SmoothQuant measured 67.6 ms at the LIBERO shape.
 [MLX BF16 records](results/bf16_headline.jsonl) and [FlashRT comparisons](results/flashrt_compare.jsonl).
+
+The opt-in Gemma INT8 policy measured **66.92 ms** end to end at the same
+two-camera, horizon-10 shape. It passed LIBERO-10 at **460/500 (92.0%)**.
+The calibration, action fidelity, and exact serving options are in
+[the INT8 investigation](docs/PERF.md#int8-fidelity-investigation).
+[INT8 timing](results/mlx_int8_corrected.jsonl) and [LIBERO results](results/libero_int8.jsonl).
 "Tuned" is opt-in and passes the same accuracy test. Every experiment, including the ones that lost:
 [docs/PERF.md](docs/PERF.md). Neural Engine: [docs/ANE.md](docs/ANE.md).
 
