@@ -2,6 +2,7 @@
 
 | Record | What it supports |
 |---|---|
+| [towel_lora_m4.jsonl](towel_lora_m4.jsonl) | Training smoke on a three-camera LeRobot export. Includes every update, validation losses, and contention snapshots. Cache paths use `$OPENPI_MAC_HOME`. |
 | [libero.jsonl](libero.jsonl) | Closed-loop success of the historical plain bf16 LIBERO policy, including per-task counts and suite Wilson intervals. The first row is a smoke test. |
 | [mlx_m5_max.jsonl](mlx_m5_max.jsonl) | All attempts from the final M5 Max Mac Studio plain/tuned latency experiments. Each shape and variant has three rows labelled official by the historical harness. |
 | [mlx_m5_max_experiments.jsonl](mlx_m5_max_experiments.jsonl) | Exploratory single-option sweeps and subsequent combinations, including unsuccessful options, the interrupted first sweep and rejected rounds. |

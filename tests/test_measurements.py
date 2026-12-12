@@ -166,3 +166,24 @@ def test_rtc_archive_replays_reported_results(tmp_path, monkeypatch):
             "--records", str(archive / "realtime_runs.jsonl"), "--out", str(out),
         ], cwd=ROOT, check=True)
         assert out.read_bytes() == (archive / name).read_bytes()
+
+
+def test_towel_training_smoke_table():
+    guide = (ROOT / "docs/TRAINING.md").read_text()
+    for record in records("towel_lora_m4.jsonl"):
+        result = record["result"]
+        header, = [event for event in result["events"] if "fit_args" in event]
+        updates = [event for event in result["events"] if "seconds" in event]
+        assert [r["step"] for r in updates] == list(range(1, result["warmup"] + result["iters"] + 1))
+        timed = updates[result["warmup"]:]
+        elapsed = sum(r["seconds"] for r in timed)
+        seconds_per_update = elapsed / len(timed)
+        samples_per_second = sum(r["samples"] for r in timed) / elapsed
+        peak = max(r["mlx_peak_gib"] for r in updates)
+        assert (seconds_per_update, samples_per_second, peak) == (
+            result["mean_seconds_per_update"], result["samples_per_second"], result["peak_active_gib"])
+        assert (f'| M4 Max, 40 cores | {header["batch_size"]} | {len(timed)} | {seconds_per_update:.2f} | '
+                f'{samples_per_second:.2f} | {peak:.2f} | {record["label"].capitalize()} |') in guide
+        for r in result["events"]:
+            if "validation_loss" in r:
+                assert f'{r["validation_loss"]:.4f}' in guide
