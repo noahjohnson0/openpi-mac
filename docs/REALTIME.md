@@ -506,8 +506,10 @@ in wire units. The calibrated dummy-model test checks the native projection
 types, plain-action error against BF16 and the guided sampler under the same hardware.
 
 ```bash
-flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python -m pytest     tests/test_serving.py -q -k calibrated_int8_policy_matches_dummy_bf16
-flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python bench/rtc_verify.py     --metal-int8 --out .scratch/towel-rtc-metal-int8.jsonl
+flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python -m pytest \
+    tests/test_serving.py -q -k calibrated_int8_policy_matches_dummy_bf16
+flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python bench/rtc_verify.py \
+    --metal-int8 --out .scratch/towel-rtc-metal-int8.jsonl
 ```
 
 ### Literature runs
