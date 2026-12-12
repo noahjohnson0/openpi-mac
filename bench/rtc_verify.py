@@ -81,7 +81,7 @@ def verify(checkpoint, options):
         listener.close()
         log = directory / "server.log"
         args = [sys.executable, "-m", "openpi_mac.serving.server", "--config", "towel_fold", "--checkpoint",
-                str(checkpoint), "--norm-stats", str(norm), "--lora", str(adapter),
+                str(checkpoint), "--adapter", str(adapter),
                 "--seed", "0", "--port", str(port), *options]
         with log.open("w") as out:
             server = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, cwd=MAC)

@@ -174,6 +174,7 @@ def test_tuned_towel_adapter_can_guide_on_fixed_prefix(tmp_path, monkeypatch):
     from openpi_mac.inference_options import add_mlx_args
     from openpi_mac.inference_options import policy_from_options
     from openpi_mac.mlx_pi.config import dummy_config
+    from openpi_mac.mlx_pi.lora import add_adapters, save_adapter
     from openpi_mac.mlx_pi.model import Pi0
     from openpi_mac.serving.policy import CONFIGS
     from openpi_mac.serving.policy import ServedPolicy
@@ -183,24 +184,28 @@ def test_tuned_towel_adapter_can_guide_on_fixed_prefix(tmp_path, monkeypatch):
     import dataclasses
     from openpi_mac.mlx_pi import runtime
 
-    model = Pi0(dataclasses.replace(dummy_config(dtype="float32"), action_horizon=20))
-    name = "expert.layers.0.self_attn.q_proj"
-    layer = model.expert.layers[0].self_attn.q_proj
-    out_dims, in_dims = layer.weight.shape
-    weight = np.asarray(layer.weight)
+    model_cfg = dataclasses.replace(dummy_config(dtype="float32"), action_horizon=20)
+    model = Pi0(model_cfg)
+    weight = np.asarray(model.expert.layers[0].self_attn.q_proj.weight)
+    adapter_model = Pi0(model_cfg)
+    add_adapters(adapter_model, vlm=None)
+    layer = adapter_model.expert.layers[0].self_attn.q_proj
+    layer.lora_a = mx.full(layer.lora_a.shape, 0.02)
+    layer.lora_b = mx.full(layer.lora_b.shape, 0.03)
     path = tmp_path / "adapter.safetensors"
-    mx.save_safetensors(str(path), {
-        f"{name}.lora_a": mx.full((in_dims, 2), 0.02),
-        f"{name}.lora_b": mx.full((2, out_dims), 0.03),
-    })
+    # Save the factors only. The base model supplies the other parameters.
+    adapter_model.freeze()
+    adapter_model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+    save_adapter(adapter_model, path, vlm=None, expert="gemma_300m_lora",
+                 training_config="towel_fold", discrete_state_input=True)
     parser = argparse.ArgumentParser()
     add_mlx_args(parser)
-    args = parser.parse_args(["--tuned", "--lora", str(path), "--lora-alpha", "2", "--steps", "2"])
+    args = parser.parse_args(["--tuned", "--adapter", str(path), "--steps", "2"])
     monkeypatch.setattr(runtime, "PaligemmaTokenizer", lambda _: _Tok())
     cfg = CONFIGS["towel_fold"]
     policy = policy_from_options(model, args, cfg.discrete_state_input)
-    fused_q = np.asarray(model.expert.layers[0].self_attn.qkv_proj.weight)[:out_dims]
-    np.testing.assert_allclose(fused_q - weight, 0.0012, atol=1e-7)
+    fused_q = np.asarray(model.expert.layers[0].self_attn.qkv_proj.weight)[:weight.shape[0]]
+    np.testing.assert_allclose(fused_q - weight, 32 * 0.02 * 0.03, atol=1e-7)
 
     sp = ServedPolicy(cfg, policy, {"state": _stats(14), "actions": _stats(14)}, seed=0)
     image = np.zeros((224, 224, 3), dtype=np.uint8)
@@ -217,14 +222,14 @@ def test_tuned_towel_adapter_can_guide_on_fixed_prefix(tmp_path, monkeypatch):
 def test_training_v1_adapter_merges_per_head_projections(tmp_path):
     import json
 
-    from openpi_mac.mlx_pi.adapter_merge import merge_lora
+    from mlx.utils import tree_flatten
+    from openpi_mac.mlx_pi.lora import load_adapter, merge_adapters
     from openpi_mac.mlx_pi.config import dummy_config
     from openpi_mac.mlx_pi.model import Pi0
 
     rng = np.random.default_rng(7)
     model = Pi0(dummy_config(dtype="float32"))
     tensors = {}
-    weights = {}
     expected = {}
     rank = 32
     for i, layer in enumerate(model.expert.layers):
@@ -251,7 +256,6 @@ def test_training_v1_adapter_merges_per_head_projections(tmp_path):
                     delta = np.concatenate(list(delta), axis=0)
                 elif group == "self_attn":
                     delta = np.concatenate(list(delta), axis=1)
-                weights[name] = getattr(module, proj)
                 expected[name] = np.asarray(weight) + delta.T
                 tensors[f"{name}.lora_a"], tensors[f"{name}.lora_b"] = mx.array(a), mx.array(b)
 
@@ -261,9 +265,11 @@ def test_training_v1_adapter_merges_per_head_projections(tmp_path):
         "action_horizon": str(model.cfg.action_horizon), "max_token_len": "19",
         "discrete_state_input": "true", "variants": json.dumps({"vlm": None, "expert": "gemma_300m_lora"}),
     })
-    merge_lora(model, tmp_path, state_tokens=True)
-    for name, layer in weights.items():
-        np.testing.assert_allclose(layer.weight, expected[name], atol=1e-6)
+    assert load_adapter(model, tmp_path) is True
+    merge_adapters(model)
+    weights = dict(tree_flatten(model.parameters()))
+    for name, values in expected.items():
+        np.testing.assert_allclose(weights[f"{name}.weight"], values, atol=1e-6)
     np.testing.assert_array_equal(model.action_out_proj.bias, 0.125)
     assert model.cfg.max_token_len == 19
     assert model._training_config == "towel_fold"

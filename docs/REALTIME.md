@@ -148,12 +148,11 @@ uv run python -m openpi_mac.serving.server --config towel_fold \
 ```
 
 For a separate trainer export, pass the base checkpoint and
-`--lora "$ADAPTER"`. A directory points to its `adapter.safetensors`.
-The server reads the `openpi_mac.lora.v1` metadata, including the trained
-horizon and state-token mode, and merges per-head factors and any accompanying
-trainable tensors. A simple MLX factor file can also supply paired
-`<module>.lora_a` and `<module>.lora_b` tensors with optional `--lora-alpha`.
-Weight merging precedes fusion, packing and quantization.
+`--adapter "$ADAPTER"`. A directory points to its `adapter.safetensors`.
+The server also looks beside the adapter for normalization statistics unless
+`--norm-stats` is supplied. The server reads the `openpi_mac.lora.v1` metadata,
+checks the trained horizon and state-token mode, and merges per-head factors
+and any accompanying trainable tensors before fusion, packing and quantization.
 On supported Metal tensor hardware, add `--prefill-quant metal-int8` and use a
 calibration file recorded for the merged checkpoint if supplying
 `--prefill-calibration`.

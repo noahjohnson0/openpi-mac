@@ -1,7 +1,6 @@
 """Inference options shared by serving, evaluation, and timing tools."""
 
 import argparse
-import math
 from pathlib import Path
 
 from openpi_mac.config import DATA_HOME
@@ -17,8 +16,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
     ap.add_argument("--kn", nargs="?", const="expert", choices=parts, default=None,
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
-    ap.add_argument("--lora", type=Path, help="merge an MLX LoRA safetensors file before tuning or quantization")
-    ap.add_argument("--lora-alpha", type=float, help="training alpha for alpha/rank scaling (default: unit scale)")
+    ap.add_argument("--adapter", type=Path, help="merge a trainer LoRA checkpoint file or directory before tuning")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--tuned", action="store_true", help="use the tuned MLX inference preset")
@@ -37,17 +35,23 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
 
 
-def policy_from_options(model, args, discrete_state_input=None, *, lerobot_preprocessing=False):
+def policy_from_options(model, args, discrete_state_input=None, *, lerobot_preprocessing=False, adapter=None):
     from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, fuse_projections, kn_layout, quantize
 
-    if args.lora_alpha is not None and (args.lora is None or not math.isfinite(args.lora_alpha) or args.lora_alpha <= 0):
-        raise ValueError("--lora-alpha must be positive and requires --lora")
-    if args.lora is not None:
-        from openpi_mac.mlx_pi.adapter_merge import merge_lora
+    if (adapter := adapter or args.adapter) is not None:
+        from openpi_mac.mlx_pi.lora import load_adapter, merge_adapters
 
         if args.vision == "ane" or args.ane_gemma:
             raise ValueError("Use a merged checkpoint to export matching ANE models before serving an adapter")
-        merge_lora(model, args.lora, args.lora_alpha, state_tokens=discrete_state_input)
+        horizon = model.cfg.action_horizon
+        trained_state_input = load_adapter(model, adapter)
+        if model.cfg.action_horizon != horizon:
+            raise ValueError("adapter horizon does not match the policy configuration")
+        if discrete_state_input is None:
+            discrete_state_input = trained_state_input
+        elif trained_state_input is not None and trained_state_input != discrete_state_input:
+            raise ValueError("adapter state token mode does not match the policy configuration")
+        merge_adapters(model)
 
     fuse = args.fuse or ("expert" if args.tuned else None)
     kn = args.kn or ("vlm" if args.tuned and not args.prefill_quant else None)
@@ -83,7 +87,7 @@ def policy_from_options(model, args, discrete_state_input=None, *, lerobot_prepr
 def inference_arguments(args):
     """Serialize all effective settings for a child server and its run record."""
     result = []
-    for name in ("dtype", "steps", "fuse", "quant", "kn", "lora", "lora_alpha", "bucket", "expert_attention", "evaluation",
+    for name in ("dtype", "steps", "fuse", "quant", "kn", "adapter", "bucket", "expert_attention", "evaluation",
                  "vision", "ane_model", "ane_cameras", "ane_gemma",
                  "prefill_quant", "prefill_calibration", "smooth_alpha"):
         value = getattr(args, name)

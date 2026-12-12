@@ -97,6 +97,8 @@ def fuse_projections(model: Pi0, parts=("vlm", "expert")) -> None:
     better shapes for the 50-row expert matmuls). Call before quantize()."""
 
     def cat(*lins):
+        if any("lora_a" in linear for linear in lins):
+            raise ValueError("merge LoRA adapters before fusing projections")
         w = mx.concatenate([l.weight for l in lins], axis=0)
         out = nn.Linear(w.shape[1], w.shape[0], bias=False)
         out.weight = w
@@ -203,9 +205,16 @@ class Policy:
     Missing cameras are dropped (openpi masks them; identical result, less compute).
     """
 
-    def __init__(self, model: Pi0, tokenizer: PaligemmaTokenizer | None = None, cfg: PolicyConfig | None = None):
-        self.model = model
+    def __init__(self, model: Pi0, tokenizer: PaligemmaTokenizer | None = None, cfg: PolicyConfig | None = None,
+                 *, adapter: str | Path | None = None):
         self.cfg = cfg or PolicyConfig()
+        if adapter is not None:
+            from openpi_mac.mlx_pi.lora import load_adapter
+
+            use_state = load_adapter(model, adapter)
+            if self.cfg.discrete_state_input is None and use_state is not None:
+                self.cfg = dataclasses.replace(self.cfg, discrete_state_input=use_state)
+        self.model = model
         self.tok = tokenizer or PaligemmaTokenizer(model.cfg.max_token_len)
         if self.cfg.prefill_calibration is not None and self.cfg.prefill_quant is None:
             raise ValueError("prefill_calibration requires prefill_quant")

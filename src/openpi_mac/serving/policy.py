@@ -15,6 +15,7 @@ positions (positions are a cumsum over valid tokens), so dropping it gives the s
 from __future__ import annotations
 
 import dataclasses
+from importlib import import_module
 from pathlib import Path
 import time
 from typing import Callable, TYPE_CHECKING
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from openpi_mac.mlx_pi.gemma import AttentionLayout
     from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
 
+from openpi_mac.serving import towel
 from openpi_mac.serving.norm import NormStats
 from openpi_mac.serving.norm import load_lerobot_norm_stats
 from openpi_mac.serving.norm import load_norm_stats
@@ -51,31 +53,28 @@ def _prompt(data: dict, default: str | None) -> str:
     return str(p)
 
 
+def libero_state(data: dict) -> np.ndarray:
+    return np.asarray(data["observation/state"])
+
+
 def libero_inputs(data: dict) -> tuple[dict, np.ndarray]:
     """openpi LiberoInputs for pi0/pi0.5: base + left wrist; right wrist masked (dropped)."""
     images = {"base_0_rgb": _parse_image(data["observation/image"]),
               "left_wrist_0_rgb": _parse_image(data["observation/wrist_image"])}
-    return images, np.asarray(data["observation/state"])
+    return images, libero_state(data)
+
+
+def droid_state(data: dict) -> np.ndarray:
+    grip = np.asarray(data["observation/gripper_position"])
+    grip = grip[None] if grip.ndim == 0 else grip
+    return np.concatenate([np.asarray(data["observation/joint_position"]), grip])
 
 
 def droid_inputs(data: dict) -> tuple[dict, np.ndarray]:
     """openpi DroidInputs for pi0/pi0.5: state = joints (7) + gripper (1)."""
-    grip = np.asarray(data["observation/gripper_position"])
-    grip = grip[None] if grip.ndim == 0 else grip
-    state = np.concatenate([np.asarray(data["observation/joint_position"]), grip])
     images = {"base_0_rgb": _parse_image(data["observation/exterior_image_1_left"]),
               "left_wrist_0_rgb": _parse_image(data["observation/wrist_image_left"])}
-    return images, state
-
-
-def towel_inputs(data: dict) -> tuple[dict, np.ndarray]:
-    """Three RGB views of the cell and the measured joint angles and pad gaps."""
-    images = {
-        "base_0_rgb": _parse_image(data["high"]),
-        "left_wrist_0_rgb": _parse_image(data["left_wrist"]),
-        "right_wrist_0_rgb": _parse_image(data["right_wrist"]),
-    }
-    return images, np.asarray(data["state"], dtype=np.float32)
+    return images, droid_state(data)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,25 +89,37 @@ class ServeConfig:
     asset_id: str  # openpi checkpoints keep stats at assets/<asset_id>/norm_stats.json
     use_quantile_norm: bool = True
     default_prompt: str | None = None
+    outputs: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None
+    state_dims: int | None = None  # Infer custom state dimensions from unpadded stats.
     lerobot_preprocessing: bool = False
-    state_dims: int = 8
-    delta_joints: tuple[int, ...] = ()
+    # Inverse of outputs in the current observation frame, with arguments (state, targets).
+    previous_actions_to_model: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None
     control_hz: int | None = None
 
 
 # Values from openpi src/openpi/training/config.py.
 CONFIGS = {
     "pi05_libero": ServeConfig("pi05_libero", libero_inputs, 7, action_horizon=10, discrete_state_input=False,
-                               asset_id="physical-intelligence/libero"),
+                               asset_id="physical-intelligence/libero", state_dims=8),
     "pi05_libero_lerobot": ServeConfig("pi05_libero_lerobot", libero_inputs, 7, action_horizon=50,
                                       discrete_state_input=True, asset_id="libero", use_quantile_norm=False,
-                                      lerobot_preprocessing=True),
+                                      lerobot_preprocessing=True, state_dims=8),
     "pi05_droid": ServeConfig("pi05_droid", droid_inputs, 8, action_horizon=15, discrete_state_input=True,
-                              asset_id="droid"),
-    "towel_fold": ServeConfig("towel_fold", towel_inputs, 14, action_horizon=20, discrete_state_input=True,
-                               asset_id="towel_fold", default_prompt="fold the towel in four", state_dims=14,
-                               delta_joints=(*range(6), *range(7, 13)), control_hz=10),
+                              asset_id="droid", state_dims=8),
+    "towel_fold": ServeConfig("towel_fold", towel.inputs, 14, action_horizon=20, discrete_state_input=True,
+                               asset_id="towel_fold", default_prompt=towel.TASK, outputs=towel.to_absolute,
+                               state_dims=14, previous_actions_to_model=towel.to_delta, control_hz=10),
 }
+
+
+def resolve_config(name: str) -> ServeConfig:
+    if ":" not in name:
+        return CONFIGS[name]
+    module, attr = name.split(":", 1)
+    cfg = getattr(import_module(module), attr)
+    if not isinstance(cfg, ServeConfig):
+        raise TypeError(f"{name} must identify a ServeConfig")
+    return cfg
 
 
 class ServedPolicy:
@@ -123,7 +134,7 @@ class ServedPolicy:
             raise ValueError(f"checkpoint was converted for {training_config}, requested {cfg.name}")
         if not m.pi05 or cfg.action_horizon != m.action_horizon:
             raise ValueError("checkpoint does not match the configured pi0.5 policy")
-        for key, dims in (("actions", cfg.output_dims), ("state", cfg.state_dims)):
+        for key, dims in (("actions", cfg.output_dims), ("state", cfg.state_dims if cfg.state_dims is not None else 1)):
             stat = norm_stats.get(key)
             if stat is None:
                 raise ValueError(f"missing {key} normalization stats")
@@ -132,6 +143,8 @@ class ServedPolicy:
                     or not dims <= lo.size <= m.action_dim or not np.isfinite([lo, hi]).all()
                     or (cfg.use_quantile_norm and np.any(hi < lo))):
                 raise ValueError(f"invalid {key} normalization stats for {dims} dimensions")
+        self._state_dims = cfg.state_dims if cfg.state_dims is not None else norm_stats["state"].mean.size
+        self._supports_rtc = cfg.outputs is None or cfg.previous_actions_to_model is not None
         self._noise_shape = (1, m.action_horizon, m.action_dim)
 
     def close(self):
@@ -141,7 +154,7 @@ class ServedPolicy:
     def metadata(self) -> dict:
         m = self.policy.model.cfg
         out = {"config": self.cfg.name, "backend": "mlx", "dtype": m.dtype, "action_horizon": m.action_horizon,
-               "num_steps": self.policy.cfg.num_steps, "rtc": True, "action_dim": self.cfg.output_dims}
+               "num_steps": self.policy.cfg.num_steps, "rtc": self._supports_rtc, "action_dim": self.cfg.output_dims}
         if self.cfg.control_hz is not None:
             out["control_hz"] = self.cfg.control_hz
         return out
@@ -155,13 +168,8 @@ class ServedPolicy:
         `rtc.guidance_weight` overrides the guidance cap.
         """
         images, state = self.cfg.inputs(obs)
-        if state.shape != (self.cfg.state_dims,):
-            raise ValueError(f"expected {self.cfg.state_dims} state values")
-        joint_offset = None
-        if self.cfg.delta_joints:
-            joints = list(self.cfg.delta_joints)
-            joint_offset = np.zeros(self.cfg.output_dims, dtype=np.float32)
-            joint_offset[joints] = state[joints]
+        if state.shape != (self._state_dims,):
+            raise ValueError(f"expected {self._state_dims} state values")
         quantile = self.cfg.use_quantile_norm
         stats = self.norm["actions"]
         norm_eps = 1e-8 if self.cfg.lerobot_preprocessing else 1e-6
@@ -171,12 +179,16 @@ class ServedPolicy:
         state_n = normalize(state, self.norm["state"], quantile, eps=norm_eps)
         kwargs = {}
         if (rtc := obs.get("rtc")) is not None:
+            if not self._supports_rtc:
+                raise ValueError("RTC requires a transform from robot targets to model actions")
             if not isinstance(rtc, dict) or not {"previous_actions", "delay"} <= rtc.keys():
                 raise ValueError("RTC requires previous_actions and delay")
             prior = np.asarray(rtc["previous_actions"], dtype=np.float32)
             if prior.ndim != 2 or prior.shape[1] != self.cfg.output_dims:
                 raise ValueError("RTC previous_actions must have shape [overlap, robot action dimensions]")
-            aligned = prior if joint_offset is None else prior - joint_offset
+            aligned = prior
+            if self.cfg.previous_actions_to_model is not None:
+                aligned = self.cfg.previous_actions_to_model(state, prior)
             kwargs = {"previous_actions": normalize(aligned, stats, quantile, eps=action_eps), "delay": rtc["delay"]}
             if "guidance_weight" in rtc:
                 kwargs["guidance_weight"] = rtc["guidance_weight"]
@@ -188,8 +200,8 @@ class ServedPolicy:
         )
         infer_ms = (time.monotonic() - t0) * 1000
         actions = unnormalize(actions, stats, quantile, eps=action_eps)[..., : self.cfg.output_dims]
-        if joint_offset is not None:
-            actions = actions + joint_offset
+        if self.cfg.outputs is not None:
+            actions = self.cfg.outputs(actions, state)
         if kwargs:
             # Preserve the executed actions across the floating-point normalization round trip.
             frozen = min(len(prior), kwargs["delay"])
@@ -212,7 +224,7 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
                        quant: str | None = None, prefill_quant: PrefillQuant | None = None,
                        prefill_calibration: str | None = None, smooth_alpha: float = 0.5,
                        tuned: bool = False, expert_attention: AttentionLayout | None = None,
-                       options=None) -> ServedPolicy:
+                       options=None, adapter: str | Path | None = None) -> ServedPolicy:
     """checkpoint: MLX-converted dir (or PyTorch safetensors). norm_stats: a norm_stats.json or the
     openpi checkpoint dir (then assets/<asset_id>/norm_stats.json is used)."""
     from openpi_mac.mlx_pi.convert import load_pretrained
@@ -226,14 +238,17 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
         options.dtype, options.steps, options.quant = dtype, num_steps, quant
         options.prefill_quant, options.prefill_calibration = prefill_quant, prefill_calibration
         options.smooth_alpha, options.tuned, options.expert_attention = smooth_alpha, tuned, expert_attention
-    cfg = CONFIGS[config]
+    cfg = resolve_config(config)
     ckpt = Path(checkpoint).expanduser()
-    stats_path = Path(norm_stats or ckpt).expanduser()
+    adapter = adapter or options.adapter
+    stats_path = Path(norm_stats or adapter or ckpt).expanduser()
+    if adapter is not None and norm_stats is None and stats_path.is_file():
+        stats_path = stats_path.parent
     stats = (load_lerobot_norm_stats(stats_path) if cfg.lerobot_preprocessing else
              load_norm_stats(find_norm_stats(stats_path, cfg.asset_id)))
     model = load_pretrained(ckpt, dtype=options.dtype, action_horizon=cfg.action_horizon)
     pol = policy_from_options(model, options, cfg.discrete_state_input,
-                              lerobot_preprocessing=cfg.lerobot_preprocessing)
+                              lerobot_preprocessing=cfg.lerobot_preprocessing, adapter=adapter)
     try:
         return ServedPolicy(cfg, pol, stats, seed=seed)
     except Exception:

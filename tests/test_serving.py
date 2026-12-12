@@ -569,3 +569,32 @@ def test_towel_rtc_rebases_absolute_targets_to_new_state(monkeypatch):
     np.testing.assert_allclose(observed["previous_actions"], normalize(prior - offset, sp.norm["actions"], True))
     np.testing.assert_array_equal(result[:2], prior[:2])
     assert np.isfinite(result).all()
+
+
+def test_custom_state_dimensions_and_action_output_transform():
+    # Custom robot configs use unpadded state stats when no explicit dimension is supplied.
+    base, tok = _served("pi05_droid")
+    joints = [*range(6), *range(7, 13)]
+
+    def absolute(actions, state):
+        actions = actions.copy()
+        actions[:, joints] += state[joints]
+        return actions
+
+    cfg = dataclasses.replace(base.cfg, output_dims=14, state_dims=None,
+                              inputs=lambda obs: (obs["images"], obs["state"]), outputs=absolute)
+    stats = {"state": _stats(14), "actions": _stats(14)}
+    policy = ServedPolicy(cfg, base.policy, stats)
+    obs = {"images": dict.fromkeys(base.policy.model.cfg.image_keys, np.zeros((224, 224, 3), np.uint8)),
+           "state": np.arange(14, dtype=np.float32) / 20, "prompt": "fold the towel in four"}
+    noise = np.zeros((1, cfg.action_horizon, 32), dtype=np.float32)
+    relative = ServedPolicy(dataclasses.replace(cfg, outputs=None), base.policy, stats).infer(obs, noise=noise)["actions"]
+    got = policy.infer(obs, noise=noise)["actions"]
+    assert got.shape == (cfg.action_horizon, 14)
+    np.testing.assert_array_equal(got, absolute(relative, obs["state"]))
+    np.testing.assert_array_equal(tok.calls[-1][1], normalize(obs["state"], stats["state"], True))
+    with pytest.raises(ValueError, match="14 state values"):
+        policy.infer({**obs, "state": np.zeros(8)}, noise=noise)
+    assert not policy.metadata["rtc"]
+    with pytest.raises(ValueError, match="robot targets to model actions"):
+        policy.infer({**obs, "rtc": {"previous_actions": got, "delay": 2}}, noise=noise)
