@@ -1,17 +1,52 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      metal:
+        description: Run kernel tests on an available Apple Silicon Metal runner
+        type: boolean
+        default: false
 
 jobs:
   tests:
-    name: weight-free tests (macOS arm64)
+    name: CPU tests (macOS arm64)
     runs-on: macos-15
+    env:
+      OPENPI_MAC_TEST_DEVICE: cpu
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true  # third_party/openpi only; its own submodules (LIBERO, ALOHA) are not needed here
+          submodules: true
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --group dev
-      # Parity tests need the checkpoint and reference dumps and skip themselves here.
-      - run: uv run pytest tests -q
+      - run: uv sync --locked --python 3.12 --group dev
+      - run: uv run --locked --group dev pytest -q
+      - run: uvx --from ruff==0.14.10 ruff check --select E9,F63,F7,F82 src bench scripts tests
+      - run: bash scripts/setup_torch.sh
+      - run: uv run --no-sync python -c 'from openpi_mac.torch_policy import PI0Pytorch'
+      - run: uv run --no-sync pytest tests/test_artifacts.py -q
+      - run: uv run --locked --extra ane python -c 'import coremltools; from openpi_mac.ane import export, gemma'
+
+  metal:
+    if: github.event_name == 'workflow_dispatch' && inputs.metal
+    runs-on: [self-hosted, macOS, ARM64, openpi-metal]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --python 3.12 --group dev
+      - name: Exercise fused Metal kernels under the GPU lock
+        run: |
+          mkdir -p "$HOME/.cache/openpi-mac"
+          flock -n "$HOME/.cache/openpi-mac/gpu.lock" .venv/bin/python -c '
+          import mlx.core as mx
+          import pytest
+          assert mx.metal.is_available() and mx.default_device() == mx.gpu
+          raise SystemExit(pytest.main(["tests/test_serving.py", "-q", "-k", "metal_shared_modulation"]))
+          '
+        env:
+          MLX_ENABLE_TF32: '0'
