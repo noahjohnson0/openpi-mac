@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 import dataclasses
 import logging
 from pathlib import Path
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from PIL import Image
 
-from openpi_mac.ane.runtime import PendingVision
 from openpi_mac.mlx_pi.config import GEMMA_2B
 from openpi_mac.mlx_pi.config import SiglipConfig
 from openpi_mac.mlx_pi.model import Pi0
@@ -22,6 +22,20 @@ from openpi_mac.mlx_pi.model import PrefixCache
 from openpi_mac.mlx_pi.model import scale_language
 from openpi_mac.mlx_pi.model import sinusoidal_time_embedding_np
 from openpi_mac.tokenizer import PaligemmaTokenizer
+
+
+if TYPE_CHECKING:
+    from openpi_mac.ane.runtime import AneVision
+
+
+@dataclasses.dataclass(frozen=True)
+class PendingVision:
+    """Submitted vision work and the views still to be encoded on the GPU."""
+
+    encoder: AneVision
+    result: Future[np.ndarray]
+    gpu_pixels: np.ndarray
+    camera_count: int
 
 
 def resize_with_pad(img: np.ndarray, size: int = 224) -> np.ndarray:
@@ -167,7 +181,7 @@ class Policy:
 
             if model.cfg.vision != SiglipConfig() or model.cfg.vlm.width != GEMMA_2B.width:
                 raise ValueError("ANE vision expects SigLIP So400m/14-224 with a 2048-wide projector")
-            self._ane = AneVision(self.cfg.ane_model)
+            self._ane = AneVision(self.cfg.ane_model, model.vision)
         if self.cfg.ane_gemma is not None:
             from openpi_mac.ane.gemma import GemmaPrefill
 
@@ -316,7 +330,6 @@ class Policy:
             pix, tokens, key_mask, length, st = self.prepare(images, prompt, state)
         else:
             tokens, key_mask, length, st = self._prepare_prompt(pending.camera_count, prompt, state)
-        h, d = self.model.cfg.action_horizon, self.model.cfg.action_dim
         nz = mx.array(noise) if noise is not None else mx.random.normal((1, h, d))
         t1 = time.perf_counter()
         if pending is not None:
