@@ -17,6 +17,7 @@ import http
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from openpi_mac.inference_options import add_mlx_args
 
 from openpi_mac.serving import wire
@@ -25,22 +26,45 @@ log = logging.getLogger("openpi_mac.serve")
 
 
 class PolicyServer:
-    def __init__(self, policy, host: str = "127.0.0.1", port: int = 8000, log_timing: bool = False):
-        self.policy, self.host, self.port, self.log_timing = policy, host, port, log_timing
+    def __init__(self, policy=None, host: str = "127.0.0.1", port: int = 8000, log_timing: bool = False,
+                 *, policy_factory=None):
+        import mlx.core as mx
 
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy")
+        self.host, self.port, self.log_timing = host, port, log_timing
+        device = mx.default_device()
+
+        def initialize():
+            mx.set_default_device(device)
+            mx.set_default_stream(mx.new_stream(device))
+
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy", initializer=initialize)
+        try:
+            if policy_factory is not None:
+                self.policy = self._worker.submit(policy_factory).result()
+            else:
+                self.policy = policy
+                if hasattr(policy, "policy"):
+                    mx.eval(policy.policy.model.parameters())
+            self.metadata = self.policy.metadata
+        except BaseException:
+            self._worker.shutdown()
+            raise
         self._inflight = 0
 
     def close(self):
-        self._worker.shutdown(wait=True, cancel_futures=True)
-        self.policy.close()
+        try:
+            close = getattr(self.policy, "close", None)
+            if close is not None:
+                self._worker.submit(close).result()
+        finally:
+            self._worker.shutdown(wait=True, cancel_futures=True)
 
     async def _handler(self, ws):
         import websockets
 
         log.info("connection from %s", ws.remote_address)
         packer = wire.Packer()
-        await ws.send(packer.pack(self.policy.metadata))
+        await ws.send(packer.pack(self.metadata))
         prev_total = None
         while True:
             try:
@@ -103,8 +127,8 @@ def main() -> None:
     ap.add_argument("--log-timing", action="store_true", help="log policy timing for every request")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    policy = load_served_policy(args.config, args.checkpoint, args.norm_stats, seed=args.seed, options=args)
-    server = PolicyServer(policy, args.host, args.port, args.log_timing)
+    factory = partial(load_served_policy, args.config, args.checkpoint, args.norm_stats, seed=args.seed, options=args)
+    server = PolicyServer(host=args.host, port=args.port, log_timing=args.log_timing, policy_factory=factory)
     try:
         asyncio.run(server.serve())
     finally:

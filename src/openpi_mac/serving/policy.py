@@ -50,7 +50,7 @@ def libero_inputs(data: dict) -> tuple[dict, np.ndarray]:
     """openpi LiberoInputs for pi0/pi0.5: base + left wrist; right wrist masked (dropped)."""
     images = {"base_0_rgb": _parse_image(data["observation/image"]),
               "left_wrist_0_rgb": _parse_image(data["observation/wrist_image"])}
-    return images, np.asarray(data["observation/state"], dtype=np.float32)
+    return images, np.asarray(data["observation/state"])
 
 
 def droid_inputs(data: dict) -> tuple[dict, np.ndarray]:
