@@ -123,3 +123,80 @@ to 13.9% afterward, and fell from 22.2% before the repeat to 4.3% afterward. The
 Both runs used seed 0 and produced the same validation losses. Use the commands above for the same workload on a new export. Matching the exact
 losses requires the recorded demonstrations, which are identified by hash in the record.
 [Raw update times, input hashes and machine snapshots](../results/towel_lora_m4.jsonl)
+
+## Training speed against an RTX 4090
+
+The same workload ran in Physical Intelligence’s official openpi JAX trainer on one rented
+RTX 4090 to compare training speed. Speed is the only result. The runs used the two training
+episodes from the smoke export, the `pi05_base` checkpoint and seed 0. The openpi config uses
+`gemma_2b_lora` and `gemma_300m_lora` with openpi’s own LoRA freeze filter. Both trainers
+therefore update the same 466,957,072 parameters: the LoRA adapters plus SigLIP and the
+projections. Each run timed 30 updates after five warmups. Every batch was tokenized to 59–70
+prompt tokens. The matched rows pad to 80, which matches the M4 Max token bucket.
+
+| GPU | Trainer | Batch | Padded prompt tokens | Timed updates | Mean s/update | Samples/s | Peak GPU memory (GiB) | Mean GPU util | Mean power (W) | $ per 1k samples | Run label |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| RTX 4090 | openpi JAX | 8 | 80 | 30 | 1.26 | 6.33 | 18.1 | 99% | 299 | 0.0213 | Official |
+| RTX 4090 | openpi JAX | 32 | 80 | 30 | 4.53 | 7.07 | 21.7 | 100% | 299 | 0.0191 | Official |
+| RTX 4090 | openpi JAX | 8 | 80 | 30 | 1.27 | 6.30 | 18.1 | 100% | 299 | 0.0214 | Official |
+| RTX 4090 | openpi JAX | 32 | 80 | 30 | 4.55 | 7.04 | 21.7 | 100% | 299 | 0.0192 | Official |
+| RTX 4090 | openpi JAX | 8 | 200 | 30 | 1.40 | 5.73 | 18.4 | 99% | 299 | 0.0236 | Official |
+| RTX 4090 | openpi JAX | 32 | 200 | 30 | 5.62 | 5.69 | 22.3 | 100% | 299 | 0.0237 | Official |
+
+The 4090 completed batch-8 updates **5.7–6.3× faster** than the two M4 Max runs above.
+The comparison uses mean seconds per update and samples per second from the committed M4 Max
+records. Both M4 Max runs carry the Contended label, and the M4 Max was not measured again here.
+No committed M4 Max record exists at batch 32. The 4090 batch-32 rows have no Mac counterpart
+in this repository.
+
+Batch 32 fit in 24 GB without gradient accumulation. JAX’s peak allocation was 21.7 GiB of the
+22.4 GiB allowed by `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`, or 22.3 GiB with 200-token padding. The rental cost was $0.4859/hour for
+the whole instance. The dollar column divides that rate by the measured samples/s. The host
+caps this card at 300 W, and the stock RTX 4090 limit is 450 W. In every timed window, mean
+power was within 2 W of the cap and mean utilization was at least 99%. Results on an uncapped
+card may differ.
+The rows padded to 200 tokens use openpi’s default `max_token_len` for π0.5 and show the cost of that default.
+
+Differences that the official code does not allow us to remove:
+
+- **Rematerialization.** openpi wraps every Gemma block and every SigLIP block in
+  `nn.remat(policy=nothing_saveable)`, so the backward pass recomputes whole layers. The
+  M4 Max runs used `--checkpoint mlp`, which recomputes only the VLM and SigLIP MLP
+  intermediates. openpi has no setting for this.
+- **Batch 32 is one pass on the 4090.** openpi has no gradient accumulation. For batch 32 the
+  MLX trainer offers `--micro-batch`.
+- **Augmentation placement.** Both trainers apply the same operations: a 95% random crop,
+  resize and ±5° rotation on the overhead view, and brightness, contrast and saturation jitter
+  on all views. openpi runs them inside the jitted step on the GPU, so they count toward its
+  update time. The MLX trainer runs them on CPU in its prefetch thread.
+- **Data pipeline.** openpi’s pinned LeRobot needs Hugging Face feature metadata and
+  per-episode statistics. `prepare_towel.py` rewrites the two parquet files with the same
+  rows. The record keeps both source and rewritten hashes. Batches came from openpi’s PyTorch
+  DataLoader with eight workers. The next batch was ready within 0.14 s in every timed update.
+- **Numerics and kernels.** Both trainers keep frozen weights in bf16, trainable parameters in
+  fp32 and activations in bf16. Both use AdamW with β = (0.9, 0.95), ε = 1e-8, weight decay 1e-10,
+  global-norm clipping at 1.0, no EMA, and the same warmup and cosine schedule. They differ in
+  kernels and fusion: XLA on CUDA versus MLX on Metal. The MLX trainer computes SigLIP GELU
+  in bf16. openpi applies LoRA to its fused attention einsums, with the same ranks, alpha values
+  and target layers.
+- **Timer boundary.** The 4090 timer runs from the previous update’s synchronized completion to
+  the current one. It covers the batch wait, the step and the device sync. This matches the
+  MLX harness and excludes model loading and checkpoint I/O.
+
+These runs used vast.ai with the `nvidia/cuda:12.8.1-devel-ubuntu24.04` image. Install openpi
+at its pinned commit and fetch the checkpoint. Then copy the export to the box and run the sweep,
+with `data` set to the export directory. The record stores the
+openpi revision, package versions, driver, GPU limits and host manifest. It also stores per-update
+times and losses, `nvidia-smi` samples at 250 ms and the contention snapshots.
+[Setup](../bench/openpi_cuda/setup.sh) · [Data preparation](../bench/openpi_cuda/prepare_towel.py) ·
+[Harness](../bench/openpi_cuda/train_updates_openpi.py) · [Host manifest](../results/hosts/vast-65481065.json)
+
+```bash
+bash bench/openpi_cuda/setup.sh "$HOME/bench"
+bash bench/openpi_cuda/run.sh "$data" results/train_4090.jsonl \
+    results/hosts/vast-65481065.json "$(git rev-parse HEAD)" 8 32 8 32
+MAX_TOKEN_LEN=200 bash bench/openpi_cuda/run.sh "$data" results/train_4090.jsonl \
+    results/hosts/vast-65481065.json "$(git rev-parse HEAD)" 8 32
+```
+
+[Raw update times, GPU samples, versions and snapshots](../results/train_4090.jsonl)
