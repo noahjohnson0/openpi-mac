@@ -1232,6 +1232,62 @@ done
   oMLX variant uses its 8-bit affine-weight kernel for 9–48 rows.
   [MLX v0.32.5](https://github.com/ml-explore/mlx/releases/tag/v0.32.5) · [MLX Metal GEMM dispatch](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/matmul.cpp) · [oMLX skinny QMM](https://github.com/jundot/omlx/blob/954f00a449c81aef5a8e2d01d867cace93af6324/omlx/custom_kernels/nax_skinny_qmm.py)
 
+### Measured lever comparisons
+
+The Studio ran MLX and mlx-metal 0.32.5 at `f6f1ae8`. Each comparison has three
+interleaved official runs per configuration, five warmups and 30 timed calls.
+The tables report the median of those runs and the range of their medians.
+The raw files retain the 51 official and 15 contended runs. Seed zero is the
+timing fixture. Action errors compare with the saved 10-step FP32 reference.
+The 2/10 cases use `pi05_libero`. The 3/50 cases use `pi05_base` and their own controls.
+
+**Image tokens.** At 75% retention, median prefill fell from 44.66 to 39.39 ms.
+This configuration is the pruning candidate for the closed-loop gate. The
+50% and 25% configurations produced relative RMS errors above 57% on a
+fixture in the 16-input set.
+[Pruning timing](../results/pruning_timing.jsonl) · [Pruning action errors](../results/pruning_accuracy.jsonl)
+
+| Cameras/horizon | Variant | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS | Mean over 16 | Worst of 16 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2/10 | INT8 control | 66.91 (66.82–66.92) | 66.95 | 44.66 | 21.84 | 1.80% | 2.10% | 3.71% |
+| 2/10 | Keep 75% | 61.33 (61.20–61.46) | 61.39 | 39.39 | 21.49 | 7.06% | 2.94% | 7.06% |
+| 2/10 | Keep 50% | 52.86 (52.79–53.01) | 52.98 | 31.26 | 21.16 | 10.72% | 8.79% | 57.86% |
+| 2/10 | Keep 25% | 47.89 (47.84–48.03) | 48.12 | 26.65 | 20.82 | 19.09% | 11.73% | 58.86% |
+
+**Hadamard down projections.** The horizon-10 comparison adds rotation to
+the existing grouped INT8 down projections. Mean fixture error fell from
+2.10% to 1.38% and median latency rose by 1.25 ms. At horizon 50, switched
+down projections produced overlapping run ranges around 94 ms and higher
+mean fixture error.
+[Hadamard timing](../results/hadamard_down_timing.jsonl) · [Hadamard action errors](../results/hadamard_down_accuracy.jsonl)
+
+| Cameras/horizon | Variant | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS | Mean over 16 | Worst of 16 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2/10 | INT8 control | 66.88 (66.88–66.93) | 66.97 | 44.66 | 21.82 | 1.80% | 2.10% | 3.71% |
+| 2/10 | Hadamard down | 68.13 (68.09–68.22) | 68.19 | 45.90 | 21.81 | 2.81% | 1.38% | 2.81% |
+| 3/50 | INT8 control | 94.10 (94.07–94.13) | 94.21 | 67.12 | 26.50 | 2.02% | 5.26% | 10.82% |
+| 3/50 | Hadamard down | 94.09 (94.08–94.14) | 94.24 | 67.23 | 26.40 | 2.20% | 5.61% | 15.44% |
+
+**Expert kernels.** At horizon 10, the oMLX affine8 kernel reduced median
+denoise from 21.78 to 16.80 ms with a 2.11% mean fixture error. It is the
+expert candidate for the closed-loop gate. MXFP8 weights also reduced median
+latency. Adding MXFP8 activation quantization put the median back near the
+control. Hadamard W8A8 and split-K TensorOps increased horizon-10 latency.
+Wide GEMV and split-K TensorOps increased horizon-50 latency.
+[Expert timing](../results/expert_kernels_timing.jsonl) · [Expert action errors](../results/expert_kernels_accuracy.jsonl)
+
+| Cameras/horizon | Variant | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS | Mean over 16 | Worst of 16 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2/10 | INT8 control | 66.82 (66.81–66.93) | 66.88 | 44.64 | 21.78 | 1.80% | 2.10% | 3.71% |
+| 2/10 | MXFP8 weights | 64.82 (64.80–64.82) | 64.92 | 44.39 | 20.01 | 1.41% | 2.09% | 3.45% |
+| 2/10 | MXFP8 weights and activations | 67.03 (67.00–67.07) | 67.14 | 44.39 | 22.23 | 1.43% | 2.31% | 3.97% |
+| 2/10 | Hadamard W8A8 | 74.83 (74.77–74.84) | 74.90 | 44.49 | 29.89 | 2.02% | 2.16% | 3.77% |
+| 2/10 | Split-K TensorOps | 72.12 (72.08–72.21) | 72.20 | 44.65 | 27.09 | 1.78% | 2.10% | 3.70% |
+| 2/10 | oMLX affine8 | 61.58 (61.56–61.59) | 61.64 | 44.37 | 16.80 | 1.78% | 2.11% | 3.82% |
+| 3/50 | INT8 control | 94.04 (93.92–94.17) | 94.12 | 67.11 | 26.43 | 2.02% | 5.26% | 10.82% |
+| 3/50 | Wide GEMV | 128.72 (128.68–128.73) | 128.84 | 67.20 | 60.97 | 1.97% | 5.25% | 11.13% |
+| 3/50 | Split-K TensorOps | 106.40 (106.30–106.53) | 106.51 | 67.14 | 38.70 | 2.03% | 5.26% | 11.04% |
+
 ### Run the individual comparisons
 
 Use the base and LIBERO calibration files from
