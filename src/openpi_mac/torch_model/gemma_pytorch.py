@@ -12,6 +12,12 @@ from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
 
+def _cast_vision_encoder_input(encoder, args, kwargs):
+    dtype = encoder.layers[0].self_attn.q_proj.weight.dtype
+    kwargs["inputs_embeds"] = kwargs["inputs_embeds"].to(dtype)
+    return args, kwargs
+
+
 class PaliGemmaWithExpertModel(nn.Module):
     def __init__(
         self,
@@ -65,8 +71,8 @@ class PaliGemmaWithExpertModel(nn.Module):
 
         self.to_bfloat16_for_selected_params(precision)
         if precision == "float16":
-            self.paligemma.model.vision_tower.vision_model.embeddings.register_forward_hook(
-                lambda module, inputs, output: output.to(torch.float16)
+            self.paligemma.model.vision_tower.vision_model.encoder.register_forward_pre_hook(
+                _cast_vision_encoder_input, with_kwargs=True
             )
 
     def to_bfloat16_for_selected_params(self, precision: Literal["bfloat16", "float16", "float32"] = "bfloat16"):

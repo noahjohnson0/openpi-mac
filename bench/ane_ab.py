@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 import statistics
 import time
@@ -29,14 +30,25 @@ def main():
     ap.add_argument("--out", type=Path, default=Path(".scratch/ane-ab.jsonl"))
     args = ap.parse_args()
 
+    with ExitStack() as resources:
+        benchmark(args, resources)
+
+
+def benchmark(args, resources):
     model = load_pretrained(MLX_CKPT)
+
+    def make_policy(cfg=None):
+        result = Policy(model, cfg=cfg)
+        resources.callback(result.close)
+        return result
+
     images, state, noise = fixed_inputs(cams=args.cams)
-    policies = {"gpu": Policy(model)}
+    policies = {"gpu": make_policy()}
     for n_ane in range(1, args.cams if args.ane_gemma is None else 2):
-        policies[f"ane{n_ane}"] = Policy(model, cfg=PolicyConfig(ane_model=args.ane_model, ane_cameras=n_ane))
+        policies[f"ane{n_ane}"] = make_policy(PolicyConfig(ane_model=args.ane_model, ane_cameras=n_ane))
     if args.ane_gemma is not None:
         for tag, package in (("gemma-ane", None), ("ane1-gemma-ane", args.ane_model)):
-            policies[tag] = Policy(model, cfg=PolicyConfig(
+            policies[tag] = make_policy(PolicyConfig(
                 ane_model=package, ane_cameras=1 if package else None, ane_gemma=args.ane_gemma,
             ))
         pixels, tokens, *_ = policies["gpu"].prepare(images, PROMPT, state)

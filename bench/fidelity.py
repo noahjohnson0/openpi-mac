@@ -14,6 +14,7 @@ record to results/fidelity.jsonl. Baseline-vs-torch is the bf16 noise floor for 
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import io
 import json
 from pathlib import Path
@@ -75,8 +76,8 @@ def samples() -> list[tuple[dict, str, np.ndarray, np.ndarray]]:
 
 
 def run_mlx(args) -> np.ndarray:
-    pol = build_policy(args)
-    return np.stack([pol(im, pr, st, nz) for im, pr, st, nz in samples()])
+    with closing(build_policy(args)) as pol:
+        return np.stack([pol(im, pr, st, nz) for im, pr, st, nz in samples()])
 
 
 def run_torch() -> np.ndarray:

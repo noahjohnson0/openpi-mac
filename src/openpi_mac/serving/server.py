@@ -18,8 +18,8 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from openpi_mac.inference_options import add_mlx_args
 
+from openpi_mac.inference_options import add_mlx_args
 from openpi_mac.serving import wire
 
 log = logging.getLogger("openpi_mac.serve")
@@ -43,7 +43,9 @@ class PolicyServer:
                 self.policy = self._worker.submit(policy_factory).result()
             else:
                 self.policy = policy
-                if hasattr(policy, "policy"):
+                from openpi_mac.serving.policy import ServedPolicy
+
+                if isinstance(policy, ServedPolicy):
                     mx.eval(policy.policy.model.parameters())
             self.metadata = self.policy.metadata
         except BaseException:
