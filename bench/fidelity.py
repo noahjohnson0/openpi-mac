@@ -7,7 +7,7 @@ synthetic `fixed_inputs(seed)` observations, each with its own fixed noise.
   python bench/fidelity.py dump --name baseline           # bf16, 10 steps, unfused, bucket 32 (once)
   python bench/fidelity.py check --name fuse-expert --fuse expert [--steps 5 ...]
 
-`check` dumps the config's actions and prints MSE / max-abs / cosine vs the baseline and vs torch, appending a
+`check` computes the candidate actions in memory and prints MSE / max-abs / cosine vs the baseline and vs torch, appending a
 record to results/fidelity.jsonl. Baseline-vs-torch is the bf16 noise floor for the exact tier.
 """
 

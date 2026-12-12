@@ -3,13 +3,17 @@
 import argparse
 from pathlib import Path
 
+from openpi_mac.config import DATA_HOME
+
+
 def add_mlx_args(ap: argparse.ArgumentParser) -> None:
+    parts = ("vlm", "expert", "vlm+expert", "expert+vlm")
     ap.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="bfloat16")
     ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
+    ap.add_argument("--fuse", nargs="?", const="vlm+expert", choices=parts, default=None,
                     help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
-    ap.add_argument("--kn", nargs="?", const="expert", default=None,
+    ap.add_argument("--kn", nargs="?", const="expert", choices=parts, default=None,
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
@@ -21,10 +25,8 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--fused-vlm-norm", action="store_true")
     ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
     ap.add_argument("--evaluation", choices=["separate", "overlap"], default="separate")
-    from openpi_mac.ane.export import DEFAULT_MODEL
-
     ap.add_argument("--vision", choices=["mlx", "ane"], default="mlx")
-    ap.add_argument("--ane-model", type=Path, default=DEFAULT_MODEL)
+    ap.add_argument("--ane-model", type=Path, default=DATA_HOME / "ane/pi05_base_siglip.mlpackage")
     ap.add_argument("--ane-cameras", type=int, help="number of cameras to offload (default: all)")
     ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
 
@@ -56,6 +58,7 @@ def policy_from_options(model, args, discrete_state_input=None):
         fused_vlm_norm=args.fused_vlm_norm, fused_expert_residual=args.fused_expert_residual, evaluation=args.evaluation,
         ane_model=ane_model, ane_cameras=args.ane_cameras, ane_gemma=args.ane_gemma,
     ))
+
 
 def inference_arguments(args):
     """Serialize all effective settings for a child server and its run record."""

@@ -3,8 +3,8 @@
 # scripts/fetch_openpi_assets.py) to openpi's PyTorch safetensors on macOS, with upstream
 # examples/convert_jax_model_to_pytorch.py.
 #
-# The repo-root `uv sync` fails on macOS (jax[cuda12] pulls jax-cuda12-plugin, Linux-only wheels), so this
-# builds a separate CPU env from the root uv.lock with the CUDA/NVIDIA packages dropped (jax 0.5.3 CPU,
+# The upstream openpi environment requires CUDA on macOS (jax[cuda12] pulls jax-cuda12-plugin, Linux-only wheels), so this
+# builds a separate CPU env from the submodule uv.lock with the CUDA/NVIDIA packages dropped (jax 0.5.3 CPU,
 # flax 0.10.2, orbax-checkpoint 0.11.13, torch 2.7.1, transformers 4.53.2 + openpi's transformers_replace),
 # and runs openpi from the source tree via PYTHONPATH. The upstream converter copies assets only from
 # <checkpoint>/../assets, so <checkpoint>/assets (norm_stats.json) is copied here.
@@ -54,7 +54,7 @@ if [ -d "$CKPT/assets" ]; then
   cp -R "$CKPT/assets" "$STAGE/model/assets"
 fi
 
-# Verify: same tensor names as the reference pi0.5 layout and nothing missing.
+# Check that the staged file contains the action expert before publishing.
 "$ENV/bin/python" - "$STAGE/model/model.safetensors" <<'EOF'
 import sys
 from safetensors import safe_open

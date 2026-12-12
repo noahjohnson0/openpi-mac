@@ -21,11 +21,11 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import shlex
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,15 +39,15 @@ WRAPPER = MAC / "scripts/libero_main_mac.py"
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 
 
-def _wait_port(port: int, proc: subprocess.Popen, timeout: float = 600) -> None:
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited with {proc.returncode}")
-        with socket.socket() as s:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
+def _wait_server(port: int, proc: subprocess.Popen, logfile: Path, timeout: float = 600) -> None:
+    deadline = time.monotonic() + timeout
+    with logfile.open() as reader:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited with {proc.returncode}; see {logfile}")
+            if any(f"serving on 127.0.0.1:{port}" in line for line in reader):
                 return
-        time.sleep(1)
+            time.sleep(1)
     raise TimeoutError(f"server on {port} not up after {timeout}s")
 
 
@@ -90,7 +90,7 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
     with open(log_dir / "server.log", "w") as slog:
         server = subprocess.Popen(server_cmd, stdout=slog, stderr=subprocess.STDOUT, cwd=MAC)
         try:
-            _wait_port(port, server)
+            _wait_server(port, server, log_dir / "server.log")
             with open(log_dir / "client.log", "w") as clog:
                 rc = subprocess.run(client_cmd, stdout=clog, stderr=subprocess.STDOUT, cwd=OPENPI, env=env).returncode
         finally:
@@ -138,7 +138,9 @@ def main() -> None:
         ap.error("task IDs must be distinct and in [0, 9]")
     if len(set(args.suites)) != len(args.suites):
         ap.error("duplicate suite")
-    out_dir = Path(args.out).resolve() / time.strftime("%Y%m%d-%H%M%S")
+    root = Path(args.out).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=root))
     before = harness.system_snapshot()
     env = harness.environment()  # before the run: the commit the servers actually load
     with cf.ThreadPoolExecutor(args.parallel) as ex:

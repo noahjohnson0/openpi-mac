@@ -112,9 +112,9 @@ def siglip_attn(self, x, *, pad_heads=False):
     return self.out_proj(o.transpose(0, 2, 1, 3).reshape(b, n, -1))
 
 
-def siglip_vision(self, pixels):
+def siglip_vision(self, pixels, *, pad_heads=False, gelu_fp32=True):
     if "vision_residual_fp32" not in FLAGS:
-        return _original_vision(self, pixels)
+        return _original_vision(self, pixels, pad_heads=pad_heads, gelu_fp32=gelu_fp32)
     x = self.embeddings(pixels)
     for layer in self.layers:
         x = x + layer.self_attn(layer.layer_norm1(x).astype(self.dtype)).astype(F32)

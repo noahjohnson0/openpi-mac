@@ -20,7 +20,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import shlex
 import statistics
 import subprocess
 import time
@@ -78,11 +77,12 @@ def system_snapshot() -> dict:
     }
     if MAC:
         pmset = _sh("pmset -g")
+        power_mode = re.search(r"^\s*(?:lowpowermode|powermode)\s+([012])\s*$", pmset, re.MULTILINE)
         snap.update({
             "memory_pressure": _sh("memory_pressure | tail -1").strip(),
             "thermal": _sh("pmset -g therm").strip(),
             "power": _sh("pmset -g batt | head -1").strip(),
-            "low_power_mode": (bool(re.search(r"lowpowermode\s+1", pmset)) if "lowpowermode" in pmset else None),
+            "low_power_mode": power_mode.group(1) == "1" if power_mode else None,
         })
     else:
         # Linux/WSL: ps only sees this distro, so the GPU gate also covers Windows-side load.
@@ -109,12 +109,15 @@ def system_snapshot() -> dict:
 
 
 def environment() -> dict:
-    root = shlex.quote(str(Path(__file__).resolve().parent.parent))
+    root = RESULTS.parent
+    def git(*args):
+        result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    status = git("status", "--porcelain", "--", ".", ":(exclude)results")
     env = {
-        "git_commit": _sh(f"git -C {root} rev-parse --short HEAD").strip(),
-        # results/ is excluded: benchmark records are appended to tracked files there.
-        "git_dirty": bool(_sh(f"git -C {root} status --porcelain -uno -- . "
-                              "':(exclude)results'").strip()),
+        "git_commit": git("rev-parse", "--short", "HEAD"),
+        "git_dirty": bool(status) if status is not None else None,
         "machine": _sh("sysctl -n machdep.cpu.brand_string").strip() if MAC
         else _sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip(),
         "gpu": None if MAC else _sh("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader").strip(),
@@ -181,7 +184,7 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
     reasons = list(before["contention_reasons"])
     if _contended_after(after):
         reasons.append("post-run CPU measurement missing or busy")
-    if not re.fullmatch(r"[0-9a-f]{7,40}", env["git_commit"]) or env["git_dirty"]:
+    if not re.fullmatch(r"[0-9a-f]{7,40}", env["git_commit"] or "") or env["git_dirty"] is not False:
         reasons.append("unknown or dirty source revision")
     if result.get("warmup", 0) < 5 or result.get("iters", 0) < 30:
         reasons.append("requires five warmups and thirty timed calls")

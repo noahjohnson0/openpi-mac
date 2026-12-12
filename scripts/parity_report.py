@@ -36,7 +36,8 @@ def main() -> None:
     model = load_pretrained(args.ckpt, dtype=args.dtype)
     with np.load(os.path.expanduser(args.ref)) as reference:
         ref_model = str(reference["reference_model"]) if "reference_model" in reference else "unrecorded"
-        res = compare(model, reference, dense=not args.sparse)
+        steps = int(reference["steps"]) if "steps" in reference else 10
+        res = compare(model, reference, dense=not args.sparse, num_steps=steps)
     groups: dict[str, float] = {}
     for k, v in res.items():
         if not np.isfinite(list(v.values())).all():

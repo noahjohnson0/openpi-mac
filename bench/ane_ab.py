@@ -69,6 +69,7 @@ def main():
                     times[i].append(elapsed)
                     splits[i].append(policy.last_timing)
         after = harness.system_snapshot()
+        all_official = True
         for i, samples in enumerate(times):
             res = harness.timing_stats(samples, warmup)
             res["chunks_per_s"] = round(1000 / res["mean_ms"], 3)
@@ -76,10 +77,12 @@ def main():
                 res[f"{key}_median_ms"] = round(statistics.median(x[f"{key}_ms"] for x in splits[i]), 2)
             suffix, policy = variants[i]
             res.update({"round": attempt + 1, "dtype": "bfloat16", "cams": args.cams, "steps": 10,
-                        "ane_cameras": policy.cfg.ane_cameras, "ane_gemma": str(policy.cfg.ane_gemma or ""),
+                        "horizon": model.cfg.action_horizon, "siglip_gelu_fp32": policy.cfg.siglip_gelu_fp32,
+                        "ane_model": str(policy.cfg.ane_model or ""), "ane_cameras": policy.cfg.ane_cameras, "ane_gemma": str(policy.cfg.ane_gemma or ""),
                         "interleave": "iteration", "token_bucket": 32})
             rec = harness.record(f"mlx_pi05_bfloat16_s10_c{args.cams}_{suffix}", res, before, after, out=args.out)
-        official += rec["label"] == "official"
+            all_official &= rec["label"] == "official"
+        official += all_official
         if official == args.rounds:
             return
     raise SystemExit(f"{official}/{args.rounds} official rounds")

@@ -1,7 +1,6 @@
 """openpi's wire format: msgpack with NumPy arrays as tagged maps.
 
-Byte-compatible with packages/openpi-client/src/openpi_client/msgpack_numpy.py, so the
-unmodified openpi client (and every robot example built on it) can talk to this server.
+Numeric observations use the encoding from packages/openpi-client/src/openpi_client/msgpack_numpy.py.
 Reimplemented here to avoid openpi-client's numpy<2 and dm-tree pins.
 """
 
@@ -54,6 +53,8 @@ def unpack_array(obj):
 
 Packer = functools.partial(msgpack.Packer, default=pack_array)
 packb = functools.partial(msgpack.packb, default=pack_array)
+
+
 def unpackb(data):
     if type(data) is not bytes or len(data) > MAX_FRAME:
         raise ValueError("expected a bounded binary observation")
