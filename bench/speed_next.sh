@@ -16,6 +16,12 @@ mkdir -p "$out"
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 unset MLX_ENABLE_TF32 LIBERO_MAX_TASKS LIBERO_TASK_IDS LIBERO_VIDEO_FULL
 
+if [[ ( "$study" == expert || "$study" == candidate ) && -n "${OPENPI_MAC_OMLX_SOURCE:-}" ]]; then
+    export PYTHONPATH="$PYTHONPATH:$OPENPI_MAC_OMLX_SOURCE"
+    OPENPI_MAC_OMLX_REVISION="$(git -C "$OPENPI_MAC_OMLX_SOURCE" rev-parse HEAD)"
+    export OPENPI_MAC_OMLX_REVISION
+fi
+
 run_timing() {
     local shape="$1"
     shift
@@ -87,9 +93,6 @@ case "$study" in
         stock=("w8=--expert-linear mxfp8" "a8=--expert-linear mxfp8-a8"
                "hadamard=--expert-linear hadamard-int8" "split-k=--expert-linear split-k-nax")
         if [[ -n "${OPENPI_MAC_OMLX_SOURCE:-}" ]]; then
-            export PYTHONPATH="$PYTHONPATH:$OPENPI_MAC_OMLX_SOURCE"
-            OPENPI_MAC_OMLX_REVISION="$(git -C "$OPENPI_MAC_OMLX_SOURCE" rev-parse HEAD)"
-            export OPENPI_MAC_OMLX_REVISION
             flock "$lock" env MLX_ENABLE_TF32=0 "$python" -m pytest tests/test_prefill_quant.py -q -k omlx
             stock+=("omlx=--expert-linear omlx-affine8")
         fi

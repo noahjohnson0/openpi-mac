@@ -1314,7 +1314,7 @@ PyTorch 1.11.0, NumPy 1.22.4, Numba 0.58.1 and openpi-client 0.1.0.
 | 1 flow step | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
 | 75% image tokens | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
 | oMLX affine8 | 465/500 | 93.0% | 90.42–94.92% | Overlaps control | `f6f1ae8` |
-| 1 steps + 75% image tokens + oMLX affine8 | 464/500 | 92.8% | 90.19–94.75% | Overlaps control | `f6f1ae8` |
+| 1 step + 75% image tokens + oMLX affine8 | 464/500 | 92.8% | 90.19–94.75% | Overlaps control | `f6f1ae8` |
 
 Per-task outcomes still vary. The two-moka-pot task completed 35/50, 28/50, 28/50 and 30/50 episodes at 10, 5, 2 and 1 steps, respectively.
 
@@ -1340,25 +1340,25 @@ The harness retained 48 official runs and 47 contended attempts.
 
 | Steps | Image tokens kept | Expert | E2E p50 (range), ms | p90, ms | Seed-zero relative RMS | Mean over 16 | LIBERO-10 |
 |---:|---:|---|---:|---:|---:|---:|---|
-| 1 | 100% | BF16 | 47.39 (47.35–47.40) | 47.45 | 94.34% | 80.05% | 463/500 |
-| 2 | 100% | BF16 | 49.53 (49.52–49.54) | 49.62 | 19.12% | 33.44% | 457/500 |
-| 5 | 100% | BF16 | 56.03 (56.02–56.04) | 56.12 | 4.57% | 6.89% | 459/500 |
-| 10 | 100% | oMLX affine8 | 61.68 (61.66–61.69) | 61.74 | 1.78% | 2.11% | 465/500 |
-| 1 | 75% | BF16 | 42.08 (42.04–42.08) | 42.16 | 98.05% | 80.58% | Screened |
-| 1 | 75% | oMLX affine8 | 41.32 (41.27–41.33) | 41.41 | 98.18% | 80.59% | 464/500 |
-| 2 | 75% | BF16 | 44.21 (44.18–44.24) | 44.29 | 19.27% | 33.95% | Screened |
-| 2 | 100% | oMLX affine8 | 48.30 (48.25–48.34) | 48.41 | 19.35% | 33.43% | Screened |
-| 5 | 75% | BF16 | 50.64 (50.63–50.77) | 50.77 | 5.69% | 8.38% | Screened |
 | 10 | 100% | BF16 | 66.80 (66.78–66.86) | 66.86 | 1.80% | 2.10% | 473/500 |
-| 10 | 75% | oMLX affine8 | 56.12 (56.07–56.16) | 56.19 | 7.10% | 2.86% | Screened |
+| 1 | 75% | oMLX affine8 | 41.32 (41.27–41.33) | 41.41 | 98.18% | 80.59% | 464/500 |
+| 1 | 75% | BF16 | 42.08 (42.04–42.08) | 42.16 | 98.05% | 80.58% | Screened |
 | 2 | 75% | oMLX affine8 | 42.95 (42.90–43.04) | 43.00 | 19.38% | 33.99% | Screened |
+| 2 | 75% | BF16 | 44.21 (44.18–44.24) | 44.29 | 19.27% | 33.95% | Screened |
 | 1 | 100% | oMLX affine8 | 46.59 (46.56–46.61) | 46.65 | 94.44% | 80.08% | Screened |
-| 5 | 100% | oMLX affine8 | 53.30 (53.30–53.33) | 53.39 | 4.55% | 5.80% | Screened |
+| 1 | 100% | BF16 | 47.39 (47.35–47.40) | 47.45 | 94.34% | 80.05% | 463/500 |
 | 5 | 75% | oMLX affine8 | 47.92 (47.92–47.96) | 48.03 | 5.81% | 8.21% | Screened |
+| 2 | 100% | oMLX affine8 | 48.30 (48.25–48.34) | 48.41 | 19.35% | 33.43% | Screened |
+| 2 | 100% | BF16 | 49.53 (49.52–49.54) | 49.62 | 19.12% | 33.44% | 457/500 |
+| 5 | 75% | BF16 | 50.64 (50.63–50.77) | 50.77 | 5.69% | 8.38% | Screened |
+| 5 | 100% | oMLX affine8 | 53.30 (53.30–53.33) | 53.39 | 4.55% | 5.80% | Screened |
+| 5 | 100% | BF16 | 56.03 (56.02–56.04) | 56.12 | 4.57% | 6.89% | 459/500 |
+| 10 | 75% | oMLX affine8 | 56.12 (56.07–56.16) | 56.19 | 7.10% | 2.86% | Screened |
 | 10 | 75% | BF16 | 61.36 (61.31–61.48) | 61.46 | 7.06% | 2.94% | 463/500 |
+| 10 | 100% | oMLX affine8 | 61.68 (61.66–61.69) | 61.74 | 1.78% | 2.11% | 465/500 |
 
-The lowest median among the qualified settings was **41.32 ms** with 1 flow
-steps, 75% image token retention and the oMLX affine8 expert.
+The lowest median among the qualified settings was **41.32 ms** with one flow
+step, 75% image token retention and the oMLX affine8 expert.
 It completed **464/500** LIBERO-10 episodes with a
 95% Wilson interval of 90.19–94.75%.
 Median latency was 38.1% lower than the matched 66.80 ms control.
@@ -1402,7 +1402,13 @@ for the combined candidate. Run `bash bench/speed_next.sh candidate
 .scratch/speed-next-combined` with those inference flags appended. It
 interleaves the combined policy with the 10-step INT8 control, scores both
 against the same saved FP32 reference, and runs all 500 LIBERO-10 episodes
-on the combined policy.
+on the combined policy. Re-run the selected combination with the same
+pinned oMLX source.
+
+```bash
+bash bench/speed_next.sh candidate .scratch/speed-next-winner \
+    --steps 1 --image-keep-ratio 0.75 --expert-linear omlx-affine8
+```
 
 ## Reproduction
 
