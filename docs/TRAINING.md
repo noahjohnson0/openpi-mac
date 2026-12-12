@@ -96,6 +96,9 @@ flock "$cache/gpu.lock" .venv/bin/python -m openpi_mac.serving.server \
     --steps 10 --seed 0 --host 127.0.0.1 --port 8000
 ```
 
-The adapter directory contains its normalization statistics. The server loads the adapter
-before compiling the policy. To export a standalone checkpoint for optimized inference, use
+The adapter directory contains its normalization statistics. The server merges the adapter
+into the base before compiling or applying inference options such as `--tuned` and
+`--quant expert:8`. RTC is available through the same server.
+See the [RTC serving protocol](REALTIME.md#shared-serving-options-and-towel-folding).
+To export a standalone checkpoint, use
 `scripts/train_mlx.py merge --config towel_fold --base "$base" --adapter "$out/step-000035" --out "$out/merged"`.

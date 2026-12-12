@@ -14,8 +14,20 @@ def records(name):
 
 def test_recorded_revisions_exist():
     revisions = set()
-    for path in (ROOT / "results").glob("*.jsonl"):
-        rows = records(path.name)
+    archived_revisions = set()
+    results = ROOT / "results"
+    for path in results.rglob("*.jsonl"):
+        name = path.relative_to(results).as_posix()
+        rows = records(name)
+        if name == "rtc-historical/realtime_environment.jsonl":
+            # Inventory rows are linked to the runs by hardware_metadata_id.
+            continue
+        if name.startswith("rtc-historical/"):
+            archived_revisions.update(
+                (row["environment"]["source_git_commit"], row["environment"]["archive_git_commit"])
+                for row in rows
+            )
+            continue
         if path.name == "mlx_int8_profile.jsonl":
             header, *samples = rows
             assert "start" in header and all("env" not in row for row in samples)
@@ -23,6 +35,14 @@ def test_recorded_revisions_exist():
         revisions.update(record["env"]["git_commit"] for record in rows)
     for revision in revisions:
         subprocess.run(["git", "cat-file", "-e", f"{revision}^{{commit}}"], cwd=ROOT, check=True)
+    for original, revision in archived_revisions:
+        subprocess.run([
+            "git", "merge-base", "--is-ancestor", revision, "refs/tags/archive/rtc-pre-standalone",
+        ], cwd=ROOT, check=True)
+        archived_original = subprocess.check_output([
+            "git", "show", "-s", "--format=%(trailers:key=Original-run-revision,valueonly)", revision,
+        ], cwd=ROOT, text=True).strip()
+        assert archived_original == original
 
 
 def test_readme_rollouts(monkeypatch):
@@ -115,3 +135,34 @@ def test_matched_flashrt_and_corrected_int8_controls():
                         assert r["mlx_policy"]["expert_attention"] == ("split-kv" if horizon == 10 else "packed")
                         assert r["mlx_policy"]["prefill_quant"] == ("metal-int8" if horizon == 10 else "metal-int8-selective")
             assert f"| {cams} | {horizon} | {label} | {' | '.join(cells)} |" in perf
+
+
+def test_rtc_archive_replays_reported_results(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    from rtc_report import summarize_timing
+
+    archive = ROOT / "results/rtc-historical"
+    environments = {r["machine"] for r in records("rtc-historical/realtime_environment.jsonl")}
+    runs = records("rtc-historical/realtime_runs.jsonl")
+    timing = records("rtc-historical/realtime_inference.jsonl")
+    for row in [*runs, *timing]:
+        env = row["environment"]
+        assert env["measurement_status"] == "historical_unverified"
+        assert env["hardware_metadata_id"] in environments
+
+    report = (ROOT / "docs/REALTIME.md").read_text()
+    for row in timing:
+        stats = summarize_timing(row)
+        assert all(f'{stats[variant]["infer_ms"]:.1f} / {stats[variant]["p90_ms"]:.1f}' in report
+                   for variant in ("plain", "rtc"))
+        assert f'{stats["paired_extra_ms"]:.1f}' in report
+
+    for name, mode in (("realtime_libero.csv", []), ("realtime_literature.csv", ["--literature"])):
+        out = tmp_path / name
+        subprocess.run([
+            sys.executable, str(ROOT / "bench/rtc_report.py"), *mode,
+            "--records", str(archive / "realtime_runs.jsonl"), "--out", str(out),
+        ], cwd=ROOT, check=True)
+        assert out.read_bytes() == (archive / name).read_bytes()

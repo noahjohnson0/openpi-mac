@@ -17,6 +17,10 @@
 | [mlx_int8_corrected.jsonl](mlx_int8_corrected.jsonl) | Interleaved timing of corrected INT8 and tuned bf16 across three shapes and both timing boundaries. Includes contended attempts and Spotlight state. |
 | [mlx_int8.jsonl](mlx_int8.jsonl) | Initial W8A8, MLX-version, kernel and runtime ablations, including rejected configurations. |
 | [mlx_int8_profile.jsonl](mlx_int8_profile.jsonl) | Operator microbenchmarks for the initial INT8 study. The header contains the source revision for the following rows. |
+| [realtime_runs.jsonl](rtc-historical/realtime_runs.jsonl) | Historical RTC parity, fixed-delay, measured-delay and literature rollouts with per-episode records. [Mac overview](rtc-historical/realtime_libero.csv) · [Literature overview](rtc-historical/realtime_literature.csv) |
+| [realtime_inference.jsonl](rtc-historical/realtime_inference.jsonl) | Historical paired BF16 policy timings for plain and RTC sampling. |
+| [realtime_environment.jsonl](rtc-historical/realtime_environment.jsonl) | Hardware identities, recovered package inventories and checkpoint digests for the historical RTC archive. |
+| [rtc_validation.jsonl](rtc_validation.jsonl) | Standalone functional checks for the towel adapter and tuned LIBERO path. See the [RTC claim-to-record index](../docs/REALTIME.md#claim-to-record-index). |
 
 The latency experiments used the 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The historical run methods specify macOS 27.2, Python 3.12.13, MLX 0.32.4, NumPy 2.5.4, a fixed seed of zero and the converted bf16 base checkpoint. The historical harness recorded power and contention snapshots. Its original labels are preserved, including its treatment of unavailable power readings. The source checkout identifies the checkpoint by name. The historical runs did not calculate a weight digest. The new driver hashes the weights. Process identifiers and names were removed from all recovered snapshots. [Original method and workloads](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md) · [Current timing and accuracy commands](../docs/PERF.md#reproduction)
 

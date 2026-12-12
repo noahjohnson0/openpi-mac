@@ -97,7 +97,7 @@ def _served(config="pi05_libero"):
     model.cfg = dataclasses.replace(model.cfg, action_horizon=cfg.action_horizon)
     tok = _Tok()
     pol = Policy(model, tok, PolicyConfig(num_steps=3, discrete_state_input=cfg.discrete_state_input, token_bucket=8))
-    stats = {"state": _stats(8), "actions": _stats(cfg.output_dims)}
+    stats = {"state": _stats(cfg.state_dims), "actions": _stats(cfg.output_dims)}
     return ServedPolicy(cfg, pol, stats, seed=0), tok
 
 
@@ -156,12 +156,17 @@ def test_server_speaks_openpi_protocol():
                 meta = wire.unpackb(await ws.recv())
                 await ws.send(wire.packb(_libero_obs()))
                 reply = wire.unpackb(await ws.recv())
+                prior = reply["actions"][5:]
+                await ws.send(wire.packb({**_libero_obs(), "rtc": {"previous_actions": prior, "delay": 2}}))
+                guided = wire.unpackb(await ws.recv())
         server.close()
-        return meta, reply
+        return meta, reply, guided
 
-    meta, reply = asyncio.run(run())
+    meta, reply, guided = asyncio.run(run())
     assert meta["config"] == "pi05_libero" and meta["action_horizon"] == 10
+    assert meta["rtc"]
     assert reply["actions"].shape == (10, 7)
+    np.testing.assert_array_equal(guided["actions"][:2], reply["actions"][5:7])
     assert {"infer_ms", "prefill_ms", "denoise_ms"} <= set(reply["policy_timing"])
     assert "infer_ms" in reply["server_timing"]
     del websockets
@@ -243,6 +248,10 @@ def test_calibrated_int8_policy_matches_dummy_bf16(tmp_path):
     assert policy.model.expert.layers[0].self_attn.q_proj.weight.dtype == mx.bfloat16
     error = metrics(policy(images, "test", state, noise), expected)
     assert error["rel_rms"] < 0.03 and error["cos"] > 0.999, error
+    prior = expected[3:, :7]
+    guided = policy(images, "test", state, noise, previous_actions=prior, delay=2)
+    np.testing.assert_array_equal(guided[:2, :7], prior[:2])
+    assert np.isfinite(guided).all()
 
 
 def test_upstream_image_transforms(monkeypatch):
@@ -532,6 +541,36 @@ def test_server_health_during_inference_and_per_result_timing():
     assert len(thread_ids) == 2 and thread_ids[0] == thread_ids[1]
 
 
+
+def test_towel_rtc_rebases_absolute_targets_to_new_state(monkeypatch):
+    sp, tok = _served("towel_fold")
+    rng = np.random.default_rng(6)
+    obs = {key: rng.integers(0, 256, (224, 224, 3), dtype=np.uint8)
+           for key in ("high", "left_wrist", "right_wrist")}
+    state = np.linspace(0.2, 0.8, 14, dtype=np.float32)
+    initial = sp.infer({**obs, "state": state})["actions"]
+    assert initial.shape == (20, 14)
+    assert sp.metadata["control_hz"] == 10
+    assert tok.calls[-1][0] == "fold the towel in four"
+
+    prior = initial[5:]
+    new_state = state + 0.1
+    offset = new_state.copy()
+    offset[[6, 13]] = 0
+    infer = sp.policy.infer_with_timing
+    observed = {}
+
+    def capture(*args, **kwargs):
+        observed.update(kwargs)
+        return infer(*args, **kwargs)
+
+    monkeypatch.setattr(sp.policy, "infer_with_timing", capture)
+    result = sp.infer({**obs, "state": new_state, "rtc": {"previous_actions": prior, "delay": 2}})["actions"]
+    np.testing.assert_allclose(observed["previous_actions"], normalize(prior - offset, sp.norm["actions"], True))
+    np.testing.assert_array_equal(result[:2], prior[:2])
+    assert np.isfinite(result).all()
+
+
 def test_custom_state_dimensions_and_action_output_transform():
     # Custom robot configs use unpadded state stats when no explicit dimension is supplied.
     base, tok = _served("pi05_droid")
@@ -556,3 +595,6 @@ def test_custom_state_dimensions_and_action_output_transform():
     np.testing.assert_array_equal(tok.calls[-1][1], normalize(obs["state"], stats["state"], True))
     with pytest.raises(ValueError, match="14 state values"):
         policy.infer({**obs, "state": np.zeros(8)}, noise=noise)
+    assert not policy.metadata["rtc"]
+    with pytest.raises(ValueError, match="robot targets to model actions"):
+        policy.infer({**obs, "rtc": {"previous_actions": got, "delay": 2}}, noise=noise)

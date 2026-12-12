@@ -14,6 +14,7 @@ Environment defaults set here (an existing value wins):
 Optional:
   LIBERO_MAX_TASKS=N   evaluate only the first N tasks of the suite (smoke tests);
                        unset = the full suite, as upstream.
+  LIBERO_ACTION_TRACE=1  record a checksum of the applied actions for parity tests.
   LIBERO_TASK_IDS=a,b  evaluate only these task ids of the suite (e.g. to record videos).
   LIBERO_VIDEO_FULL=1  videos for showing, not scoring: main.py saves each frame before its action and stops at
                        success, so the last 50 ms (the moment of success) are never shown; this appends the
@@ -29,29 +30,17 @@ All arguments are passed through to main.py.
 """
 
 import atexit
+import hashlib
 import logging
 import os
 import pathlib
 import runpy
 import sys
 import time
-import types
 
-REPO = pathlib.Path(__file__).resolve().parents[1] / "third_party" / "openpi"
-MAIN = REPO / "examples" / "libero" / "main.py"
-VENV = pathlib.Path(sys.prefix)
+from libero_support import MAIN, action_bytes, configure_headless
 
-os.environ.setdefault("MUJOCO_GL", "cgl")
-os.environ.setdefault("LIBERO_CONFIG_PATH", str(VENV / "libero-config"))
-if (VENV / "bin" / "ffmpeg").exists():
-    os.environ.setdefault("IMAGEIO_FFMPEG_EXE", str(VENV / "bin" / "ffmpeg"))
-
-if sys.platform == "darwin" and os.environ["MUJOCO_GL"] == "cgl":
-    import mujoco.cgl
-
-    shim = types.ModuleType("mujoco.glfw")
-    shim.GLContext = mujoco.cgl.GLContext
-    sys.modules["mujoco.glfw"] = shim
+configure_headless()
 
 from libero.libero import benchmark  # noqa: E402
 from libero.libero.envs import OffScreenRenderEnv  # noqa: E402
@@ -127,6 +116,7 @@ if os.environ.get("LIBERO_VIDEO_FULL"):
 
     imageio.mimwrite = _mimwrite_full
 
+_trace = hashlib.sha256() if os.environ.get("LIBERO_ACTION_TRACE") else None
 _stats = {"steps": 0, "step_s": 0.0, "infers": 0, "infer_s": 0.0, "t0": time.perf_counter()}
 
 
@@ -134,6 +124,8 @@ def _timed(cls, name, count_key, time_key):
     orig = getattr(cls, name)
 
     def wrapper(self, *a, **kw):
+        if _trace is not None and name == "step":
+            _trace.update(action_bytes(a[0]))
         t = time.perf_counter()
         try:
             return orig(self, *a, **kw)
@@ -157,6 +149,8 @@ def _report():
         "timing: env_steps=%d env_step_s=%.2f env_steps_per_s=%.1f policy_calls=%d policy_s=%.2f wall_s=%.2f",
         s["steps"], s["step_s"], rate, s["infers"], s["infer_s"], wall,
     )
+    if _trace is not None:
+        logging.getLogger("libero_main_mac").info("action_sha256=%s", _trace.hexdigest())
 
 
 sys.argv = [str(MAIN), *sys.argv[1:]]

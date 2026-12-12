@@ -16,6 +16,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
     ap.add_argument("--kn", nargs="?", const="expert", choices=parts, default=None,
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
+    ap.add_argument("--adapter", type=Path, help="merge a trainer LoRA checkpoint file or directory before tuning")
     ap.add_argument("--bucket", type=int, default=32)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--tuned", action="store_true", help="use the tuned MLX inference preset")
@@ -34,8 +35,23 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
 
 
-def policy_from_options(model, args, discrete_state_input=None, *, adapter=None):
+def policy_from_options(model, args, discrete_state_input=None, *, lerobot_preprocessing=False, adapter=None):
     from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, fuse_projections, kn_layout, quantize
+
+    if (adapter := adapter or args.adapter) is not None:
+        from openpi_mac.mlx_pi.lora import load_adapter, merge_adapters
+
+        if args.vision == "ane" or args.ane_gemma:
+            raise ValueError("Use a merged checkpoint to export matching ANE models before serving an adapter")
+        horizon = model.cfg.action_horizon
+        trained_state_input = load_adapter(model, adapter)
+        if model.cfg.action_horizon != horizon:
+            raise ValueError("adapter horizon does not match the policy configuration")
+        if discrete_state_input is None:
+            discrete_state_input = trained_state_input
+        elif trained_state_input is not None and trained_state_input != discrete_state_input:
+            raise ValueError("adapter state token mode does not match the policy configuration")
+        merge_adapters(model)
 
     fuse = args.fuse or ("expert" if args.tuned else None)
     kn = args.kn or ("vlm" if args.tuned and not args.prefill_quant else None)
@@ -44,8 +60,6 @@ def policy_from_options(model, args, discrete_state_input=None, *, adapter=None)
         scope = args.quant.split(":")[0]
         if parts and (scope == "all" or set(parts).intersection(scope.split("+"))):
             raise ValueError("KN layout and quantization overlap")
-    if adapter and (fuse or parts or args.quant or args.prefill_quant or args.vision == "ane" or args.ane_gemma):
-        raise ValueError("merge the adapter before applying inference weight or ANE conversions")
     if fuse:
         fuse_projections(model, parts=tuple(fuse.split("+")))
     if args.quant:
@@ -56,9 +70,9 @@ def policy_from_options(model, args, discrete_state_input=None, *, adapter=None)
     if args.ane_cameras is not None and args.vision != "ane":
         raise ValueError("--ane-cameras requires --vision ane")
     ane_model = args.ane_model if args.vision == "ane" else None
-    return Policy(model, adapter=adapter, cfg=PolicyConfig(
+    return Policy(model, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=0 if args.tuned else args.bucket,
-        discrete_state_input=discrete_state_input,
+        discrete_state_input=discrete_state_input, lerobot_preprocessing=lerobot_preprocessing,
         expert_attention=args.expert_attention or ("packed" if args.tuned else "plain"),
         siglip_pad_heads=args.tuned or args.siglip_pad_heads,
         siglip_gelu_fp32=args.siglip_gelu_fp32 and not args.tuned,
@@ -73,7 +87,7 @@ def policy_from_options(model, args, discrete_state_input=None, *, adapter=None)
 def inference_arguments(args):
     """Serialize all effective settings for a child server and its run record."""
     result = []
-    for name in ("dtype", "steps", "fuse", "quant", "kn", "bucket", "expert_attention", "evaluation",
+    for name in ("dtype", "steps", "fuse", "quant", "kn", "adapter", "bucket", "expert_attention", "evaluation",
                  "vision", "ane_model", "ane_cameras", "ane_gemma",
                  "prefill_quant", "prefill_calibration", "smooth_alpha"):
         value = getattr(args, name)
