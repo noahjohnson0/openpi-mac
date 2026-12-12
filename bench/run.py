@@ -11,6 +11,7 @@ Add --idle-before 120 for the cold (post-idle) thermal check.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import dataclasses
 from pathlib import Path
 import statistics
@@ -38,9 +39,13 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
 
 
 def bench_mlx(args) -> tuple[str, dict]:
+    with closing(build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)) as pol:
+        return time_mlx_policy(args, pol)
+
+
+def time_mlx_policy(args, pol):
     import mlx.core as mx
 
-    pol = build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)
     images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
     discrete = pol.model.cfg.pi05 if pol.cfg.discrete_state_input is None else pol.cfg.discrete_state_input
     _, mask = pol.tok.tokenize(PROMPT, state if discrete else None)
@@ -96,7 +101,7 @@ def bench_mlx(args) -> tuple[str, dict]:
     if args.ane_gemma:
         name += "_gemma-ane"
         res["ane_gemma"] = str(args.ane_gemma)
-    pol.close()
+    res["device"] = str(mx.default_device())
     return name, res
 
 
@@ -117,7 +122,7 @@ def bench_torch(args) -> tuple[str, dict]:
     model = load_model(cfg, checkpoint=(args.checkpoint or CHECKPOINT_DIR) / "model.safetensors", device=dev)
     tok = PaligemmaTokenizer(cfg.max_token_len)
     images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=cfg.action_horizon)
-    obs = make_observation(images, PROMPT, state, tok, dev)
+    obs = make_observation(images, PROMPT, state, tok, dev, discrete_state_input=args.discrete_state_input)
     nz = torch.from_numpy(noise).to(dev)
 
     def run():
@@ -136,7 +141,7 @@ def bench_torch(args) -> tuple[str, dict]:
     res.update(prompt_tokens=int(obs.tokenized_prompt_mask.sum()), boundary="device-prepared observation and noise to synchronized device actions")
     res.update({"framework": f"torch-{dev.type}", "dtype": args.dtype, "attn": args.attn, "steps": args.steps,
                 "cams": args.cams, "compile": args.torch_compile, "torch": torch.__version__,
-                "horizon": cfg.action_horizon})
+                "horizon": cfg.action_horizon, "discrete_state_input": cfg.pi05 if args.discrete_state_input is None else args.discrete_state_input})
     name = f"{dev.type}_pi05_{args.dtype}_{args.attn}_s{args.steps}_c{args.cams}"
     return name + (f"_{args.torch_compile}" if args.torch_compile else ""), res
 
@@ -149,7 +154,7 @@ def main():
     ap.add_argument("--cams", type=int, choices=[1, 2, 3], default=3)
     ap.add_argument("--horizon", type=int, help="action horizon (50 for the base checkpoint, 10 for LIBERO)")
     ap.add_argument("--discrete-state-input", action=argparse.BooleanOptionalAction, default=None,
-                    help="include discretized state in the MLX prompt (disable for LIBERO)")
+                    help="include discretized state in the prompt (disable for LIBERO)")
     ap.add_argument("--attn", default="sdpa")
     ap.add_argument("--torch-compile", default=None, help="torch.compile mode, e.g. max-autotune (openpi's default)")
     ap.add_argument("--warmup", type=int, default=5)
@@ -164,8 +169,8 @@ def main():
     args = ap.parse_args()
     if args.horizon is not None and args.horizon < 1:
         ap.error("--horizon must be positive")
-    if args.target != "mlx" and args.discrete_state_input is not None:
-        ap.error("--discrete-state-input is only supported for MLX")
+    if args.steps < 1 or args.warmup < 0 or args.iters < 1:
+        ap.error("steps and timed calls must be positive, and warmups nonnegative")
     if args.pipeline and (args.target != "mlx" or args.vision != "ane"):
         ap.error("--pipeline requires the MLX policy with --vision ane")
     if args.ane_cameras is not None and (args.vision != "ane" or args.ane_cameras < 1):
