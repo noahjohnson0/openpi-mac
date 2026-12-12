@@ -85,9 +85,13 @@ def main() -> None:
 
     prefix = args.prefix if args.object else args.prefix.rstrip("/") + "/"
     out = Path(args.out).expanduser()
-    objs = list_objects(args.bucket, prefix)
     if args.object:
-        objs = [o for o in objs if o["name"] == prefix]
+        url = (f"https://storage.googleapis.com/storage/v1/b/{args.bucket}/o/"
+               f"{urllib.parse.quote(prefix, safe='')}?fields=name,size,md5Hash")
+        with urllib.request.urlopen(url, timeout=60) as response:
+            objs = [json.load(response)]
+    else:
+        objs = list_objects(args.bucket, prefix)
     if not objs:
         raise SystemExit(f"no objects under gs://{args.bucket}/{prefix}")
     total = sum(int(o["size"]) for o in objs)
@@ -95,6 +99,8 @@ def main() -> None:
     for obj in objs:
         if obj["name"].endswith("/"):
             continue
+        if not obj["name"].startswith(prefix):
+            raise ValueError("unexpected object outside requested prefix")
         suffix = Path(prefix).name if args.object else obj["name"].removeprefix(prefix)
         dst = destination(out, suffix)
         download(args.bucket, obj, dst, not args.no_md5)

@@ -62,5 +62,13 @@ keys = list(safe_open(sys.argv[1], "pt").keys())
 assert any(k.startswith("paligemma_with_expert.gemma_expert.") for k in keys), "no action expert tensors"
 print(f"ok: {len(keys)} tensors in {sys.argv[1]}")
 EOF
-mv "$STAGE/model" "$OUT"
+python3 - "$STAGE/model" "$OUT" <<'PYTHON'
+import os
+import sys
+from pathlib import Path
+src, dst = map(Path, sys.argv[1:])
+if dst.exists():
+    raise SystemExit(f"output already exists: {dst}")
+os.rename(src, dst)
+PYTHON
 ls "$OUT"
