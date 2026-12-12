@@ -85,3 +85,33 @@ def test_readme_int8_claims(monkeypatch):
     assert f'{successes} of {rollout["episodes"]}' in readme
     lo, hi = wilson95(successes, rollout["episodes"])
     assert f"{100 * lo:.2f}–{100 * hi:.2f}%" in readme
+
+
+def test_matched_flashrt_and_corrected_int8_controls():
+    perf = (ROOT / "docs/PERF.md").read_text()
+    runs = [r for r in records("flashrt_int8_matched.jsonl") if r["label"] == "official"]
+    assert {r["env"]["mlx"] for r in runs} == {"0.32.5"}
+    assert len({r["env"]["git_commit"] for r in runs}) == 1
+    assert len(runs) == 72
+    variants = {"mlx-bf16": "Tuned MLX BF16", "mlx-int8": "Corrected MLX INT8",
+                "flashrt-bf16": "FlashRT BF16", "flashrt-int8": "FlashRT INT8"}
+    for cams, horizon in ((2, 10), (2, 50), (3, 50)):
+        shape = [r["result"] for r in runs if (r["result"]["cams"], r["result"]["horizon"]) == (cams, horizon)]
+        assert len({r["fp32_reference_sha256"] for r in shape}) == 1
+        assert len({r["checkpoint"]["sha256"] for r in shape}) == 1
+        assert all((r["steps"], r["warmup"], r["iters"], r["input_seed"], r["noise_seed"]) == (10, 5, 30, 0, 0)
+                   for r in shape)
+        for variant, label in variants.items():
+            cells = []
+            for boundary in ("end-to-end", "prepared"):
+                matches = [r for r in shape if r["backend"] == variant and r["boundary"] == boundary]
+                assert len(matches) == 3 and {r["round"] for r in matches} == {1, 2, 3}
+                times = [r["median_ms"] for r in matches]
+                p90 = statistics.median(r["p90_ms"] for r in matches)
+                cells.append(f"{statistics.median(times):.2f} ({min(times):.2f}–{max(times):.2f}), {p90:.2f}")
+                for r in matches:
+                    assert r["accuracy"]["fp32"]["rel_rms"] >= 0
+                    if variant == "mlx-int8":
+                        assert r["mlx_policy"]["expert_attention"] == ("split-kv" if horizon == 10 else "packed")
+                        assert r["mlx_policy"]["prefill_quant"] == ("metal-int8" if horizon == 10 else "metal-int8-selective")
+            assert f"| {cams} | {horizon} | {label} | {' | '.join(cells)} |" in perf

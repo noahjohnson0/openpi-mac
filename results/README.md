@@ -9,6 +9,7 @@
 | [upstream_fixture.jsonl](upstream_fixture.jsonl) | Direct CPU action-error measurement on a deterministic small model versus the pinned upstream PyTorch implementation. |
 | [bf16_headline.jsonl](bf16_headline.jsonl) | Additional three-shape MLX bf16 control sweep, including rejected attempts. |
 | [flashrt_bf16.jsonl](flashrt_bf16.jsonl) | Original two-camera BF16 Metal comparison at horizons 10 and 50. The benchmark code maps from `a64aa94` to standalone `0f84159`. |
+| [flashrt_int8_matched.jsonl](flashrt_int8_matched.jsonl) | Single official sweep interleaving corrected MLX INT8, tuned MLX bf16, and FlashRT BF16 and INT8 at all three shapes. Includes action errors and rejected timing attempts. |
 | [flashrt_compare.jsonl](flashrt_compare.jsonl) | Matched BF16 and INT8 FlashRT comparisons using shared inputs, both timing boundaries and raw-action error. |
 | [libero_int8.jsonl](libero_int8.jsonl) | Corrected grouped INT8 LIBERO-10 run with totals, task rates and full inference options. |
 | [mlx_int8_accuracy.jsonl](mlx_int8_accuracy.jsonl) | Raw-action accuracy for fixed fixtures and separate held-out and reserved observation sets, including per-sample errors for retained configurations. |

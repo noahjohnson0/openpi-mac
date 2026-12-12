@@ -1062,6 +1062,101 @@ flock "$HOME/.cache/openpi-mac/gpu.lock" \
 '
 ```
 
+## Matched corrected INT8 and FlashRT Metal sweep
+
+All four policies ran in the same locked sweep on the 40-core M5 Max Mac Studio at
+`3dbaf51`, with MLX and mlx-metal 0.32.5. The table uses 10 flow steps, five warmups
+and 30 timed calls per run. Within each shape, the driver rotates the four backends
+and both timing boundaries over three rounds. Each cell shows the median of the
+three official run medians, the range of those medians, and the median p90, all
+in milliseconds. Rejected attempts are in the same record file.
+[Timing and action-error records](../results/flashrt_int8_matched.jsonl)
+
+All backends start from the same hashed `pi05_base` checkpoint and seed-zero
+images, token IDs, and noise. End-to-end time includes pixel normalization,
+tokenization, embeddings, input staging, the synchronized GPU forward pass,
+and raw CPU actions. Prepared time starts with normalized host pixels, host
+language embeddings, state and noise. The prepared MLX call submits prefix work
+asynchronously and synchronizes on the resulting actions. The packed tuned BF16
+control uses the same setting at all three shapes. Corrected MLX INT8 uses
+grouped Gemma down projections and split-KV attention at horizon 10. At horizon
+50 it uses BF16 down projections and packed attention. Both FlashRT modes use
+the same build and SmoothQuant protocol as the earlier comparison.
+
+| Cams | Horizon | Backend | End-to-end p50 (range), p90 | Prepared p50 (range), p90 |
+|---:|---:|---|---:|---:|
+| 2 | 10 | Tuned MLX BF16 | 79.83 (79.79–79.84), 79.94 | 78.35 (78.26–78.42), 78.56 |
+| 2 | 10 | Corrected MLX INT8 | 67.07 (67.02–67.08), 67.12 | 65.38 (65.38–65.43), 65.46 |
+| 2 | 10 | FlashRT BF16 | 89.76 (89.76–89.76), 89.79 | 89.46 (89.45–89.46), 89.49 |
+| 2 | 10 | FlashRT INT8 | 67.40 (67.40–67.40), 67.45 | 67.11 (67.09–67.11), 67.15 |
+| 2 | 50 | Tuned MLX BF16 | 84.50 (84.49–84.58), 84.66 | 83.17 (83.12–83.28), 83.34 |
+| 2 | 50 | Corrected MLX INT8 | 75.17 (75.14–75.19), 75.28 | 73.69 (73.65–73.71), 73.84 |
+| 2 | 50 | FlashRT BF16 | 115.31 (115.30–115.32), 115.38 | 114.92 (114.92–114.93), 114.98 |
+| 2 | 50 | FlashRT INT8 | 83.53 (83.53–83.55), 83.57 | 83.14 (83.13–83.15), 83.20 |
+| 3 | 50 | Tuned MLX BF16 | 106.33 (106.29–106.37), 106.52 | 104.60 (104.53–104.80), 104.77 |
+| 3 | 50 | Corrected MLX INT8 | 93.92 (93.90–93.97), 94.07 | 92.12 (92.10–92.21), 92.31 |
+| 3 | 50 | FlashRT BF16 | 144.53 (144.53–144.54), 144.61 | 143.98 (143.98–143.98), 144.10 |
+| 3 | 50 | FlashRT INT8 | 106.32 (106.31–106.34), 106.39 | 105.79 (105.78–105.79), 105.84 |
+
+Corrected MLX INT8 had the lowest median in both boundaries at all three shapes.
+At two cameras and horizon 10, its end-to-end median was 0.33 ms lower than
+FlashRT INT8 and its prepared median was 1.73 ms lower. The three official
+run ranges were disjoint at that shape. The sweep retained 72 official runs and
+28 contended attempts.
+
+The driver checks that the end-to-end and prepared paths return exactly the
+same actions within each policy before timing. The errors below use those
+timed configurations over all 32 raw action channels and the seed-zero FP32
+reference with TF32 disabled. Closed-loop acceptance applies to the separate
+horizon-10 `pi05_libero` configuration.
+[Closed-loop acceptance](#closed-loop-acceptance)
+
+| Cams | Horizon | Backend | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
+|---:|---:|---|---:|---:|---:|---:|
+| 2 | 10 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999962 | 0.93% |
+| 2 | 10 | Corrected MLX INT8 | 0.999701 | 2.51% | 0.999811 | 1.96% |
+| 2 | 10 | FlashRT BF16 | 0.999982 | 0.73% | 0.999956 | 0.94% |
+| 2 | 10 | FlashRT INT8 | 0.999413 | 3.67% | 0.999626 | 2.91% |
+| 2 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999073 | 4.71% |
+| 2 | 50 | Corrected MLX INT8 | 0.999688 | 2.68% | 0.999458 | 3.40% |
+| 2 | 50 | FlashRT BF16 | 0.999915 | 1.37% | 0.999315 | 3.97% |
+| 2 | 50 | FlashRT INT8 | 0.996493 | 9.13% | 0.997755 | 7.00% |
+| 3 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999900 | 1.52% |
+| 3 | 50 | Corrected MLX INT8 | 0.999763 | 2.19% | 0.999802 | 2.02% |
+| 3 | 50 | FlashRT BF16 | 0.999850 | 1.93% | 0.999949 | 1.06% |
+| 3 | 50 | FlashRT INT8 | 0.997054 | 7.86% | 0.997680 | 6.93% |
+
+### Reproduce the matched sweep
+
+Use the base checkpoint, tokenizer and base calibration from
+[calibration setup](#calibration-setup). The official run used the
+INT8-enabled FlashRT build at `b774cc11bb866e1a593581ba889645b184c9f5e1`.
+
+```bash
+git switch --detach 3dbaf51
+uv sync --locked --python 3.12 --group dev --extra bench --extra torch
+uv pip install --python .venv/bin/python mlx==0.32.5
+mkdir -p .scratch/pr2-matched
+git clone --filter=blob:none https://github.com/flashrt-project/FlashRT.git .scratch/FlashRT
+git -C .scratch/FlashRT switch --detach b774cc11bb866e1a593581ba889645b184c9f5e1
+(cd .scratch/FlashRT && bash scripts/apple/build_native.sh .cache/apple-int8 --int8-experiment)
+export PYTHONPATH="$PWD/src:$PWD/.scratch/FlashRT"
+flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" \
+  env -u MLX_ENABLE_TF32 -u MTL_DEBUG_LAYER -u MTL_SHADER_VALIDATION \
+      -u MTL_CAPTURE_ENABLED -u PYTORCH_MPS_TRACE_SIGNPOSTS bash -c '
+    set -e
+    out=.scratch/pr2-matched
+    for shape in 2:10 2:50 3:50; do
+        cams=${shape%:*}
+        horizon=${shape#*:}
+        args=(--flashrt .scratch/FlashRT --cams "$cams" --horizon "$horizon"
+              --reference "$out/ref-$cams-$horizon.npz" --out "$out/timing.jsonl"
+              --mlx-calibration .scratch/base-calibration.safetensors --max-retries 48)
+        MLX_ENABLE_TF32=0 .venv/bin/python -u bench/compare_flashrt_smoothquant.py "${args[@]}" --mode reference
+        .venv/bin/python -u bench/compare_flashrt_smoothquant.py "${args[@]}"
+    done'
+```
+
 ## Reproduction
 
 Run these commands at the repository root in Bash. Install the lock utility with `brew install flock` on macOS. The [README](../README.md#run-it) creates the LIBERO assets and the CPU conversion environment. Set the cache root once per shell.
