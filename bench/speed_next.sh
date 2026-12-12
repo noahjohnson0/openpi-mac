@@ -37,7 +37,7 @@ run_accuracy() {
         read -r -a variant_flags <<< "${entry#*=}"
         flock "$lock" "$python" -u bench/policy_accuracy.py "${geometry[@]}" \
             --candidate-checkpoint "$weights" --reference "$ref" --out "$out/$study-$shape-accuracy.jsonl" \
-            "${score_flags[@]}" "${variant_flags[@]}"
+            "${score_flags[@]}" ${variant_flags[@]+"${variant_flags[@]}"}
     done
 }
 
@@ -101,11 +101,11 @@ case "$study" in
         done
         ;;
     candidate)
-        shift 2
-        if ! (( $# )); then
+        if (( $# < 3 )); then
             printf 'Pass the candidate inference flags after the output directory.\n' >&2
             exit 2
         fi
+        shift 2
         run_shape 2 10 libero "candidate=$*"
         run_gate int8_candidate "$@"
         ;;
