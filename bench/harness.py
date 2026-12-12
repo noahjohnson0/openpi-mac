@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import datetime as dt
 import getpass
+import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -31,8 +33,8 @@ RESULTS = Path(__file__).resolve().parent.parent / "results"
 def _sh(cmd: str) -> str:
     try:
         return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=20).stdout
-    except Exception as e:  # noqa: BLE001
-        return f"<error {e}>"
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 MAC = platform.system() == "Darwin"
@@ -72,45 +74,74 @@ def system_snapshot() -> dict:
         # CPU share of the busiest other processes, without names (names would publish what else runs on
         # the machine); the label decision below uses only the totals.
         "top_cpu_pct": [r["cpu"] for r in others[:10]],
-        "other_cpu_pct": round(other_cpu, 1),
+        "other_cpu_pct": round(other_cpu, 1) if rows else None,
         "gpu_util_pct": gpu_utilization(),
     }
     if MAC:
         pmset = _sh("pmset -g")
+        power_mode = re.search(r"^\s*(?:lowpowermode|powermode)\s+([012])\s*$", pmset, re.MULTILINE)
         snap.update({
             "memory_pressure": _sh("memory_pressure | tail -1").strip(),
             "thermal": _sh("pmset -g therm").strip(),
             "power": _sh("pmset -g batt | head -1").strip(),
-            "low_power_mode": bool(re.search(r"lowpowermode\s+1", pmset)),
+            "low_power_mode": power_mode.group(1) == "1" if power_mode else None,
         })
     else:
         # Linux/WSL: ps only sees this distro, so the GPU gate also covers Windows-side load.
         snap.update({
-            "power": "AC Power",
-            "low_power_mode": False,
+            "power": "unknown",
+            "low_power_mode": None,
             "gpu_state": _sh("nvidia-smi --query-gpu=temperature.gpu,clocks.sm,power.draw,pstate,memory.used "
                              "--format=csv,noheader").strip(),
         })
-    reasons = []
-    if other_cpu >= 10:
-        reasons.append(f"other processes use {other_cpu:.0f}% CPU")
-    if (snap["gpu_util_pct"] or 0) > 5:
-        reasons.append(f"GPU busy ({snap['gpu_util_pct']}%)")
-    if "AC Power" not in snap["power"]:
-        reasons.append("not on AC power")
-    if snap["low_power_mode"]:
-        reasons.append("Low Power Mode on")
-    snap["contended"] = bool(reasons)
-    snap["contention_reasons"] = reasons
+    snap.update(source_state())
+    snap["contention_reasons"] = pre_run_reasons(snap)
+    snap["contended"] = bool(snap["contention_reasons"])
     return snap
+
+
+def pre_run_reasons(snapshot):
+    reasons = []
+    cpu, gpu = snapshot.get("other_cpu_pct"), snapshot.get("gpu_util_pct")
+    if cpu is None or gpu is None or snapshot.get("low_power_mode") is None:
+        reasons.append("missing utilization or power measurements")
+    if cpu is not None and cpu >= 10:
+        reasons.append(f"other processes use {cpu:.0f}% CPU")
+    if gpu is not None and gpu > 5:
+        reasons.append(f"GPU busy ({gpu}%)")
+    if "AC Power" not in (snapshot.get("power") or ""):
+        reasons.append("not on AC power")
+    if snapshot.get("low_power_mode"):
+        reasons.append("Low Power Mode on")
+    return reasons
+
+
+def checkpoint_id(path: Path) -> dict:
+    file = path.expanduser()
+    if file.is_dir():
+        file = file / "model.safetensors"
+    with file.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {"file": "/".join(file.parts[-2:]), "sha256": digest}
+
+
+def source_state() -> dict:
+    root = RESULTS.parent
+
+    def git(*args):
+        try:
+            result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    status = git("status", "--porcelain", "--", ".", ":(exclude)results")
+    return {"git_commit": git("rev-parse", "--short", "HEAD"), "git_dirty": bool(status) if status is not None else None}
 
 
 def environment() -> dict:
     env = {
-        "git_commit": _sh(f"git -C {Path(__file__).resolve().parent} rev-parse --short HEAD").strip(),
-        # results/ is excluded: benchmark records are appended to tracked files there.
-        "git_dirty": bool(_sh(f"git -C {Path(__file__).resolve().parent.parent} status --porcelain -uno -- . "
-                              "':(exclude)results'").strip()),
+        **source_state(),
         "machine": _sh("sysctl -n machdep.cpu.brand_string").strip() if MAC
         else _sh("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip(),
         "gpu": None if MAC else _sh("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader").strip(),
@@ -121,18 +152,20 @@ def environment() -> dict:
         "mlx_env": {k: os.environ[k] for k in ("MLX_ENABLE_TF32", "MLX_METAL_GPU_ARCH", "MLX_SDPA_PAD_HEAD_DIM")
                     if k in os.environ},
     }
-    for mod in ("mlx", "torch", "transformers"):
+    if MAC:
+        displays = _sh("system_profiler SPDisplaysDataType -json")
         try:
-            m = __import__(mod)
-            env[mod] = getattr(m, "__version__", None) or __import__("importlib.metadata").metadata.version(mod)
-        except Exception:  # noqa: BLE001
+            cards = json.loads(displays)["SPDisplaysDataType"]
+            card = next(card for card in cards if card.get("sppci_cores"))
+            env["gpu"] = card.get("sppci_model") or card.get("_name")
+            env["gpu_cores"] = int(card["sppci_cores"])
+        except (KeyError, ValueError, StopIteration, TypeError):
+            env["gpu_cores"] = None
+    for package in ("mlx", "torch", "transformers", "coremltools", "numpy", "pillow", "sentencepiece"):
+        try:
+            env[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
             pass
-    try:
-        import importlib.metadata as md
-
-        env["mlx"] = md.version("mlx")
-    except Exception:  # noqa: BLE001
-        pass
     return env
 
 
@@ -169,15 +202,34 @@ def timing_stats(ts: list[float], warmup: int) -> dict:
 
 
 def _contended_after(after: dict | None) -> bool:
-    return bool(after) and after["other_cpu_pct"] >= 10
+    return not after or after.get("other_cpu_pct") is None or after["other_cpu_pct"] >= 10
 
 
 def record(name: str, result: dict, before: dict, after: dict | None = None, out: Path | None = None) -> dict:
+    env = environment()
+    reasons = pre_run_reasons(before)
+    if _contended_after(after):
+        reasons.append("post-run CPU measurement missing or busy")
+    if not re.fullmatch(r"[0-9a-f]{7,40}", env["git_commit"] or "") or env["git_dirty"] is not False:
+        reasons.append("unknown or dirty source revision")
+    if not all(env.get(k) for k in ("machine", "gpu", "mem_gb", "os", "python")) or (MAC and not env.get("gpu_cores")):
+        reasons.append("incomplete hardware or software identification")
+    if any(not snap or snap.get("git_commit") != env["git_commit"] or snap.get("git_dirty") is not False
+           for snap in (before, after)):
+        reasons.append("source revision unavailable or changed during measurement")
+    controls = ("checkpoint", "input_seed", "boundary", "cams", "prompt_tokens")
+    if result.get("kind") != "component profile":
+        controls += ("horizon", "steps", "dtype", "noise_seed")
+    if any(result.get(k) is None for k in controls):
+        reasons.append("missing workload, precision, seed or measurement boundary")
+    if result.get("warmup", 0) < 5 or result.get("iters", 0) < 30:
+        reasons.append("requires five warmups and thirty timed calls")
     rec = {
         "name": name,
-        "label": "contended" if (before["contended"] or _contended_after(after)) else "official",
+        "label": "contended" if reasons else "official",
+        "label_reasons": reasons,
         "result": result,
-        "env": environment(),
+        "env": env,
         "system_before": before,
         "system_after": after,
     }
@@ -187,7 +239,5 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
         f.write(redact(json.dumps(rec)) + "\n")
     print(json.dumps({"name": name, "label": rec["label"], **result}))
     if rec["label"] == "contended":
-        why = before["contention_reasons"] + ([f"after: other processes use {after['other_cpu_pct']:.0f}% CPU"]
-                                              if _contended_after(after) else [])
-        print("  contended:", "; ".join(why))
+        print("  contended:", "; ".join(reasons))
     return rec

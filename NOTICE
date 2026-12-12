@@ -8,7 +8,7 @@ licensed under the Apache License 2.0 (LICENSE):
   - src/openpi_mac/torch_model/ holds openpi's PyTorch pi0 model files (src/openpi/models_pytorch), vendored
     and changed for Apple Silicon; the changes are in this repository's history.
   - The MLX model (src/openpi_mac/mlx_pi/) is a new implementation written against openpi's JAX and PyTorch
-    models and checked against them numerically (tests/test_parity.py).
+    models. Layerwise numerical tests use PyTorch reference dumps (tests/test_parity.py).
 
 Model weights are not included. The pi0 / pi0.5 checkpoints are published by Physical Intelligence; they are
 built on Google's PaliGemma, whose use is subject to the Gemma terms (LICENSE_GEMMA.txt).

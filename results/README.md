@@ -1,0 +1,29 @@
+# Measurement provenance
+
+| Record | What it supports |
+|---|---|
+| [libero.jsonl](libero.jsonl) | Closed-loop success of the historical plain bf16 LIBERO policy, including per-task counts and suite Wilson intervals. The first row is a smoke test. |
+| [mlx_m5_max.jsonl](mlx_m5_max.jsonl) | All attempts from the final M5 Max Mac Studio plain/tuned latency experiments. Each shape and variant has three rows labelled official by the historical harness. |
+| [mlx_m5_max_experiments.jsonl](mlx_m5_max_experiments.jsonl) | Exploratory single-option sweeps and subsequent combinations, including unsuccessful options, the interrupted first sweep and rejected rounds. |
+| [bench.jsonl](bench.jsonl) | Two earlier contended plain measurements with identifiable code. They are excluded from latency estimates. |
+| [upstream_fixture.jsonl](upstream_fixture.jsonl) | Direct CPU action-error measurement on a deterministic small model versus the pinned upstream PyTorch implementation. |
+| [flashrt_bf16.jsonl](flashrt_bf16.jsonl) | Original two-camera BF16 Metal comparison at horizons 10 and 50. The benchmark code maps from `a64aa94` to standalone `0f84159`. |
+
+The latency experiments used the 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The historical run methods specify macOS 27.2, Python 3.12.13, MLX 0.32.4, NumPy 2.5.4, a fixed seed of zero and the converted bf16 base checkpoint. The historical harness recorded power and contention snapshots. Its original labels are preserved, including its treatment of unavailable power readings. The source checkout identifies the checkpoint by name. The historical runs did not calculate a weight digest. The new driver hashes the weights. Process identifiers and names were removed from all recovered snapshots. [Original method and workloads](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md) · [Current timing and accuracy commands](../docs/PERF.md#reproduction)
+
+Historical records now use reachable standalone revisions in `env.git_commit`. The `original_layout_commit` field preserves the corresponding revision from the former layout. Camera, horizon, precision, seeds, image size and timing boundary were recovered from the recorded flags, the benchmark source at that revision and its documented method. Valid text lengths were recomputed from the exact recorded task descriptions or fixed input and the public tokenizer. Attempt numbers follow original file order within a variant. Each final latency cell uses the median of the qualifying run medians.
+
+| Former layout | Standalone | Experiment |
+|---|---|---|
+| `66a4199` | `8d12006` | Final MLX policy A/B |
+| `aef5310` | `ecc3abf` | Individual inference options |
+| `e83c192` | `51979a4` | Selective projections, row padding and combined policies |
+| `8eb7ae5` | `985cbd9` | Interrupted initial experiment |
+| `d40bcbb` | `11eb1d3` | LIBERO suites |
+| `d169483` | `a265983` | Earlier plain timing |
+
+The rollout client used upstream’s LIBERO entry point through the macOS rendering wrapper. Its command roots are portable placeholders for the checkout, cache and interpreters. Per-task success counts are reconstructed from the recorded task rates and trials, then summed and checked against the suite total. Wilson intervals use `bench/libero_eval.py:wilson95`. Latencies taken during concurrent simulation carry a different load and timing boundary from the idle policy benchmark. [Client dependency pins and rendering setup](../scripts/libero_env.sh)
+
+## Excluded historical data
+
+The former MPS sweep lacks a source revision and one action file was overwritten by a different camera configuration. The CUDA runs lack a source revision. Several older MLX and fidelity runs used a dirty tree or cite an unresolvable revision. A separate bf16 fidelity summary has a sample count and metrics but lacks the executing commit and run telemetry. Those data are retained in Git history at `1a9f936:results/` and excluded from the active evidence set. The surviving historical action arrays there are lossless NumPy conversions. The earlier clean revision corresponding to former `90a67c8` is `711b63b`; that mapping cannot reconstruct the uncommitted changes.

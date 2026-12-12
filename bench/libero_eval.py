@@ -18,17 +18,23 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import json
+import math
 import os
 from pathlib import Path
 import re
-import socket
+import shlex
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
+from openpi_mac.config import DATA_HOME, TOKENIZER_PATH
+from openpi_mac.serving.policy import find_norm_stats
+from openpi_mac.tokenizer import PaligemmaTokenizer
+from openpi_mac.inference_options import add_mlx_args, inference_arguments
 
 MAC = Path(__file__).resolve().parents[1]  # this repository
 OPENPI = MAC / "third_party/openpi"  # upstream openpi, pinned as a git submodule
@@ -37,29 +43,48 @@ WRAPPER = MAC / "scripts/libero_main_mac.py"
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 
 
-def _wait_port(port: int, proc: subprocess.Popen, timeout: float = 600) -> None:
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited with {proc.returncode}")
-        with socket.socket() as s:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
+def _wait_server(port: int, proc: subprocess.Popen, logfile: Path, timeout: float = 600) -> None:
+    deadline = time.monotonic() + timeout
+    with logfile.open() as reader:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited with {proc.returncode}; see {logfile}")
+            if any(f"serving on 127.0.0.1:{port}" in line for line in reader):
                 return
-        time.sleep(1)
+            time.sleep(1)
     raise TimeoutError(f"server on {port} not up after {timeout}s")
 
 
 def parse_client_log(text: str) -> dict:
     tasks, cur = [], None
+    completed = successes = previous_completed = previous_successes = 0
     for line in text.splitlines():
         if m := re.search(r"Task: (.+)$", line):
             cur = m.group(1).strip()
+        elif m := re.search(r"# episodes completed so far: (\d+)", line):
+            completed = int(m.group(1))
+        elif m := re.search(r"# successes: (\d+)", line):
+            successes = int(m.group(1))
         elif (m := re.search(r"Current task success rate: ([\d.]+)", line)) and cur:
-            tasks.append({"task": cur, "success_rate": float(m.group(1))})
+            tasks.append({"task": cur, "success_rate": float(m.group(1)),
+                          "episodes": completed - previous_completed, "successes": successes - previous_successes})
+            previous_completed, previous_successes = completed, successes
     total = re.findall(r"Total success rate: ([\d.]+)", text)
     episodes = re.findall(r"Total episodes: (\d+)", text)
     return {"success_rate": float(total[-1]) if total else None,
             "episodes": int(episodes[-1]) if episodes else None, "tasks": tasks}
+
+
+def wilson95(successes: int, episodes: int) -> list[float]:
+    """Two-sided Wilson score interval for the episode success fraction."""
+    if episodes < 1 or not 0 <= successes <= episodes:
+        raise ValueError("invalid success counts")
+    z = statistics.NormalDist().inv_cdf(0.975)
+    p = successes / episodes
+    den = 1 + z**2 / episodes
+    center = (p + z**2 / (2 * episodes)) / den
+    half = z * math.sqrt(p * (1 - p) / episodes + z**2 / (4 * episodes**2)) / den
+    return [max(0., center - half), min(1., center + half)]
 
 
 def parse_server_log(text: str) -> dict:
@@ -74,46 +99,63 @@ def run_suite(suite: str, port: int, args, out_dir: Path) -> dict:
     log_dir = out_dir / suite
     log_dir.mkdir(parents=True, exist_ok=True)
     server_cmd = [sys.executable, "-m", "openpi_mac.serving.server", "--config", args.config,
-                  "--checkpoint", args.checkpoint, "--steps", str(args.steps), "--port", str(port),
+                  "--checkpoint", args.checkpoint, *inference_arguments(args), "--port", str(port),
                   "--host", "127.0.0.1", "--seed", str(args.seed), "--log-timing"]
     if args.norm_stats:
         server_cmd += ["--norm-stats", args.norm_stats]
-    if args.quant:
-        server_cmd += ["--quant", args.quant]
     client_cmd = [str(CLIENT_PY), str(WRAPPER), "--args.host", "127.0.0.1", "--args.port", str(port),
                   "--args.task-suite-name", suite, "--args.num-trials-per-task", str(args.trials),
                   "--args.video-out-path", str(log_dir / "videos")]
     env = dict(os.environ)
-    if args.max_tasks:
-        env["LIBERO_MAX_TASKS"] = str(args.max_tasks)
+    env.pop("LIBERO_MAX_TASKS", None)
+    env["LIBERO_TASK_IDS"] = ",".join(map(str, args.task_ids))
     t0 = time.time()
     with open(log_dir / "server.log", "w") as slog:
         server = subprocess.Popen(server_cmd, stdout=slog, stderr=subprocess.STDOUT, cwd=MAC)
         try:
-            _wait_port(port, server)
+            _wait_server(port, server, log_dir / "server.log")
             with open(log_dir / "client.log", "w") as clog:
                 rc = subprocess.run(client_cmd, stdout=clog, stderr=subprocess.STDOUT, cwd=OPENPI, env=env).returncode
         finally:
             server.terminate()
-            server.wait(30)
-    res = parse_client_log((log_dir / "client.log").read_text())
+            try:
+                server.wait(30)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+    log_text = (log_dir / "client.log").read_text()
+    res = parse_client_log(log_text)
+    if (rc or "Caught exception:" in log_text or res["episodes"] != len(args.task_ids) * args.trials
+            or len(res["tasks"]) != len(args.task_ids) or res["success_rate"] is None):
+        raise RuntimeError(f"incomplete {suite} evaluation (exit={rc}, episodes={res['episodes']}); see {log_dir}")
+    successes = re.findall(r"# successes: (\d+)", log_text)
+    if not successes or int(successes[-1]) != round(res["success_rate"] * res["episodes"]):
+        raise ValueError(f"inconsistent success counts in {log_dir}")
+    res["successes"] = int(successes[-1])
+    res["wilson95"] = wilson95(res["successes"], res["episodes"])
+    tokenizer = PaligemmaTokenizer(200)
+    for task_id, task in zip(args.task_ids, res["tasks"], strict=True):
+        if task["episodes"] != args.trials or not math.isclose(task["success_rate"], task["successes"] / args.trials):
+            raise ValueError(f"inconsistent task counts for {suite}/{task_id}")
+        task["task_id"] = task_id
+        task["prompt_tokens"] = int(tokenizer.tokenize(task["task"])[1].sum())
     res.update({"suite": suite, "client_rc": rc, "wall_s": round(time.time() - t0, 1),
                 "latency": parse_server_log((log_dir / "server.log").read_text()),
-                "server_cmd": " ".join(server_cmd), "client_cmd": " ".join(client_cmd), "logs": str(log_dir)})
+                "server_cmd": shlex.join(server_cmd), "client_cmd": shlex.join(client_cmd), "logs": str(log_dir)})
     print(json.dumps({k: res[k] for k in ("suite", "success_rate", "episodes", "wall_s", "client_rc")}), flush=True)
     return res
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", default="pi05_libero")
+    ap.add_argument("--config", choices=["pi05_libero"], default="pi05_libero")
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--norm-stats", default=None)
-    ap.add_argument("--suites", nargs="+", default=list(SUITES))
+    ap.add_argument("--suites", nargs="+", choices=SUITES, default=list(SUITES))
     ap.add_argument("--trials", type=int, default=50)
     ap.add_argument("--max-tasks", type=int, default=0, help="first N tasks per suite only (smoke test)")
-    ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--quant", default=None)
+    ap.add_argument("--task-ids", nargs="+", type=int)
+    add_mlx_args(ap)
     ap.add_argument("--seed", type=int, default=0, help="server noise seed")
     ap.add_argument("--parallel", type=int, default=1, help="suites run at once, one server each")
     ap.add_argument("--port", type=int, default=8100)
@@ -121,7 +163,21 @@ def main() -> None:
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
-    out_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
+    if args.trials < 1 or args.parallel < 1 or not 0 <= args.max_tasks <= 10:
+        ap.error("invalid trial, parallel or task count")
+    if args.max_tasks and args.task_ids:
+        ap.error("choose --task-ids or --max-tasks")
+    args.task_ids = args.task_ids or list(range(args.max_tasks or 10))
+    if len(set(args.task_ids)) != len(args.task_ids) or any(i not in range(10) for i in args.task_ids):
+        ap.error("task IDs must be distinct and in [0, 9]")
+    if len(set(args.suites)) != len(args.suites):
+        ap.error("duplicate suite")
+    root = Path(args.out).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=root))
+    norm = find_norm_stats(Path(args.norm_stats or args.checkpoint).expanduser(), "physical-intelligence/libero")
+    assets = {"checkpoint": harness.checkpoint_id(Path(args.checkpoint)), "norm_stats": harness.checkpoint_id(norm),
+              "tokenizer": harness.checkpoint_id(TOKENIZER_PATH)}
     before = harness.system_snapshot()
     env = harness.environment()  # before the run: the commit the servers actually load
     with cf.ThreadPoolExecutor(args.parallel) as ex:
@@ -132,10 +188,17 @@ def main() -> None:
         for r in results:
             rec = {"name": f"libero_{r['suite']}" + (f"_{args.tag}" if args.tag else ""), "result": r,
                    "protocol": {"trials_per_task": args.trials, "max_tasks": args.max_tasks or None,
-                                "num_steps": args.steps, "quant": args.quant, "parallel": args.parallel,
+                                "cams": 2, "image_shape": [224, 224, 3], "horizon": 10, "dtype": args.dtype,
+                                "boundary": "closed-loop simulator episodes", **assets,
+                                "num_steps": args.steps, "quant": args.quant, "inference_argv": inference_arguments(args),
+                                "task_ids": args.task_ids, "parallel": args.parallel,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
                    "env": env, "system_before": before}
-            f.write(harness.redact(json.dumps(rec)) + "\n")
+            line = json.dumps(rec)
+            for root, variable in ((sys.executable, "$PYTHON"), (CLIENT_PY, "$LIBERO_PY"),
+                                   (DATA_HOME, "$OPENPI_MAC_HOME"), (MAC, "$REPO")):
+                line = line.replace(str(root), variable)
+            f.write(harness.redact(line) + "\n")
     rates = [r["success_rate"] for r in results if r["success_rate"] is not None]
     if rates:
         print(f"mean success over {len(rates)} suites: {100 * statistics.fmean(rates):.2f}%")

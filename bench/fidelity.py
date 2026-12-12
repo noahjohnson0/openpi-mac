@@ -7,13 +7,14 @@ synthetic `fixed_inputs(seed)` observations, each with its own fixed noise.
   python bench/fidelity.py dump --name baseline           # bf16, 10 steps, unfused, bucket 32 (once)
   python bench/fidelity.py check --name fuse-expert --fuse expert [--steps 5 ...]
 
-`check` dumps the config's actions and prints MSE / max-abs / cosine vs the baseline and vs torch, appending a
-record to results/fidelity.jsonl. Baseline-vs-torch is the bf16 noise floor for the exact tier.
+`check` computes the candidate actions in memory and prints MSE / max-abs / cosine vs the baseline and vs torch, appending a
+diagnostic record beside the cached references. Baseline-vs-torch is the bf16 noise floor for the exact tier.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import io
 import json
 from pathlib import Path
@@ -31,8 +32,12 @@ from openpi_mac.sample import CAMERAS  # noqa: E402
 from openpi_mac.sample import PROMPT  # noqa: E402
 from openpi_mac.sample import fixed_inputs  # noqa: E402
 
-DATA = Path("~/.cache/openpi-mac/data/libero").expanduser()
-OUT = Path("~/.cache/openpi-mac/fidelity").expanduser()
+from openpi_mac.config import DATA_HOME
+from openpi_mac.serving.norm import load_norm_stats, normalize
+
+DATA = DATA_HOME / "data/libero"
+# Older reference sets used clipped states and cannot be compared with these inputs.
+OUT = DATA_HOME / "fidelity" / "unclipped-state"
 N_EPISODES, N_TIMES, N_SYNTH = 5, 4, 4
 
 
@@ -50,8 +55,7 @@ def samples() -> list[tuple[dict, str, np.ndarray, np.ndarray]]:
     for line in (DATA / "meta" / "tasks.jsonl").read_text().splitlines():
         t = json.loads(line)
         tasks[t["task_index"]] = t["task"]
-    stats = json.loads((DATA / "norm_stats.json").read_text())["norm_stats"]["state"]
-    q01, q99 = np.array(stats["q01"], np.float32), np.array(stats["q99"], np.float32)
+    stats = load_norm_stats(DATA)["state"]
     files = sorted(DATA.glob("data/chunk-*/episode_*.parquet"))
     picks = [files[round(i * (len(files) - 1) / (N_EPISODES - 1))] for i in range(N_EPISODES)]
     rng = np.random.default_rng(1234)
@@ -63,7 +67,7 @@ def samples() -> list[tuple[dict, str, np.ndarray, np.ndarray]]:
             base, wrist = resize_with_pad(_decode(row["image"])), resize_with_pad(_decode(row["wrist_image"]))
             images = {CAMERAS[0]: base, CAMERAS[1]: wrist, CAMERAS[2]: np.ascontiguousarray(base[:, ::-1])}
             # openpi quantile normalization to [-1, 1]
-            state = ((np.array(row["state"], np.float32) - q01) / (q99 - q01 + 1e-6) * 2 - 1).clip(-1, 1)
+            state = normalize(np.asarray(row["state"]), stats, True)
             noise = rng.standard_normal((1, 50, 32)).astype(np.float32)
             out.append((images, tasks[row["task_index"]], state, noise))
     for seed in range(N_SYNTH):
@@ -73,8 +77,8 @@ def samples() -> list[tuple[dict, str, np.ndarray, np.ndarray]]:
 
 
 def run_mlx(args) -> np.ndarray:
-    pol = build_policy(args)
-    return np.stack([pol(im, pr, st, nz) for im, pr, st, nz in samples()])
+    with closing(build_policy(args)) as pol:
+        return np.stack([pol(im, pr, st, nz) for im, pr, st, nz in samples()])
 
 
 def run_torch() -> np.ndarray:
@@ -113,6 +117,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["dump-torch", "dump", "check"])
     ap.add_argument("--name", default="baseline")
+    ap.add_argument("--out", type=Path, help="diagnostic JSONL destination (default: beside the reference arrays)")
     add_mlx_args(ap)
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -120,17 +125,18 @@ def main():
         np.save(OUT / "torch_fp32.npy", run_torch())
         return
     acts = run_mlx(args)
-    np.save(OUT / f"{args.name}.npy", acts)
     if args.mode == "dump":
+        np.save(OUT / f"{args.name}.npy", acts)
         return
-    rec = {"name": args.name, "config": {k: v for k, v in vars(args).items() if k not in ("mode", "name")}}
+    rec = {"name": args.name, "config": {k: v for k, v in vars(args).items() if k not in ("mode", "name", "out")}}
     for ref in ("baseline", "torch_fp32"):
         f = OUT / f"{ref}.npy"
-        if f.exists():
-            rec[f"vs_{ref}"] = metrics(acts, np.load(f))
-    rec["env"] = {"git_commit": harness.environment()["git_commit"]}
-    with open(harness.RESULTS / "fidelity.jsonl", "a") as fh:
-        fh.write(json.dumps(rec) + "\n")
+        rec[f"vs_{ref}"] = metrics(acts, np.load(f))
+    rec["env"] = harness.environment()
+    target = args.out or OUT / "fidelity.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a") as fh:
+        fh.write(harness.redact(json.dumps(rec, default=str)) + "\n")
     print(json.dumps({k: v for k, v in rec.items() if k.startswith("vs_")}, indent=1))
 
 

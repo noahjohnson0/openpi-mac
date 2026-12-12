@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 import statistics
 import time
@@ -29,20 +30,33 @@ def main():
     ap.add_argument("--out", type=Path, default=Path(".scratch/ane-ab.jsonl"))
     args = ap.parse_args()
 
+    with ExitStack() as resources:
+        benchmark(args, resources)
+
+
+def benchmark(args, resources):
     model = load_pretrained(MLX_CKPT)
+
+    def make_policy(cfg=None):
+        result = Policy(model, cfg=cfg)
+        resources.callback(result.close)
+        return result
+
     images, state, noise = fixed_inputs(cams=args.cams)
-    policies = {"gpu": Policy(model)}
+    policies = {"gpu": make_policy()}
     for n_ane in range(1, args.cams if args.ane_gemma is None else 2):
-        policies[f"ane{n_ane}"] = Policy(model, cfg=PolicyConfig(ane_model=args.ane_model, ane_cameras=n_ane))
+        policies[f"ane{n_ane}"] = make_policy(PolicyConfig(ane_model=args.ane_model, ane_cameras=n_ane))
     if args.ane_gemma is not None:
         for tag, package in (("gemma-ane", None), ("ane1-gemma-ane", args.ane_model)):
-            policies[tag] = Policy(model, cfg=PolicyConfig(
+            policies[tag] = make_policy(PolicyConfig(
                 ane_model=package, ane_cameras=1 if package else None, ane_gemma=args.ane_gemma,
             ))
         pixels, tokens, *_ = policies["gpu"].prepare(images, PROMPT, state)
         total = len(pixels) * model.cfg.vision.num_patches + tokens.shape[1]
         if total != policies["gemma-ane"]._gemma.tokens:
-            ap.error(f"this benchmark needs a Gemma ANE export for {total} prefix tokens")
+            raise ValueError(f"this benchmark needs a Gemma ANE export for {total} prefix tokens")
+    checkpoint = harness.checkpoint_id(MLX_CKPT)
+    text_tokens = int(policies["gpu"].tok.tokenize(PROMPT, state)[1].sum())
     variants = list(policies.items())
     warmup, iters = 5, 30
     n = len(policies)
@@ -69,6 +83,7 @@ def main():
                     times[i].append(elapsed)
                     splits[i].append(policy.last_timing)
         after = harness.system_snapshot()
+        all_official = True
         for i, samples in enumerate(times):
             res = harness.timing_stats(samples, warmup)
             res["chunks_per_s"] = round(1000 / res["mean_ms"], 3)
@@ -76,10 +91,14 @@ def main():
                 res[f"{key}_median_ms"] = round(statistics.median(x[f"{key}_ms"] for x in splits[i]), 2)
             suffix, policy = variants[i]
             res.update({"round": attempt + 1, "dtype": "bfloat16", "cams": args.cams, "steps": 10,
-                        "ane_cameras": policy.cfg.ane_cameras, "ane_gemma": str(policy.cfg.ane_gemma or ""),
+                        "checkpoint": checkpoint, "input_seed": 0, "noise_seed": 0, "prompt_tokens": text_tokens,
+                        "image_shape": [224, 224, 3], "boundary": "CPU uint8 RGB and text to raw CPU actions",
+                        "horizon": model.cfg.action_horizon, "siglip_gelu_fp32": policy.cfg.siglip_gelu_fp32,
+                        "ane_model": str(policy.cfg.ane_model or ""), "ane_cameras": policy.cfg.ane_cameras, "ane_gemma": str(policy.cfg.ane_gemma or ""),
                         "interleave": "iteration", "token_bucket": 32})
             rec = harness.record(f"mlx_pi05_bfloat16_s10_c{args.cams}_{suffix}", res, before, after, out=args.out)
-        official += rec["label"] == "official"
+            all_official &= rec["label"] == "official"
+        official += all_official
         if official == args.rounds:
             return
     raise SystemExit(f"{official}/{args.rounds} official rounds")
