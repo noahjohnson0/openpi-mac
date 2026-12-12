@@ -20,6 +20,12 @@ The video uses openpi’s LIBERO entry point through the macOS offscreen rendere
 
 **The merged Gemma INT8 serving path completed 473 of 500 LIBERO-10 episodes (94.6%, 95% Wilson interval 92.26–96.26%).** The earlier INT8 run completed 460 of 500 (92.0%, 95% Wilson interval 89.29–94.07%). At the same two-camera, horizon-10 shape on synthetic `pi05_base` inputs, the median was **66.92 ms end to end** across three official runs on the same Mac Studio, compared with **79.80 ms** for tuned MLX bf16 in the interleaved sweep. The fixed input had **1.96% relative RMS action error** against fp32. On 33 reserved observations using the `pi05_libero` checkpoint, aggregate error was **0.51%**. [Rollout record](results/libero_int8.jsonl) · [Timing records](results/mlx_int8_corrected.jsonl) · [Action-error records](results/mlx_int8_accuracy.jsonl)
 
+**Opt-in fast preset.** On the M5 Max Mac Studio, median end-to-end latency fell from **66.80 to 41.32 ms (−38.1%)** in a matched sweep on two-camera, horizon-10 `pi05_libero` inputs. The preset uses one flow step, 75% image token retention and an oMLX affine8 expert. [Matched timing records](results/speed_next_final_timing.jsonl)
+
+The preset completed **464/500 LIBERO-10 episodes**. Its 95% Wilson interval of **90.19–94.75%** overlaps the tuned INT8 control's **92.26–96.26%** interval (473/500). [Fast rollout](results/speed_next_rollouts.jsonl) · [Control rollout](results/libero_int8.jsonl)
+
+The preset changes the numerical behavior of the policy. Its **mean relative RMS action error was 80.59% against 10-step FP32** across the 16 synthetic fixtures. Enable it with `--fast` after setting up calibration and the oMLX kernel. [Action-error records](results/speed_next_final_accuracy.jsonl) · [Fast preset setup](docs/PERF.md#opt-in-fast-preset)
+
 The full study covers the calibrated INT8 serving options, both timing boundaries, same-machine FlashRT results and the historical MLX bf16 experiments. [INT8 investigation](docs/PERF.md#int8-fidelity-investigation) · [Performance study](docs/PERF.md) · [Measurement index](results/README.md)
 
 The MLX server supports inference-time Real-Time Chunking and a towel-folding schema for compatible checkpoints and adapters. The LIBERO client offers fixed-delay, measured-delay and paper-aligned schedules. [RTC protocol, raw records, and serving examples](docs/REALTIME.md)

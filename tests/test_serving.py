@@ -442,8 +442,44 @@ def test_mlx_flags_round_trip():
     assert not chosen.siglip_gelu_fp32 and parser.parse_args([]).siglip_gelu_fp32
 
     int8 = parser.parse_args("--tuned --expert-attention split-kv --prefill-quant metal-int8 "
-                             "--prefill-calibration calibration.safetensors --smooth-alpha 0.6".split())
+                             "--prefill-calibration calibration.safetensors --smooth-alpha 0.6 --hadamard-down "
+                             "--expert-linear hadamard-int8 --image-keep-ratio 0.75".split())
     assert parser.parse_args(inference_arguments(int8)) == int8
+
+
+def test_fast_preset_resolves_to_measured_options():
+    import argparse
+    from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    calibration = "--prefill-calibration calibration.safetensors"
+    measured = "--tuned --expert-attention split-kv --prefill-quant metal-int8 " \
+               "--steps 1 --image-keep-ratio 0.75 --expert-linear omlx-affine8"
+    fast = parse_mlx_args(parser, f"--fast {calibration}".split())
+    explicit = parse_mlx_args(parser, f"{measured} {calibration}".split())
+    assert inference_arguments(fast) == inference_arguments(explicit)
+    assert parse_mlx_args(parser, f"--fast {measured} {calibration}".split()) == fast
+    assert parse_mlx_args(parser, inference_arguments(fast)) == explicit
+    assert parse_mlx_args(parser, []) == parser.parse_args([])
+    assert parse_mlx_args(parser, []).steps == 10
+
+
+@pytest.mark.parametrize(("flags", "error"), [
+    ("", "--fast requires --prefill-calibration"),
+    ("--prefill-calibration calib.safetensors --steps 2", "--fast conflicts with --steps"),
+    ("--steps=10 --prefill-calibration calib.safetensors", "--fast conflicts with --steps"),
+    ("--prefill-calibration calib.safetensors --image-keep-ratio 1.0", "--fast conflicts with --image-keep-ratio"),
+])
+def test_fast_preset_rejects_invalid_options(flags, error, capsys):
+    import argparse
+    from openpi_mac.inference_options import add_mlx_args, parse_mlx_args
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    with pytest.raises(SystemExit):
+        parse_mlx_args(parser, ["--fast", *flags.split()])
+    assert error in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("boundary", ["end-to-end", "prepared"])
@@ -540,6 +576,34 @@ def test_server_health_during_inference_and_per_result_timing():
     asyncio.run(asyncio.wait_for(run(), 12))
     assert len(thread_ids) == 2 and thread_ids[0] == thread_ids[1]
 
+
+@pytest.mark.parametrize("bucket", [0, 8])
+def test_pruned_prefix_matches_masked_reference(bucket):
+    from openpi_mac.sample import fixed_inputs
+
+    mx.random.seed(11)
+    model = Pi0(dummy_config(dtype="float32"))
+    cfg = PolicyConfig(num_steps=1, token_bucket=bucket, discrete_state_input=False)
+    plain = Policy(model, _Tok(), cfg)
+    pruned = Policy(model, _Tok(), dataclasses.replace(cfg, image_keep_ratio=0.5))
+    images, state, noise = fixed_inputs(cams=2, action_horizon=model.cfg.action_horizon)
+    pix, tokens, mask, length, st = plain.prepare(images, "test", state)
+    full = model.cfg.vision.num_patches
+    keep = pruned.image_tokens_per_camera
+
+    _, selected = model.vision(pix, keep_tokens=keep)
+    text_count = tokens.shape[-1]
+    indices = np.concatenate([(np.array(selected) + np.arange(2)[:, None] * full).ravel(),
+                              np.arange(2 * full, 2 * full + text_count)])
+    full_mask = np.zeros((1, 2 * full + text_count), dtype=bool)
+    full_mask[:, indices] = True
+    if mask is not None:
+        full_mask &= np.array(mask)
+
+    kv = plain._prefill(pix, tokens, mx.array(full_mask))
+    expected = plain._denoise(kv, mx.array(full_mask), length, st, mx.array(noise))
+    actual = pruned(images, "test", state, noise)
+    np.testing.assert_allclose(actual, np.array(expected[0]), rtol=1e-4, atol=2e-6)
 
 
 def test_towel_rtc_rebases_absolute_targets_to_new_state(monkeypatch):

@@ -863,7 +863,7 @@ PR #253 adds bounded prompt-length replay using mutable extents and compact KV a
 RoPE positions. Reusing the recorded plan across lengths is relevant for serving
 inputs with variable prompts. The same PR reported 104.503 ms prepared p50 with its
 exact-length INT8 SmoothQuant configuration on M5 Pro, alongside 141.535 ms for BF16
-at the same shape. The Studio comparison below uses the merged BF16 build at
+at the same shape. The Mac Studio comparison below uses the merged BF16 build at
 `b774cc11` and exact-length replay with `dynamic_prompt=False`. [FlashRT PR #253](https://github.com/flashrt-project/FlashRT/pull/253)
 
 Both Studio backends load the same cached `pi05_base/model.safetensors`, process the same
@@ -1160,6 +1160,338 @@ flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" \
         MLX_ENABLE_TF32=0 .venv/bin/python -u bench/compare_flashrt_smoothquant.py "${args[@]}" --mode reference
         .venv/bin/python -u bench/compare_flashrt_smoothquant.py "${args[@]}"
     done'
+```
+
+## Flow steps and inference kernel experiments
+
+The flow-step pilot used the `pi05_libero` fine-tune and its grouped INT8
+calibration on the M5 Max Mac Studio with MLX and mlx-metal 0.32.5.
+The two-camera, horizon-10 fixture uses the fixed seed-zero observation, and
+the 16-input action-error check compares the raw 32-channel chunks with
+10-step FP32. The timing rows summarize three official medians with five
+warmups and 30 timed calls each at `a681db8`. The error pilot used TF32 off for
+both policies. The timing sweep used the default precision environment.
+See the closed-loop qualification table for the completed gates.
+[Timing attempts](../results/flow_steps_timing.jsonl) · [Action errors](../results/flow_steps_accuracy.jsonl)
+
+| Flow steps | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS vs FP32 | Mean relative RMS, 16 inputs |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 67.07 (66.92–67.07) | 67.12 | 44.64 | 22.01 | 1.76% | 2.08% |
+| 5 | 56.05 (56.05–56.07) | 56.13 | 44.57 | 11.10 | 4.56% | 6.87% |
+| 2 | 49.56 (49.55–49.57) | 49.61 | 44.55 | 4.63 | 19.21% | 33.50% |
+| 1 | 47.35 (47.33–47.38) | 47.42 | 44.53 | 2.46 | 94.54% | 80.15% |
+
+A one-trial setup check completed. A full control was interrupted during the
+PR review. The replay starts each schedule from the first task with client
+seed 7 and server seed 0. A shorter schedule qualifies for LIBERO-10 only if
+its 95% Wilson interval overlaps the 10-step control's interval.
+[Setup check](../results/flow_steps_smoke.jsonl)
+
+Reproduce the pilot on `a681db8` with the same MLX release. The comparison
+keeps the model, calibration, input seed and inference options fixed.
+
+```bash
+git switch --detach a681db8
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+lock="$cache/gpu.lock"
+mkdir -p .scratch/next-steps
+tuned=(--tuned --expert-attention split-kv --prefill-quant metal-int8 \
+       --prefill-calibration .scratch/libero-calibration.safetensors)
+printf -v common '%q ' --checkpoint "$cache/pi05_libero_mlx_bf16" --cams 2 --horizon 10 \
+    --no-discrete-state-input --seed 0 "${tuned[@]}"
+flock "$lock" env -u MLX_ENABLE_TF32 .venv/bin/python -u bench/ab.py --lock-held \
+    --official --max-retries 64 --rounds 3 --no-fidelity --idle-before 4 \
+    --out .scratch/next-steps/timing.jsonl "steps10=$common --steps 10" \
+    "steps5=$common --steps 5" "steps2=$common --steps 2" "steps1=$common --steps 1"
+for steps in 10 5 2 1; do
+    flock "$lock" env MLX_ENABLE_TF32=0 .venv/bin/python -u bench/policy_accuracy.py \
+        --checkpoint "$cache/pi05_libero" --cams 2 --horizon 10 --no-discrete-state-input \
+        --steps "$steps" --reference-steps 10 --seeds 16 "${tuned[@]}" \
+        --out .scratch/next-steps/accuracy.jsonl
+done
+```
+
+### Individual levers
+
+- Post-SigLIP pruning ranks image tokens per view using the last layer's
+  mean-query attention distribution. It retains the original positions for
+  those tokens, all text positions and the expert's position offset. The
+  sweep compares 75%, 50%, and 25% retention with the full prefix.
+  [JPT-Pruner](https://arxiv.org/abs/2612.05108)
+- Hadamard projections apply the same normalized block transform to weights
+  and activations after any SmoothQuant scaling. The down-projection sweep
+  keeps grouped W8A8 fixed at horizon 10 and tests the rotated W8A8 down
+  projections against BF16 down at horizon 50. The expert experiment
+  replaces its attention and MLP projections, leaving adaRMS and action
+  heads at the original precision. [FoldQuantVLA](https://arxiv.org/abs/2609.24433)
+- MLX 0.32.5 exposes activation quantization through
+  `Linear.to_quantized(quantize_input=True)` for MXFP8 and NVFP4. The
+  expert sweep compares MXFP8 weights with and without MXFP8 activations.
+  The BF16 alternatives are split-K TensorOps and grouping horizon-50
+  queries into 2–15 rows for MLX's `gemv_wide` dispatch. The optional
+  oMLX variant uses its 8-bit affine-weight kernel for 9–48 rows.
+  [MLX v0.32.5](https://github.com/ml-explore/mlx/releases/tag/v0.32.5) · [MLX Metal GEMM dispatch](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/matmul.cpp) · [oMLX skinny QMM](https://github.com/jundot/omlx/blob/954f00a449c81aef5a8e2d01d867cace93af6324/omlx/custom_kernels/nax_skinny_qmm.py)
+
+### Measured lever comparisons
+
+The Mac Studio ran MLX and mlx-metal 0.32.5 at `f6f1ae8`. Each comparison has three
+interleaved official runs per configuration, five warmups and 30 timed calls.
+The tables report the median of those runs and the range of their medians.
+The raw files retain the 51 official and 15 contended runs. Seed zero is the
+timing fixture. Action errors compare with the saved 10-step FP32 reference.
+The 2/10 cases use `pi05_libero`. The 3/50 cases use `pi05_base` and their own controls.
+
+**Image tokens.** At 75% retention, median prefill fell from 44.66 to 39.39 ms.
+This configuration is the pruning candidate for the closed-loop gate. The
+50% and 25% configurations produced relative RMS errors above 57% on a
+fixture in the 16-input set.
+[Pruning timing](../results/pruning_timing.jsonl) · [Pruning action errors](../results/pruning_accuracy.jsonl)
+
+| Cameras/horizon | Variant | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS | Mean over 16 | Worst of 16 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2/10 | INT8 control | 66.91 (66.82–66.92) | 66.95 | 44.66 | 21.84 | 1.80% | 2.10% | 3.71% |
+| 2/10 | Keep 75% | 61.33 (61.20–61.46) | 61.39 | 39.39 | 21.49 | 7.06% | 2.94% | 7.06% |
+| 2/10 | Keep 50% | 52.86 (52.79–53.01) | 52.98 | 31.26 | 21.16 | 10.72% | 8.79% | 57.86% |
+| 2/10 | Keep 25% | 47.89 (47.84–48.03) | 48.12 | 26.65 | 20.82 | 19.09% | 11.73% | 58.86% |
+
+**Hadamard down projections.** The horizon-10 comparison adds rotation to
+the existing grouped INT8 down projections. Mean fixture error fell from
+2.10% to 1.38% and median latency rose by 1.25 ms. At horizon 50, switched
+down projections produced overlapping run ranges around 94 ms and higher
+mean fixture error.
+[Hadamard timing](../results/hadamard_down_timing.jsonl) · [Hadamard action errors](../results/hadamard_down_accuracy.jsonl)
+
+| Cameras/horizon | Variant | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS | Mean over 16 | Worst of 16 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2/10 | INT8 control | 66.88 (66.88–66.93) | 66.97 | 44.66 | 21.82 | 1.80% | 2.10% | 3.71% |
+| 2/10 | Hadamard down | 68.13 (68.09–68.22) | 68.19 | 45.90 | 21.81 | 2.81% | 1.38% | 2.81% |
+| 3/50 | INT8 control | 94.10 (94.07–94.13) | 94.21 | 67.12 | 26.50 | 2.02% | 5.26% | 10.82% |
+| 3/50 | Hadamard down | 94.09 (94.08–94.14) | 94.24 | 67.23 | 26.40 | 2.20% | 5.61% | 15.44% |
+
+**Expert kernels.** At horizon 10, the oMLX affine8 kernel reduced median
+denoise from 21.78 to 16.80 ms with a 2.11% mean fixture error. It is the
+expert candidate for the closed-loop gate. MXFP8 weights also reduced median
+latency. Adding MXFP8 activation quantization put the median back near the
+control. Hadamard W8A8 and split-K TensorOps increased horizon-10 latency.
+Wide GEMV and split-K TensorOps increased horizon-50 latency.
+[Expert timing](../results/expert_kernels_timing.jsonl) · [Expert action errors](../results/expert_kernels_accuracy.jsonl)
+
+| Cameras/horizon | Variant | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms | Seed-zero relative RMS | Mean over 16 | Worst of 16 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2/10 | INT8 control | 66.82 (66.81–66.93) | 66.88 | 44.64 | 21.78 | 1.80% | 2.10% | 3.71% |
+| 2/10 | MXFP8 weights | 64.82 (64.80–64.82) | 64.92 | 44.39 | 20.01 | 1.41% | 2.09% | 3.45% |
+| 2/10 | MXFP8 weights and activations | 67.03 (67.00–67.07) | 67.14 | 44.39 | 22.23 | 1.43% | 2.31% | 3.97% |
+| 2/10 | Hadamard W8A8 | 74.83 (74.77–74.84) | 74.90 | 44.49 | 29.89 | 2.02% | 2.16% | 3.77% |
+| 2/10 | Split-K TensorOps | 72.12 (72.08–72.21) | 72.20 | 44.65 | 27.09 | 1.78% | 2.10% | 3.70% |
+| 2/10 | oMLX affine8 | 61.58 (61.56–61.59) | 61.64 | 44.37 | 16.80 | 1.78% | 2.11% | 3.82% |
+| 3/50 | INT8 control | 94.04 (93.92–94.17) | 94.12 | 67.11 | 26.43 | 2.02% | 5.26% | 10.82% |
+| 3/50 | Wide GEMV | 128.72 (128.68–128.73) | 128.84 | 67.20 | 60.97 | 1.97% | 5.25% | 11.13% |
+| 3/50 | Split-K TensorOps | 106.40 (106.30–106.53) | 106.51 | 67.14 | 38.70 | 2.03% | 5.26% | 11.04% |
+
+
+
+
+
+
+
+### Closed-loop qualification
+
+Each row uses 500 LIBERO-10 episodes, with 50 trials per task and a fresh
+run of the same checkpoint, calibration, initial states and seeds. A
+candidate qualifies when its 95% Wilson interval overlaps the ten-step
+control's interval. Fixture timing and relative RMS are reported separately
+above. The control uses the same tuned configuration as the unmodified
+path in the sweeps. The control and the candidates resolve to the same
+simulator environment with Python 3.8.20, MuJoCo 3.2.3, RoboSuite 1.4.1,
+PyTorch 1.11.0, NumPy 1.22.4, Numba 0.58.1 and openpi-client 0.1.0.
+[Control record](../results/libero_int8.jsonl) · [Candidate records](../results/speed_next_rollouts.jsonl)
+
+| Variant | Successes | Success rate | 95% Wilson interval | Qualification | Measured revision |
+|---|---:|---:|---:|---|---|
+| 10-step control | 473/500 | 94.6% | 92.26–96.26% | Control | `08edb4c` |
+| 5 flow steps | 459/500 | 91.8% | 89.06–93.90% | Overlaps control | `f6f1ae8` |
+| 2 flow steps | 457/500 | 91.4% | 88.62–93.55% | Overlaps control | `f6f1ae8` |
+| 1 flow step | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
+| 75% image tokens | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
+| oMLX affine8 | 465/500 | 93.0% | 90.42–94.92% | Overlaps control | `f6f1ae8` |
+| 1 step + 75% image tokens + oMLX affine8 | 464/500 | 92.8% | 90.19–94.75% | Overlaps control | `f6f1ae8` |
+
+Per-task outcomes still vary. The two-moka-pot task completed 35/50, 28/50, 28/50 and 30/50 episodes at 10, 5, 2 and 1 steps, respectively.
+
+### Flow-step fixture replay
+
+These scores replay the timed candidate precision settings against an independently saved
+10-step FP32 reference with TF32 disabled.
+[Matching fixture records](../results/flow_steps_matched_accuracy.jsonl)
+
+| Steps | Seed-zero relative RMS | Mean relative RMS over 16 inputs |
+|---:|---:|---:|
+| 10 | 1.80% | 2.10% |
+| 5 | 4.57% | 6.89% |
+| 2 | 19.12% | 33.44% |
+| 1 | 94.34% | 80.05% |
+
+### Final matched comparison
+
+The control, accepted individual settings and candidate combinations were interleaved in
+the same three rounds on the two-camera, horizon-10 `pi05_libero` input.
+The harness retained 48 official runs and 47 contended attempts.
+[Timing attempts](../results/speed_next_final_timing.jsonl) · [Action errors](../results/speed_next_final_accuracy.jsonl) · [Closed-loop results](../results/speed_next_rollouts.jsonl)
+
+| Steps | Image tokens kept | Expert | E2E p50 (range), ms | p90, ms | Seed-zero relative RMS | Mean over 16 | LIBERO-10 |
+|---:|---:|---|---:|---:|---:|---:|---|
+| 10 | 100% | BF16 | 66.80 (66.78–66.86) | 66.86 | 1.80% | 2.10% | 473/500 |
+| 1 | 75% | oMLX affine8 | 41.32 (41.27–41.33) | 41.41 | 98.18% | 80.59% | 464/500 |
+| 1 | 75% | BF16 | 42.08 (42.04–42.08) | 42.16 | 98.05% | 80.58% | Screened |
+| 2 | 75% | oMLX affine8 | 42.95 (42.90–43.04) | 43.00 | 19.38% | 33.99% | Screened |
+| 2 | 75% | BF16 | 44.21 (44.18–44.24) | 44.29 | 19.27% | 33.95% | Screened |
+| 1 | 100% | oMLX affine8 | 46.59 (46.56–46.61) | 46.65 | 94.44% | 80.08% | Screened |
+| 1 | 100% | BF16 | 47.39 (47.35–47.40) | 47.45 | 94.34% | 80.05% | 463/500 |
+| 5 | 75% | oMLX affine8 | 47.92 (47.92–47.96) | 48.03 | 5.81% | 8.21% | Screened |
+| 2 | 100% | oMLX affine8 | 48.30 (48.25–48.34) | 48.41 | 19.35% | 33.43% | Screened |
+| 2 | 100% | BF16 | 49.53 (49.52–49.54) | 49.62 | 19.12% | 33.44% | 457/500 |
+| 5 | 75% | BF16 | 50.64 (50.63–50.77) | 50.77 | 5.69% | 8.38% | Screened |
+| 5 | 100% | oMLX affine8 | 53.30 (53.30–53.33) | 53.39 | 4.55% | 5.80% | Screened |
+| 5 | 100% | BF16 | 56.03 (56.02–56.04) | 56.12 | 4.57% | 6.89% | 459/500 |
+| 10 | 75% | oMLX affine8 | 56.12 (56.07–56.16) | 56.19 | 7.10% | 2.86% | Screened |
+| 10 | 75% | BF16 | 61.36 (61.31–61.48) | 61.46 | 7.06% | 2.94% | 463/500 |
+| 10 | 100% | oMLX affine8 | 61.68 (61.66–61.69) | 61.74 | 1.78% | 2.11% | 465/500 |
+
+### Opt-in fast preset
+
+The preset uses one flow step, 75% image token retention and the oMLX affine8
+expert with tuned MLX, split-K/V expert attention and calibrated grouped INT8
+Gemma prefill. On the M5 Max Mac Studio, the matched median end-to-end latency
+fell from **66.80 to 41.32 ms (−38.1%)**. Both policies used the same two-camera,
+horizon-10 `pi05_libero` input. The control used ten steps, full image retention
+and BF16 expert projections. The boundary starts with CPU inputs and ends
+with raw CPU actions. [Interleaved timing records](../results/speed_next_final_timing.jsonl)
+
+The preset completed **464/500 LIBERO-10 episodes** with a 95% Wilson interval
+of **90.19–94.75%**, overlapping the control's **92.26–96.26%** interval
+(473/500). The success-rate point estimate was **−1.8 percentage points**.
+The preset qualifies under the specified interval-overlap rule.
+Six candidates were gated against the same ten-step control.
+[Fast preset rollout](../results/speed_next_rollouts.jsonl) · [Control rollout](../results/libero_int8.jsonl)
+
+The preset changes the numerical behavior of the policy. Mean relative RMS
+action error was **80.59% against 10-step FP32** across the 16 synthetic
+fixtures. The rollout interval describes success on the fixed task set.
+[Action-error records](../results/speed_next_final_accuracy.jsonl) · [Rollout protocol and results](#closed-loop-qualification)
+
+On an M5-class Mac, create `.scratch/libero-calibration.safetensors` using
+[calibration setup](#calibration-setup). Use the converted checkpoint and
+normalization assets from the [README](../README.md#run-it). The commands below
+use the measured MLX and oMLX versions.
+[Timing environment](../results/speed_next_final_timing.jsonl) · [Pinned oMLX source](https://github.com/jundot/omlx/tree/954f00a449c81aef5a8e2d01d867cace93af6324)
+
+```bash
+uv sync --locked --python 3.12 --group dev --extra torch --extra bench
+uv pip install --python .venv/bin/python mlx==0.32.5
+mkdir -p .scratch
+git clone --filter=blob:none https://github.com/jundot/omlx.git .scratch/omlx
+git -C .scratch/omlx switch --detach 954f00a449c81aef5a8e2d01d867cace93af6324
+export OPENPI_MAC_OMLX_SOURCE="$PWD/.scratch/omlx"
+export PYTHONPATH="$OPENPI_MAC_OMLX_SOURCE${PYTHONPATH:+:$PYTHONPATH}"
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+
+.venv/bin/python -m openpi_mac.serving.server --config pi05_libero \
+    --checkpoint "$cache/pi05_libero_mlx_bf16" --norm-stats "$cache/pi05_libero_jax/assets" \
+    --seed 0 --fast --prefill-calibration .scratch/libero-calibration.safetensors
+```
+
+Stop the server before running the idle-machine comparison. With the
+[LIBERO client environment](#reproduction) available, replay the matched pair,
+fixture comparison and preset rollout using the same flag.
+
+```bash
+bash bench/speed_next.sh candidate .scratch/speed-next-preset --fast
+```
+
+#### Shipped-path verification
+
+Use the same assets and pinned oMLX source as above. The validation revision
+`0f7803c` contains the executable shipped path. The Mac Studio comparison
+interleaves the matched control and `--fast` under the GPU lock. The parity
+driver compares the raw policy and the actual WebSocket server with the
+explicit winning flags at `f6f1ae8` on the same fixed inputs. The raw boundary
+uses explicit noise from each fixture. The WebSocket boundary uses the same
+seeded server noise sequence and includes action denormalization.
+
+The table reports medians across three official runs per configuration,
+with five warmups and 30 timed calls per run. Two contended attempts were
+retained in the record. [Head timing records](../results/fast_head_timing.jsonl)
+
+| Configuration | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms |
+|---|---:|---:|---:|---:|
+| Tuned INT8 control | 66.88 (66.78–66.91) | 66.98 | 44.64 | 21.81 |
+| `--fast` | 41.30 (41.26–41.35) | 41.40 | 39.02 | 1.92 |
+
+Raw actions were bitwise identical across all 16 inputs. The maximum absolute
+WebSocket action difference was **1.35 × 10⁻⁷**, with aggregate relative RMS
+of **2.41 × 10⁻⁷**. The recorded WebSocket response dtype is float64 at the
+reference and float32 on the shipped path, where the normalization stats
+are loaded in float32. [Raw and WebSocket parity records](../results/fast_head_parity.jsonl)
+
+```bash
+git switch --detach 0f7803c
+lock="$cache/gpu.lock"
+calibration=".scratch/libero-calibration.safetensors"
+export PYTHONPATH="$PWD/src:$OPENPI_MAC_OMLX_SOURCE"
+export OPENPI_MAC_OMLX_REVISION="$(git -C "$OPENPI_MAC_OMLX_SOURCE" rev-parse HEAD)"
+export OPENPI_MAC_BENCH_HOST_NOTE="Mac Studio"
+unset MLX_ENABLE_TF32
+printf -v common '%q ' --checkpoint "$cache/pi05_libero_mlx_bf16" --cams 2 --horizon 10 \
+    --no-discrete-state-input --seed 0 --boundary end-to-end --prefill-calibration "$calibration"
+flock "$lock" .venv/bin/python -u bench/fast_parity.py --reference f6f1ae8 --prefill-calibration "$calibration" \
+    --omlx-source "$OPENPI_MAC_OMLX_SOURCE" --out .scratch/fast_head_parity.jsonl
+flock "$lock" .venv/bin/python -u bench/ab.py --lock-held --official --rounds 3 --max-retries 48 \
+    --no-fidelity --idle-before 4 --out .scratch/fast_head_timing.jsonl \
+    "head-control=$common --tuned --expert-attention split-kv --prefill-quant metal-int8" \
+    "head-fast=$common --fast"
+```
+
+### Run the individual comparisons
+
+Use the base and LIBERO calibration files from
+[calibration setup](#calibration-setup). Run each phase on an idle Mac Studio.
+The phases acquire the GPU lock. To add the oMLX variant, put its pinned source
+checkout under `.scratch` and set `OPENPI_MAC_OMLX_SOURCE`.
+
+```bash
+uv sync --locked --python 3.12 --group dev --extra torch --extra bench
+uv pip install --python .venv/bin/python mlx==0.32.5
+git clone --filter=blob:none https://github.com/jundot/omlx.git .scratch/omlx
+git -C .scratch/omlx switch --detach 954f00a449c81aef5a8e2d01d867cace93af6324
+export OPENPI_MAC_OMLX_SOURCE="$PWD/.scratch/omlx"
+for study in prune down expert gates; do
+    bash bench/speed_next.sh "$study"
+done
+```
+
+The closed-loop follow-up uses the merged 473/500 result as the ten-step
+control. After the step gates, it checks 75% retention and oMLX independently.
+MXFP8 weights are the fallback expert configuration if oMLX falls outside the
+acceptance interval. It interleaves the control, qualifying settings and
+their combinations. It evaluates combinations that beat the best single
+setting, in ascending median latency order, until one passes the same
+closed-loop gate.
+
+```bash
+bash bench/speed_next_followup.sh .scratch/speed-next results/libero_int8.jsonl
+```
+
+Use the individual timing and action-error records to choose the settings
+for the combined candidate. Run `bash bench/speed_next.sh candidate
+.scratch/speed-next-combined` with those inference flags appended. It
+interleaves the combined policy with the 10-step INT8 control, scores both
+against the same saved FP32 reference, and runs all 500 LIBERO-10 episodes
+on the combined policy. Re-run the selected combination with the same
+pinned oMLX source.
+
+```bash
+bash bench/speed_next.sh candidate .scratch/speed-next-winner \
+    --steps 1 --image-keep-ratio 0.75 --expert-linear omlx-affine8
 ```
 
 ## Reproduction

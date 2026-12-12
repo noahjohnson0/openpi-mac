@@ -26,7 +26,7 @@ from openpi_mac.sample import PROMPT  # noqa: E402
 from openpi_mac.sample import fixed_inputs  # noqa: E402
 
 from openpi_mac.config import CHECKPOINT_DIR, DATA_HOME
-from openpi_mac.inference_options import add_mlx_args, policy_from_options
+from openpi_mac.inference_options import add_mlx_args, parse_mlx_args, policy_from_options
 
 MLX_CKPT = DATA_HOME / "pi05_base_mlx_bf16"
 
@@ -50,7 +50,7 @@ def time_mlx_policy(args, pol):
 
     images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
     tokens, key_mask, length, st = pol._prepare_prompt(len(images), PROMPT, state)
-    image_tokens = len(images) * pol.model.cfg.vision.num_patches
+    image_tokens = len(images) * pol.image_tokens_per_camera
     prefix_tokens = image_tokens + tokens.shape[-1] if key_mask is None else int(mx.sum(key_mask).item())
     splits: dict[str, list[float]] = {}
 
@@ -127,12 +127,15 @@ def time_mlx_policy(args, pol):
          "compile": not args.no_compile, "token_bucket": args.bucket,
          "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary,
          "seed": args.seed, "prompt_tokens": prefix_tokens - image_tokens, "prefix_tokens": prefix_tokens,
-         "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "action_dim": pol.model.cfg.action_dim,
+         "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "image_tokens": image_tokens,
+         "action_dim": pol.model.cfg.action_dim,
          **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
         f"_q{args.quant.replace(':', '')}" if args.quant else ""
     ) + (f"_kn{args.kn.replace('+', '')}" if args.kn else "")
+    if getattr(args, "fast", False):
+        res["fast_preset"] = True
     if args.prefill_calibration:
         res["calibration_sha256"] = hashlib.sha256(Path(args.prefill_calibration).read_bytes()).hexdigest()
     if args.vision == "ane":
@@ -208,7 +211,9 @@ def main():
     ap.add_argument("--attempt", type=int, default=1)
     ap.add_argument("--pipeline", action="store_true", help="submit the next observation's ANE frames one chunk ahead")
     ap.add_argument("--out", type=Path, help="JSONL output path (default: results/bench.jsonl)")
-    args = ap.parse_args()
+    args = parse_mlx_args(ap)
+    if args.fast and args.target != "mlx":
+        ap.error("--fast requires the MLX target")
     if args.horizon is not None and args.horizon < 1:
         ap.error("--horizon must be positive")
     if args.boundary == "prepared" and (args.target != "mlx" or args.vision != "mlx" or args.ane_gemma):

@@ -17,6 +17,21 @@
 | [mlx_int8_corrected.jsonl](mlx_int8_corrected.jsonl) | Interleaved timing of corrected INT8 and tuned bf16 across three shapes and both timing boundaries. Includes contended attempts and Spotlight state. |
 | [mlx_int8.jsonl](mlx_int8.jsonl) | Initial W8A8, MLX-version, kernel and runtime ablations, including rejected configurations. |
 | [mlx_int8_profile.jsonl](mlx_int8_profile.jsonl) | Operator microbenchmarks for the initial INT8 study. The header contains the source revision for the following rows. |
+| [flow_steps_timing.jsonl](flow_steps_timing.jsonl) | Interleaved timing for the flow-step pilot, including contended attempts. |
+| [flow_steps_accuracy.jsonl](flow_steps_accuracy.jsonl) | Flow-step pilot action errors with TF32 disabled for both policies. |
+| [flow_steps_matched_accuracy.jsonl](flow_steps_matched_accuracy.jsonl) | Flow-step action errors using the timing precision against a saved FP32 reference. |
+| [flow_steps_smoke.jsonl](flow_steps_smoke.jsonl) | Flow-step setup check and initial rollout progress. |
+| [pruning_timing.jsonl](pruning_timing.jsonl) | Interleaved image token retention sweep, including contended attempts. |
+| [pruning_accuracy.jsonl](pruning_accuracy.jsonl) | Relative action errors from the same image token retention configurations. |
+| [hadamard_down_timing.jsonl](hadamard_down_timing.jsonl) | Interleaved Gemma down-projection rotation timings at both horizons. |
+| [hadamard_down_accuracy.jsonl](hadamard_down_accuracy.jsonl) | Action errors for the Gemma down-projection rotation sweep. |
+| [expert_kernels_timing.jsonl](expert_kernels_timing.jsonl) | Interleaved action expert projection timings, including screened and contended attempts. |
+| [expert_kernels_accuracy.jsonl](expert_kernels_accuracy.jsonl) | Action errors for the expert projection sweep. |
+| [speed_next_final_timing.jsonl](speed_next_final_timing.jsonl) | Official interleaved timing and contended attempts for the fast preset, tuned INT8 control and screened combinations. |
+| [speed_next_final_accuracy.jsonl](speed_next_final_accuracy.jsonl) | Relative RMS action error against the shared FP32 fixture for each timed combination. |
+| [speed_next_rollouts.jsonl](speed_next_rollouts.jsonl) | LIBERO-10 rollout counts and Wilson intervals for the fast preset and individual changes, paired with the control in `libero_int8.jsonl`. |
+| [fast_head_timing.jsonl](fast_head_timing.jsonl) | Interleaved timing of the shipped `--fast` path and matched control on the Mac Studio. |
+| [fast_head_parity.jsonl](fast_head_parity.jsonl) | Raw and WebSocket action comparisons of `--fast` against the timed source revision, including input seeds and action digests. |
 | [realtime_runs.jsonl](rtc-historical/realtime_runs.jsonl) | Historical RTC parity, fixed-delay, measured-delay and literature rollouts with per-episode records. [Mac overview](rtc-historical/realtime_libero.csv) · [Literature overview](rtc-historical/realtime_literature.csv) |
 | [realtime_inference.jsonl](rtc-historical/realtime_inference.jsonl) | Historical paired BF16 policy timings for plain and RTC sampling. |
 | [realtime_environment.jsonl](rtc-historical/realtime_environment.jsonl) | Hardware identities, recovered package inventories and checkpoint digests for the historical RTC archive. |

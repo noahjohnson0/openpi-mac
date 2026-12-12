@@ -24,8 +24,7 @@ from libero_eval import _wait_server
 import numpy as np
 from openpi_mac.config import DATA_HOME
 from openpi_mac.config import TOKENIZER_PATH
-from openpi_mac.inference_options import add_mlx_args
-from openpi_mac.inference_options import inference_arguments
+from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
 from openpi_mac.sample import fixed_inputs
 from openpi_mac.serving.policy import CONFIGS
 from openpi_mac.serving.policy import find_norm_stats
@@ -211,7 +210,7 @@ def main():
     parser.add_argument("--suites", choices=PAPER_SUITES, nargs="+")
     parser.add_argument("--protocol", choices=PAPER_PROTOCOLS, default="futurertc")
     parser.add_argument("--delays", type=int, nargs="+", help="subset of the literature sweep")
-    args = parser.parse_args()
+    args = parse_mlx_args(parser)
     paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
     args.config = paper.config if paper else "pi05_libero"
     if args.config == "pi05_libero_lerobot":
