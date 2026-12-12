@@ -1182,6 +1182,30 @@ seed 7 and server seed 0. A shorter schedule qualifies for LIBERO-10 only if
 its 95% Wilson interval overlaps the 10-step control's interval.
 [Setup check](../results/flow_steps_smoke.jsonl)
 
+Reproduce the pilot on `a681db8` with the same MLX release. The comparison
+keeps the model, calibration, input seed and inference options fixed.
+
+```bash
+git switch --detach a681db8
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+lock="$cache/gpu.lock"
+mkdir -p .scratch/next-steps
+tuned=(--tuned --expert-attention split-kv --prefill-quant metal-int8 \
+       --prefill-calibration .scratch/libero-calibration.safetensors)
+printf -v common '%q ' --checkpoint "$cache/pi05_libero_mlx_bf16" --cams 2 --horizon 10 \
+    --no-discrete-state-input --seed 0 "${tuned[@]}"
+flock "$lock" env -u MLX_ENABLE_TF32 .venv/bin/python -u bench/ab.py --lock-held \
+    --official --max-retries 64 --rounds 3 --no-fidelity --idle-before 4 \
+    --out .scratch/next-steps/timing.jsonl "steps10=$common --steps 10" \
+    "steps5=$common --steps 5" "steps2=$common --steps 2" "steps1=$common --steps 1"
+for steps in 10 5 2 1; do
+    flock "$lock" env MLX_ENABLE_TF32=0 .venv/bin/python -u bench/policy_accuracy.py \
+        --checkpoint "$cache/pi05_libero" --cams 2 --horizon 10 --no-discrete-state-input \
+        --steps "$steps" --reference-steps 10 --seeds 16 "${tuned[@]}" \
+        --out .scratch/next-steps/accuracy.jsonl
+done
+```
+
 ### Individual levers
 
 - Post-SigLIP pruning ranks image tokens per view using the last layer's
