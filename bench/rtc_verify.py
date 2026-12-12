@@ -129,6 +129,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=DATA_HOME / "pi05_base_mlx_bf16")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--metal-int8", action="store_true", help="verify the native Metal INT8 Gemma prefill path")
     args = parser.parse_args()
     checkpoint = args.checkpoint.expanduser()
     weights = checkpoint / "model.safetensors" if checkpoint.is_dir() else checkpoint
@@ -137,7 +138,13 @@ def main():
     env["checkpoint_sha256"] = file_hash(weights)
     env["tokenizer_sha256"] = file_hash(TOKENIZER_PATH)
     env["mlx_enable_tf32"] = os.environ.get("MLX_ENABLE_TF32")
-    settings = (["--tuned"], ["--tuned", "--quant", "expert:8"])
+    if args.metal_int8:
+        from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
+
+        if not has_tensor_units():
+            parser.error("--metal-int8 requires an active Metal GPU with tensor units")
+    settings = ((["--tuned", "--prefill-quant", "metal-int8"],) if args.metal_int8
+                else (["--tuned"], ["--tuned", "--quant", "expert:8"]))
     with args.out.open("x") as output:
         for options in settings:
             before = {k: v for k, v in harness.system_snapshot().items() if k != "top"}
