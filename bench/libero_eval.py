@@ -30,6 +30,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
+from openpi_mac.config import DATA_HOME
 from openpi_mac.inference_options import add_mlx_args, inference_arguments
 
 MAC = Path(__file__).resolve().parents[1]  # this repository
@@ -155,7 +156,11 @@ def main() -> None:
                                 "task_ids": args.task_ids, "parallel": args.parallel,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},
                    "env": env, "system_before": before}
-            f.write(harness.redact(json.dumps(rec)) + "\n")
+            line = json.dumps(rec)
+            for root, variable in ((sys.executable, "$PYTHON"), (CLIENT_PY, "$LIBERO_PY"),
+                                   (DATA_HOME, "$OPENPI_MAC_HOME"), (MAC, "$REPO")):
+                line = line.replace(str(root), variable)
+            f.write(harness.redact(line) + "\n")
     rates = [r["success_rate"] for r in results if r["success_rate"] is not None]
     if rates:
         print(f"mean success over {len(rates)} suites: {100 * statistics.fmean(rates):.2f}%")

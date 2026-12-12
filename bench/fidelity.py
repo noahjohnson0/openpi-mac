@@ -131,7 +131,7 @@ def main():
         rec[f"vs_{ref}"] = metrics(acts, np.load(f))
     rec["env"] = {"git_commit": harness.environment()["git_commit"]}
     with open(harness.RESULTS / "fidelity.jsonl", "a") as fh:
-        fh.write(json.dumps(rec, default=str) + "\n")
+        fh.write(harness.redact(json.dumps(rec, default=str)) + "\n")
     print(json.dumps({k: v for k, v in rec.items() if k.startswith("vs_")}, indent=1))
 
 

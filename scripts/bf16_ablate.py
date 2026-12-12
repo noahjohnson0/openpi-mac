@@ -99,6 +99,7 @@ def mlp(self, x):
 
 
 def siglip_mlp(self, x, *, gelu_fp32=True):
+    # This ablation controls GELU precision with FLAGS for each stage.
     return self.fc2(gelu(self.fc1(x)))
 
 
