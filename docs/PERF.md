@@ -149,6 +149,18 @@ INT8 score lies inside that acceptance interval. The run used ten tasks with
 50 trials each, the `pi05_libero` checkpoint, and revision `31e5462`.
 [INT8 records](../results/libero_int8.jsonl) and [BF16 records](../results/libero.jsonl).
 
+### Corrected configuration timing
+
+The post-fix sweep has ten contended attempts at the two-camera, horizon-10
+shape. A macOS indexing process occupied roughly one full CPU core, and the
+harness rejected all ten attempts under the idle-machine rule. The corrected
+configuration has verified action fidelity and closed-loop success. Its
+official latency comparison remains pending until the machine is idle.
+[Post-fix timing records](../results/mlx_int8_corrected.jsonl)
+
+The parity suite passed on MLX 0.32.4 and 0.32.5 at `d4dde6a`. Each run had
+35 passing tests and two optional ANE tests skipped.
+
 ### Calibration setup
 
 Run from the repository root on the M5 Max Mac Studio. The lock applies to
