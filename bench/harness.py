@@ -123,18 +123,17 @@ def environment() -> dict:
             "MLX_ENABLE_INT8_QMM", "MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
         ) if k in os.environ},
     }
-    for mod in ("mlx", "torch", "transformers"):
-        try:
-            m = __import__(mod)
-            env[mod] = getattr(m, "__version__", None) or __import__("importlib.metadata").metadata.version(mod)
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        import importlib.metadata as md
+    if MAC:
+        display = _sh("system_profiler SPDisplaysDataType -detailLevel mini")
+        cores = re.search(r"Total Number of Cores:\s*(\d+)", display)
+        env["gpu_cores"] = int(cores[1]) if cores else None
+    from importlib.metadata import PackageNotFoundError, version
 
-        env["mlx"] = md.version("mlx")
-    except Exception:  # noqa: BLE001
-        pass
+    for package in ("mlx", "torch", "transformers", "numpy", "pillow", "sentencepiece", "pyarrow"):
+        try:
+            env[package] = version(package)
+        except PackageNotFoundError:
+            pass
     return env
 
 

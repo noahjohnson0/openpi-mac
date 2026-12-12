@@ -151,6 +151,9 @@ def main():
     actions = np.stack([variant(im, prompt, st, nz) for _, im, prompt, st, nz in samples])
     dims = 32 if args.synthetic else 7
     record = {"name": args.name, "sample_ids": ids, "dims": dims, "cams": args.cams, "horizon": args.horizon,
+              "checkpoint": str(args.checkpoint), "reference_sha256": (
+                  hashlib.sha256(args.reference.read_bytes()).hexdigest() if args.reference else None),
+              "noise_seed": 0 if args.synthetic else "episode_index, frame_index",
               "policy": dataclasses.asdict(variant.cfg), "fuse_vlm": args.fuse_vlm, "env": harness.environment(),
               "vs_bf16": _summarize(actions[..., :dims], plain[..., :dims], ids)}
     if args.prefill_calibration:

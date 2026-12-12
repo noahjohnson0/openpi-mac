@@ -29,6 +29,12 @@ from openpi_mac.sample import fixed_inputs  # noqa: E402
 MLX_CKPT = Path("~/.cache/openpi-mac/pi05_base_mlx_bf16").expanduser()
 
 
+def mlx_checkpoint(args) -> Path:
+    if args.checkpoint:
+        return Path(args.checkpoint).expanduser()
+    return MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
+
+
 def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     """MLX policy from CLI args; shared by the benchmark and bench/fidelity.py."""
     from openpi_mac.mlx_pi.convert import load_pretrained
@@ -38,8 +44,7 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     from openpi_mac.mlx_pi.runtime import kn_layout
     from openpi_mac.mlx_pi.runtime import quantize
 
-    src = MLX_CKPT if args.dtype == "bfloat16" else Path("~/.cache/openpi-mac/pi05_base").expanduser()
-    model = load_pretrained(args.checkpoint or src, dtype=args.dtype, action_horizon=action_horizon)
+    model = load_pretrained(mlx_checkpoint(args), dtype=args.dtype, action_horizon=action_horizon)
     if args.fuse:
         fuse_projections(model, parts=tuple(args.fuse.split("+")))
     if args.quant:
@@ -63,7 +68,10 @@ def bench_mlx(args) -> tuple[str, dict]:
     import mlx.core as mx
 
     pol = build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)
-    images, state, noise = fixed_inputs(cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
+    images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
+    tokens, key_mask, length, st = pol._prepare_prompt(len(images), PROMPT, state)
+    image_tokens = len(images) * pol.model.cfg.vision.num_patches
+    prefix_tokens = image_tokens + tokens.shape[-1] if key_mask is None else int(mx.sum(key_mask).item())
     splits: dict[str, list[float]] = {}
 
     if args.boundary == "prepared":
@@ -71,7 +79,6 @@ def bench_mlx(args) -> tuple[str, dict]:
         import numpy as np
 
         pixels = np.stack([to_model_pixels(image) for image in images.values()])
-        tokens, key_mask, length, st = pol._prepare_prompt(len(images), PROMPT, state)
         lang = np.array(pol._embed_language(tokens).astype(mx.float32))
         state_host = np.array(st)
         prefill = mx.compile(pol._prefill_embedded) if pol.cfg.compile else pol._prefill_embedded
@@ -134,7 +141,9 @@ def bench_mlx(args) -> tuple[str, dict]:
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
          "quant": args.quant, "kn": args.kn,
          "compile": not args.no_compile, "token_bucket": args.bucket,
-         "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary, "checkpoint": args.checkpoint,
+         "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary, "checkpoint": str(mlx_checkpoint(args)),
+         "seed": args.seed, "prompt_tokens": prefix_tokens - image_tokens, "prefix_tokens": prefix_tokens,
+         "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "action_dim": pol.model.cfg.action_dim,
          **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
@@ -168,7 +177,7 @@ def bench_torch(args) -> tuple[str, dict]:
         cfg = dataclasses.replace(cfg, action_horizon=args.horizon)
     model = load_model(cfg, device=dev)
     tok = PaligemmaTokenizer(cfg.max_token_len)
-    images, state, noise = fixed_inputs(cams=args.cams, action_horizon=cfg.action_horizon)
+    images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=cfg.action_horizon)
     obs = make_observation(images, PROMPT, state, tok, dev)
     nz = torch.from_numpy(noise).to(dev)
 
@@ -199,6 +208,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
 
     add_prefill_quant_args(ap)
     ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=0, help="seed for the fixed observation and noise")
     ap.add_argument("--fuse", nargs="?", const="vlm+expert", default=None,
                     help="fuse q/k/v and gate/up: 'expert', 'vlm' or 'vlm+expert' (bare flag)")
     ap.add_argument("--quant", default=None, help="scope:bits, e.g. expert:8")
