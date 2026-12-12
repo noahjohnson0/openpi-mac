@@ -262,9 +262,12 @@ checks exercised split-KV RTC and checked synchronous action traces against the
 pinned client. [Standalone functional records](../results/rtc_validation.jsonl),
 [verification driver](../bench/rtc_verify.py)
 
-Metal INT8 Gemma prefill runs on hardware with Metal tensor units. Its RTC
-integration test is conditional on that capability. The M4 Pro verification
-exercised MLX affine expert quantization. [Metal INT8 integration test](../tests/test_serving.py)
+On M5 Max, the calibrated native Metal INT8 test passed its projection and
+BF16 agreement checks and exercised RTC through the quantized prefill. The
+native WebSocket fixture also returned finite towel actions and preserved its
+committed prefix exactly with the generated adapter. Both checks ran under
+the GPU lock at `348248e`. [Native test report](../results/rtc_native_metal_test.xml),
+[WebSocket action record and environment](../results/rtc_validation.jsonl)
 
 ### Synchronous parity (historical_unverified)
 
