@@ -1,66 +1,38 @@
-# openpi-mac: π0.5 on Apple Silicon
+# openpi-mac
 
-Physical Intelligence's [π0.5](https://www.physicalintelligence.company/blog/pi05), rewritten in MLX and served from a
-Mac to openpi's own clients. Unofficial; not affiliated with Physical Intelligence. openpi is pinned unmodified as
-`third_party/openpi`.
+An unofficial Apple Silicon port of Physical Intelligence’s π0.5. The MLX server accepts the pinned openpi client’s LIBERO and DROID observation formats. The repository also includes a PyTorch MPS implementation.
 
-![π0.5 on a Mac Studio completing four LIBERO-10 tasks](media/libero10_rollouts.gif)
+## Results
 
-*PI's `pi05_libero` checkpoint on a Mac Studio (M5 Max), driven by openpi's unmodified LIBERO client. Simulated real
-time; the simulator waits while each chunk is computed. 17 of 18 episodes recorded for this video succeeded.*
+**LIBERO success was 1,935/2,000 (96.75%)** on an M5 Max Mac Studio with PI’s `pi05_libero` checkpoint. Spatial scored 494/500, Object 493/500, Goal 492/500 and LIBERO-10 456/500. The plain bf16 policy used bf16 SigLIP GELU, two cameras, horizon 10 and ten flow steps. Each suite included ten tasks with 50 trials each, replanning every five simulator steps. Client seed was 7 and server seed was 0. These are completed simulated episodes. The upstream evaluation reports 96.85%. [Suite records](results/libero.jsonl) · [Upstream protocol and scores](third_party/openpi/examples/libero/README.md)
 
-- **PI's accuracy, on a Mac.** 2,000 LIBERO episodes: **96.75%** mean success vs PI's published **96.85%**. Every
-  per-suite PI number lies inside our 95% interval.
-- **Fastest bf16 π0.5 on a Mac that we know of.** **79 ms** per action chunk at LIBERO's input shape on an M5 Max, against
-  89 ms for [FlashRT](https://github.com/flashrt-project/FlashRT)'s hand-written Metal pipeline on the same machine
-  (115 vs 83 ms at horizon 50). openpi's own PyTorch model takes 698 ms on an M4 Max (MPS) and 123 ms on an
-  RTX 4070 SUPER with `torch.compile`.
-- **GPU and Neural Engine together.** On an M4 Max, offloading part of the vision encoder and Gemma's MLP to the
-  Neural Engine cuts latency 15% (498 → 422 ms).
-- **Drop-in for openpi.** Byte-compatible websocket server with openpi's transforms (`pi05_libero`, `pi05_droid`);
-  fp32 parity with openpi's PyTorch model at ~1e-6; bf16 error matches PyTorch's.
+![LIBERO-10 simulation using the MLX policy](media/libero10_rollouts.gif)
 
-## LIBERO
+The video uses openpi’s LIBERO entry point through the macOS offscreen rendering wrapper. DROID coverage is a weight-free schema and action-shape test. [Wrapper](scripts/libero_main_mac.py) · [Serving tests](tests/test_serving.py)
 
-openpi's protocol unchanged: 10 tasks × 50 trials per suite, replan every 5 steps, seed 7, 10 flow steps, bf16.
+**Latency per action chunk** on an M5 Max Mac Studio, using `pi05_base`, bf16 with bf16 SigLIP GELU and ten flow steps. Each cell is the median of three qualifying run medians, with five warmups and 30 timed calls per run. Timing starts with synthetic CPU images, task text, normalized state and fixed noise, and ends with all 32 raw action channels on the CPU. Transport and robot-unit transforms are outside the timer. The tuned policy has a latency measurement at the LIBERO shape. Its closed-loop success rate is unmeasured. [Round records](results/mlx_m5_max.jsonl) · [Exact flags and method](docs/PERF.md)
 
-| suite | success | 95% interval | PI |
-|---|---|---|---|
-| Spatial | 494/500 (98.8%) | 97.4–99.4 | 98.8% |
-| Object | 493/500 (98.6%) | 97.1–99.3 | 98.2% |
-| Goal | 492/500 (98.4%) | 96.9–99.2 | 98.0% |
-| LIBERO-10 | 456/500 (91.2%) | 88.4–93.4 | 92.4% |
-| **mean** | **96.75%** | | **96.85%** |
-
-Records: `results/libero.jsonl` (run with SigLIP's GELU in bf16, now `--siglip-bf16-gelu`).
-
-## Latency (M5 Max, bf16, 10 flow steps)
-
-Median of three official runs (idle machine verified by the harness), each 30 timed chunks.
-
-| input | plain | tuned | FlashRT, same Mac |
-|---|---|---|---|
-| 2 cameras, horizon 10 (LIBERO) | 85.0 ms | **79.3 ms** | 89.3 ms |
-| 2 cameras, horizon 50 | 90.3 ms | **83.5 ms** | 115.3 ms |
-| 3 cameras, horizon 50 | 112.1 ms | **104.1 ms** | |
-
-FlashRT: BF16 build `b774cc11`, same checkpoint, images, tokens and noise, end-to-end. FlashRT's INT8 SmoothQuant
-mode is faster at the LIBERO shape (67.6 ms) and slower at horizon 50; details in docs/PERF.md.
-"Tuned" is opt-in and passes the same accuracy test. Every experiment, including the ones that lost:
-[docs/PERF.md](docs/PERF.md). Neural Engine: [docs/ANE.md](docs/ANE.md).
+| Cameras | Horizon | Plain | Tuned |
+|---:|---:|---:|---:|
+| 2 | 10 | 85.01 ms | 79.34 ms |
+| 2 | 50 | 90.31 ms | 83.50 ms |
+| 3 | 50 | 112.05 ms | 104.08 ms |
 
 ## Run it
 
+On an Apple Silicon Mac with Git, curl and uv, fetch the LIBERO checkpoint (including its normalization assets) and tokenizer, then convert and serve. The JAX conversion uses a separate CPU Python environment and needs space for the original and both converted checkpoints.
+
 ```bash
-git clone --recursive https://github.com/noahjohnson0/openpi-mac && cd openpi-mac && uv sync
-uv run python -m openpi_mac.mlx_pi.convert ~/.cache/openpi-mac/pi05_base ~/.cache/openpi-mac/pi05_base_mlx_bf16
-uv run python -m openpi_mac.serving.server --config pi05_libero --port 8000 \
-    --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 --norm-stats ~/.cache/openpi-mac/pi05_libero_jax/assets
+git clone --recursive https://github.com/noahjohnson0/openpi-mac
+cd openpi-mac
+uv sync --locked --python 3.12
+export OPENPI_MAC_HOME="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+uv run python scripts/fetch_openpi_assets.py checkpoints/pi05_libero "$OPENPI_MAC_HOME/pi05_libero_jax"
+uv run python scripts/fetch_openpi_assets.py --object --bucket big_vision paligemma_tokenizer.model "$OPENPI_MAC_HOME"
+bash scripts/convert_openpi_jax.sh "$OPENPI_MAC_HOME/pi05_libero_jax" pi05_libero "$OPENPI_MAC_HOME/pi05_libero"
+uv run python -m openpi_mac.mlx_pi.convert "$OPENPI_MAC_HOME/pi05_libero" "$OPENPI_MAC_HOME/pi05_libero_mlx_bf16"
+uv run python -m openpi_mac.serving.server --config pi05_libero --checkpoint "$OPENPI_MAC_HOME/pi05_libero_mlx_bf16" \
+    --norm-stats "$OPENPI_MAC_HOME/pi05_libero_jax/assets" --siglip-bf16-gelu --seed 0
 ```
 
-Weights: a PyTorch-format π0.5 checkpoint (`model.safetensors` from openpi's converter or `lerobot/pi05_base`) and
-`paligemma_tokenizer.model` under `~/.cache/openpi-mac/`; `scripts/convert_openpi_jax.sh` converts PI's JAX
-checkpoints. LIBERO: `bash scripts/libero_env.sh`, then `bench/libero_eval.py`. Tests: `uv run --group dev pytest`.
-
-Related: [FlashRT](https://github.com/flashrt-project/FlashRT) (Metal π0.5), [LeRobot](https://github.com/huggingface/lerobot)
-(π0.5 on MPS), real-time chunking ([arXiv:2506.07339](https://arxiv.org/abs/2506.07339)).
+The server binds to localhost on port 8000. Omit `--siglip-bf16-gelu` for the current plain default with fp32 GELU. Run CPU tests with `OPENPI_MAC_TEST_DEVICE=cpu uv run --group dev pytest`. [Rollout and parity commands](docs/PERF.md#reproduction) · [Experimental Neural Engine path](docs/ANE.md)
