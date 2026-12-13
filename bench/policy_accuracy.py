@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--discrete-state-input", action=argparse.BooleanOptionalAction, required=True)
     parser.add_argument("--reference-steps", type=int, default=10)
     parser.add_argument("--seeds", type=int, default=16)
+    parser.add_argument("--compare-tuned-bf16", action="store_true",
+                        help="also score against the tuned BF16 policy with matched weights and flow steps")
     parser.add_argument("--candidate-checkpoint", type=Path, help="converted weights for the timed candidate")
     parser.add_argument("--out", type=Path, required=True)
     files = parser.add_mutually_exclusive_group()
@@ -92,6 +94,13 @@ def main():
     if args.candidate_checkpoint is not None:
         args.checkpoint = args.candidate_checkpoint
     candidate, prompt_tokens = evaluate(args, inputs, args.horizon, args.discrete_state_input)
+    control = None
+    if args.compare_tuned_bf16:
+        control_args = defaults.parse_args(["--tuned"])
+        control_args.checkpoint, control_args.adapter, control_args.steps = args.checkpoint, args.adapter, args.steps
+        control, control_tokens = evaluate(control_args, inputs, args.horizon, args.discrete_state_input)
+        if prompt_tokens != control_tokens:
+            raise ValueError("token counts differ between candidate and tuned BF16")
     after = harness.system_snapshot()
     if prompt_tokens != reference_tokens:
         raise ValueError("token counts differ between candidate and reference")
@@ -111,6 +120,10 @@ def main():
               "inference_argv": inference_arguments(args), "discrete_state_input": args.discrete_state_input,
               "samples": samples, "mean_rel_rms": float(np.mean([e["rel_rms"] for e in samples])),
               "system_before": before, "system_after": after}
+    if control is not None:
+        for sample, actual, expected in zip(samples, candidate, control, strict=True):
+            sample["vs_tuned_bf16"] = metrics(actual, expected)
+        record["tuned_bf16_argv"] = inference_arguments(control_args)
     if "adapter" in geometry:
         record["adapter"] = geometry["adapter"]
     record["state_dim"] = args.state_dim
