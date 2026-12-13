@@ -129,6 +129,7 @@ def time_mlx_policy(args, pol):
     )
     res["peak_mem_gb"] = round(mx.get_peak_memory() / 1e9, 2)
     res["active_mem_gb"] = round(mx.get_active_memory() / 1e9, 2)
+    res["memory"] = mlx_memory(pol)
     res.update(
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
          "quant": args.quant, "kn": args.kn,
@@ -157,6 +158,34 @@ def time_mlx_policy(args, pol):
     return name, res
 
 
+def mlx_memory(pol) -> dict:
+    """Memory of an MLX policy process after timing: MLX's own counters, every Metal allocation of the
+    process (MTLDevice.currentAllocatedSize, MLX's buffer cache included), the process footprint, and
+    the model's parameter bytes; peak minus parameters bounds activations, KV cache and temporaries."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+
+    from openpi_mac.metal_engine.host import default_device_allocated
+
+    weights = sum(v.nbytes for _, v in tree_flatten(pol.model.parameters()))
+    device = default_device_allocated()
+    return {"source": "mlx", "weight_gb": round(weights / 1e9, 3),
+            "peak_minus_weight_gb": round((mx.get_peak_memory() - weights) / 1e9, 3),
+            "mlx_cache_gb": round(mx.get_cache_memory() / 1e9, 3),
+            "device_allocated_gb": None if device is None else round(device / 1e9, 3),
+            **(harness.process_footprint() or {})}
+
+
+def engine_memory(engine, device_peak: int) -> dict:
+    """Memory of a Metal engine process: buffer bytes by origin (uploaded weights and tables; working
+    buffers for activations, KV cache and scratch), the device's allocations and the process footprint."""
+    ctx = engine.ctx
+    return {"source": "metal-engine", "weight_gb": round(ctx.uploaded_bytes / 1e9, 3),
+            "working_gb": round(ctx.working_bytes / 1e9, 3), "kv_gb": round(engine.expert.kv.nbytes / 1e9, 3),
+            "device_allocated_gb": round(ctx.device_allocated() / 1e9, 3),
+            "device_peak_gb": round(device_peak / 1e9, 3), **(harness.process_footprint() or {})}
+
+
 def bench_metal(args) -> tuple[str, dict]:
     """The standalone Metal engine at the MLX policy boundary: CPU uint8 RGB, text, state, noise to CPU actions."""
     with closing(build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)) as pol:
@@ -164,12 +193,21 @@ def bench_metal(args) -> tuple[str, dict]:
         _, tokens = pol.prepare(images, PROMPT, state)
         splits: dict[str, list[float]] = {}
 
+        device_peak = 0
+
         def run():
+            nonlocal device_peak
             pol(images, PROMPT, state, noise)
+            device_peak = max(device_peak, pol.engine.ctx.device_allocated())
             for k, value in pol.last_timing.items():
                 splits.setdefault(k, []).append(value)
 
         res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
+        # The engine allocates every buffer up front, so its device memory is the same before and after
+        # a call; peak is the largest value seen after any call.
+        res["peak_mem_gb"] = round(device_peak / 1e9, 2)
+        res["active_mem_gb"] = round(pol.engine.ctx.device_allocated() / 1e9, 2)
+        res["memory"] = engine_memory(pol.engine, device_peak)
         timed = slice(args.warmup, None)
         res["chunks_per_s"] = round(1000 / res["mean_ms"], 3)
         for k, v in splits.items():
@@ -216,8 +254,13 @@ def bench_torch(args) -> tuple[str, dict]:
     if dev.type == "mps":
         res["mps_current_gb"] = round(torch.mps.current_allocated_memory() / 1e9, 2)
         res["mps_driver_gb"] = round(torch.mps.driver_allocated_memory() / 1e9, 2)
+        # MPS keeps no peak counter; the driver's allocation after timing is its high-water mark.
+        res["peak_mem_gb"], res["active_mem_gb"] = res["mps_driver_gb"], res["mps_current_gb"]
+        res["memory"] = {"source": "torch-mps", **(harness.process_footprint() or {})}
     else:
         res["cuda_peak_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
+        res["peak_mem_gb"] = res["cuda_peak_gb"]
+        res["active_mem_gb"] = round(torch.cuda.memory_allocated() / 1e9, 2)
         res["gpu"] = torch.cuda.get_device_name()
     res.update(prompt_tokens=int(obs.tokenized_prompt_mask.sum()), boundary="device-prepared observation and noise to synchronized device actions")
     res.update({"framework": f"torch-{dev.type}", "dtype": args.dtype, "attn": args.attn, "steps": args.steps,

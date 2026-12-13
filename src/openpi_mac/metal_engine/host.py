@@ -46,6 +46,8 @@ def _load(path: Path):
         "pe_create": (p, [ctypes.c_char_p, err, ctypes.c_size_t]),
         "pe_destroy": (None, [p]),
         "pe_device_name": (ctypes.c_char_p, [p]),
+        "pe_device_allocated": (u64, [p]),
+        "pe_default_device_allocated": (u64, []),
         "pe_alloc": (i64, [p, u64]),
         "pe_contents": (p, [p, i64]),
         "pe_size": (u64, [p, i64]),
@@ -66,6 +68,15 @@ def _load(path: Path):
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = res, args
     return lib
+
+
+def default_device_allocated(build: Path | None = None) -> int | None:
+    """MTLDevice.currentAllocatedSize of this process's default Metal device (MLX's allocations included),
+    or None if the engine library is not built."""
+    path = Path(build or BUILD) / "libpi05engine.dylib"
+    if not path.exists():
+        return None
+    return int(_load(path).pe_default_device_allocated())
 
 
 class Buffer:
@@ -101,6 +112,14 @@ class Context:
         self.device = self.lib.pe_device_name(self.ptr).decode()
         self._buffers: list[Buffer] = []
         self.pipeline_names: dict[int, str] = {}
+        # Buffer bytes by origin: uploaded data (weights and derived tables) and working buffers
+        # (activations, KV cache, scratch).
+        self.uploaded_bytes = 0
+        self.working_bytes = 0
+
+    def device_allocated(self) -> int:
+        """MTLDevice.currentAllocatedSize: every Metal allocation of this process, in bytes."""
+        return int(self.lib.pe_device_allocated(self.ptr))
 
     def close(self):
         if self.ptr:
@@ -114,11 +133,14 @@ class Context:
             raise MemoryError(f"cannot allocate {nbytes} bytes")
         buf = Buffer(self, handle, nbytes)
         self._buffers.append(buf)
+        self.working_bytes += nbytes
         return buf
 
     def array(self, array: np.ndarray) -> Buffer:
         buf = self.alloc(array.nbytes)
         buf.write(array)
+        self.working_bytes -= buf.nbytes
+        self.uploaded_bytes += buf.nbytes
         return buf
 
     def pipeline(self, function: str, constants: dict[int, bool | int | float] | None = None) -> int:

@@ -83,6 +83,15 @@ void pe_destroy(PeContext* ctx) { delete ctx; }
 
 const char* pe_device_name(PeContext* ctx) { return ctx->name.c_str(); }
 
+uint64_t pe_device_allocated(PeContext* ctx) { return ctx->device.currentAllocatedSize; }
+
+uint64_t pe_default_device_allocated(void) {
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    return device ? device.currentAllocatedSize : 0;
+  }
+}
+
 int64_t pe_alloc(PeContext* ctx, uint64_t bytes) {
   id<MTLBuffer> buffer = [ctx->device newBufferWithLength:(bytes ? bytes : 16)
                                                   options:MTLResourceStorageModeShared |

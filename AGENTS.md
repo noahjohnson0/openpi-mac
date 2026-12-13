@@ -12,7 +12,10 @@ has to be reproducible by someone else from what is committed.
 - **Record every variable with the result.** Raw records go under `results/` (JSONL written by the harness) and
   are committed with the claim that uses them. A record names its commit (which must exist in this repository's
   history), the machine, the input shape (cameras, horizon, prompt tokens), precision, flow steps, timing
-  boundary and seeds. Numbers that live only in a gitignored scratch directory do not count.
+  boundary and seeds. Numbers that live only in a gitignored scratch directory do not count. The outcomes a
+  record must carry are latency, action error and memory: every latency record holds the timed process's
+  peak and active device memory (`peak_mem_gb`, `active_mem_gb`; `tests/test_measurements.py` fails
+  without them), and harness records add its physical footprint and weight versus working bytes.
 - **Measure the shipped path.** A published number must come from code a user can run: the server and
   `bench/` options that produce it are documented next to it.
 - **Same-machine, like-for-like comparisons.** Comparisons with other implementations use the same machine,

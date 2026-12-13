@@ -4,10 +4,13 @@
 #   2. interleaved official timing of the engine, the tuned BF16 MLX policy and the tuned INT8 MLX control
 #      (two cameras, horizon 10, ten flow steps, LIBERO checkpoint, same CPU-in/CPU-out boundary);
 #   3. raw-action error of each against a saved FP32 reference (16 fixed inputs).
-# Usage: bash bench/metal_engine.sh [output-directory]
+# Every timing record carries the timed process's peak and active device memory, physical footprint and
+# weight versus working bytes.
+# Usage: bash bench/metal_engine.sh [output-directory] [all|timing]
 set -euo pipefail
 
 out="${1:-results}"
+stages="${2:-all}"
 cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
 python="${OPENPI_MAC_BENCH_PYTHON:-.venv/bin/python}"
 lock="$cache/gpu.lock"
@@ -30,6 +33,8 @@ printf -v common '%q ' --checkpoint "$weights" "${shape[@]}"
 flock "$lock" "$python" -u bench/ab.py --lock-held --official --rounds 3 --max-retries 48 --no-fidelity \
     --idle-before 4 --out "$out/metal_engine_timing.jsonl" \
     "engine=${common}--engine metal" "mlx-bf16=${common}${bf16[*]}" "mlx-int8=${common}${int8[*]}"
+
+[[ "$stages" == timing ]] && exit 0
 
 geometry=(--checkpoint "$cache/pi05_libero" "${shape[@]}" --reference-steps 10 --seeds 16)
 if [[ ! -f "$reference" ]]; then

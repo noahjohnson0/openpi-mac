@@ -360,3 +360,12 @@ def test_qkv_heads_epilogue_matches_mlx(ctx):
     got = read(out, (3, m, heads, pad))
     assert_close(got[..., :hd], want)
     assert not got[..., hd:].any()
+
+
+def test_context_accounts_memory(ctx):
+    uploaded, working, device = ctx.uploaded_bytes, ctx.working_bytes, ctx.device_allocated()
+    ctx.array(np.zeros(1 << 20, dtype=np.uint8))
+    ctx.alloc(3 << 20)
+    assert ctx.uploaded_bytes - uploaded == 1 << 20
+    assert ctx.working_bytes - working == 3 << 20
+    assert ctx.device_allocated() - device >= 4 << 20

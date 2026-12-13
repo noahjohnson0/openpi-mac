@@ -40,6 +40,7 @@ All rows have 12 valid text tokens. No bf16 MLX record uses the `pi05_libero` we
 - **Timed calls.** 100 per run on the 4090 and 30 on the Mac, both after five warmups.
 - **Numerics and kernels.** XLA on CUDA against compiled MLX on Metal. Each implementation returned identical actions on every timed call. Actions were not compared across implementations.
 - **Host.** The 4090 box had an Intel Core Ultra 5 225F, PCIe 4.0 x16 and a 450 W power limit. During timed calls the GPU averaged 90–93% utilization and 286–301 W. Host dispatch is inside the boundary on both machines.
+- **Memory.** The `nvidia-smi` maximum of 18,494 MiB in the 4090 records is the pool JAX preallocates at startup (75% of VRAM by default; `XLA_PYTHON_CLIENT_MEM_FRACTION` was unset), not what the policy uses. The records also hold JAX's own allocator peak (`peak_gpu_gib`, `peak_bytes_in_use` after the timed calls): 6.42 GiB for two slots and 6.43 GiB for three. That peak was taken inside the preallocated pool; a rerun with `XLA_PYTHON_CLIENT_PREALLOCATE=false` should confirm it before any memory comparison.
 
 The records hold every latency, `nvidia-smi` samples at 100 ms, package versions, driver and CUDA versions, contention snapshots, input and checkpoint digests and the [host manifest](../results/hosts/rtx4090_inference.json). The box cost $0.4489/hour. [4090 records](../results/cuda_4090_inference.jsonl) · [MLX bf16 records](../results/mlx_m5_max.jsonl), [tuned](../results/mlx_int8_corrected.jsonl), [INT8](../results/fast_head_timing.jsonl)
 
