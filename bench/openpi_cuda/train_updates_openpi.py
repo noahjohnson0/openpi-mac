@@ -94,6 +94,7 @@ class GpuSampler:
     """nvidia-smi samples with local perf_counter stamps."""
 
     def __init__(self, period_ms=250):
+        self.period_ms = period_ms
         self.samples = []
         self.proc = None
         try:
@@ -115,18 +116,33 @@ class GpuSampler:
                 pass
 
     def stop(self):
-        if self.proc is not None:
+        """A failed sampler must not prevent publication of the training attempt."""
+        if self.proc is None:
+            return False
+        try:
             self.proc.terminate()
-            self.proc.wait()
-            self.thread.join()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
+            self.thread.join(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return not self.thread.is_alive()
 
     def summary(self, start, end):
-        rows = [v for t, v in self.samples if start <= t <= end]
-        if not rows:
-            return {"samples": 0}
+        samples = [(t, v) for t, v in self.samples if start <= t <= end]
+        if not samples:
+            return {"samples": 0, "coverage_ok": False, "period_ms": self.period_ms}
+        timestamps, rows = zip(*samples)
+        max_gap_ms = 1000 * max(b - a for a, b in zip((start, *timestamps), (*timestamps, end)))
+        expected = (end - start) * 1000 / self.period_ms
+        # Allow jitter and isolated missed polls, but reject a sparse or interrupted stream.
+        coverage = len(rows) >= 0.9 * expected and max_gap_ms <= 3 * self.period_ms
         cols = list(zip(*rows))
         mean = lambda c: sum(c) / len(c)  # noqa: E731
-        return {"samples": len(rows), "period_ms": 250,
+        return {"samples": len(rows), "period_ms": self.period_ms, "max_gap_ms": max_gap_ms, "coverage_ok": coverage,
                 "gpu_util_pct_mean": mean(cols[0]), "gpu_util_pct_min": min(cols[0]),
                 "power_w_mean": mean(cols[1]), "power_w_max": max(cols[1]),
                 "memory_used_mib_max": max(cols[2]), "sm_clock_mhz_mean": mean(cols[3]),
@@ -210,12 +226,15 @@ def environment(args):
     rev = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
                                 capture_output=True, text=True).stdout.strip())
-    try:
-        head = smi()
-        gpu = smi("--query-gpu=name,driver_version,memory.total,power.limit,pcie.link.gen.max,pcie.link.width.max",
-                  "--format=csv,noheader")
-    except (OSError, subprocess.SubprocessError):
-        head, gpu = "", None
+    def identity_query(*args):
+        try:
+            return smi(*args)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    head = identity_query() or ""
+    gpu = identity_query("--query-gpu=name,driver_version,memory.total,power.limit,pcie.link.gen.max,pcie.link.width.max",
+                         "--format=csv,noheader")
     cuda = next((line.split(key)[1].split()[0] for line in head.splitlines()
                  for key in ("CUDA UMD Version:", "CUDA Version:") if key in line), None)
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
@@ -377,9 +396,11 @@ def main():
         traceback.print_exc()
         result["error"] = type(e).__name__
     after = snapshot()
-    gpu.stop()
+    sampler_stopped = gpu.stop()
     reasons = before["contention_reasons"] + after["contention_reasons"]
-    has_gpu_data = bool(env["gpu"] and result.get("gpu_during_timed_updates", {}).get("samples"))
+    if not sampler_stopped:
+        reasons.append("GPU sampler unavailable or failed to stop")
+    has_gpu_data = bool(env["gpu"] and env["driver_cuda_version"] and result.get("gpu_during_timed_updates", {}).get("coverage_ok"))
     if not has_gpu_data:
         reasons.append("GPU identity or timed telemetry unavailable")
     if status is not None:
@@ -395,7 +416,7 @@ def main():
     print(json.dumps({"name": rec["name"], "label": label, **summary}))
     sys.stdout.flush()
     # Skip interpreter teardown: data loader workers can keep a finished run alive for minutes.
-    telemetry_failed = not has_gpu_data or "telemetry_error" in before or "telemetry_error" in after
+    telemetry_failed = not sampler_stopped or not has_gpu_data or "telemetry_error" in before or "telemetry_error" in after
     os._exit(1 if status is not None or telemetry_failed else 0)
 
 

@@ -270,3 +270,15 @@ def test_cuda_snapshot_failure_and_host_privacy(tmp_path, monkeypatch):
     assert bench.public_host_manifest(path) == {"gpu_name": "RTX 4090"}
     path.write_text(json.dumps({"image_uuid": "nvidia/cuda:12.8.1-devel-ubuntu24.04"}))
     assert bench.public_host_manifest(path) == {"container_image": "nvidia/cuda:12.8.1-devel-ubuntu24.04"}
+
+def test_cuda_timed_sample_coverage(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench/openpi_cuda"))
+    from train_updates_openpi import GpuSampler
+
+    sampler = GpuSampler.__new__(GpuSampler)
+    sampler.period_ms = 250
+    sampler.samples = [(t / 4, [100, 300, 10000, 2500, 68]) for t in range(40)]
+    assert sampler.summary(0, 10)["coverage_ok"]
+    sampler.samples = sampler.samples[:1]
+    partial = sampler.summary(0, 10)
+    assert partial["samples"] == 1 and not partial["coverage_ok"]
