@@ -32,6 +32,7 @@
 | [speed_next_final_timing.jsonl](speed_next_final_timing.jsonl) | Official interleaved timing and contended attempts for the fast preset, tuned INT8 control and screened combinations. |
 | [speed_next_final_accuracy.jsonl](speed_next_final_accuracy.jsonl) | Relative RMS action error against the shared FP32 fixture for each timed combination. |
 | [speed_next_rollouts.jsonl](speed_next_rollouts.jsonl) | LIBERO-10 rollout counts and Wilson intervals for the fast preset and individual changes, paired with the control in `libero_int8.jsonl`. |
+| [prefill_bf16_m5_parity.xml](prefill_bf16_m5_parity.xml) | GPU test report for the full-checkpoint FP32 and BF16 parity suite on the M5 Max, with TF32 disabled. |
 | [prefill_bf16_m5_timing.jsonl](prefill_bf16_m5_timing.jsonl) | Interleaved three-camera BF16 prefill options on the M5 Max Mac Studio, with a synthetic merged LoRA. |
 | [fast_head_timing.jsonl](fast_head_timing.jsonl) | Interleaved timing of the shipped `--fast` path and matched control on the Mac Studio. |
 | [fast_head_parity.jsonl](fast_head_parity.jsonl) | Raw and WebSocket action comparisons of `--fast` against the timed source revision, including input seeds and action digests. |

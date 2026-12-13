@@ -1,0 +1,160 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="0" failures="0" skipped="9" tests="130" time="47.274" timestamp="2026-12-13T12:17:25.298757-05:00" hostname="Apple M5 Max">
+    <properties>
+      <property name="git_commit" value="9bac30b18386f24cb27c7fc8064bafa24884e8df" />
+      <property name="mlx" value="0.32.4" />
+      <property name="mlx-metal" value="0.32.4" />
+      <property name="MLX_ENABLE_TF32" value="0" />
+      <property name="command" value="python -m pytest tests -q" />
+    </properties>
+    <testcase classname="tests.test_artifacts" name="test_asset_integrity_and_containment" time="0.005" />
+    <testcase classname="tests.test_artifacts" name="test_nested_coreml_weights_invalidate_compiled_cache" time="0.009" />
+    <testcase classname="tests.test_artifacts" name="test_failed_gemma_export_leaves_no_partial_set" time="0.002" />
+    <testcase classname="tests.test_artifacts" name="test_benchmark_requires_known_status_and_sample_counts" time="0.049" />
+    <testcase classname="tests.test_artifacts" name="test_torch_resize_preserves_batch_of_one" time="0.001">
+      <skipped type="pytest.skip" message="could not import 'torch': No module named 'torch'">tests/test_artifacts.py:103: could not import 'torch': No module named 'torch'</skipped>
+    </testcase>
+    <testcase classname="tests.test_artifacts" name="test_ane_layernorm_low_variance" time="0.009" />
+    <testcase classname="tests.test_artifacts" name="test_fp16_siglip_casts_after_fp32_embeddings" time="0.000">
+      <skipped type="pytest.skip" message="could not import 'torch': No module named 'torch'">tests/test_artifacts.py:126: could not import 'torch': No module named 'torch'</skipped>
+    </testcase>
+    <testcase classname="tests.test_artifacts" name="test_ablation_hooks_follow_current_model_signatures" time="1.042" />
+    <testcase classname="tests.test_artifacts" name="test_fidelity_check_keeps_both_references" time="0.007" />
+    <testcase classname="tests.test_artifacts" name="test_wilson_interval" time="0.002" />
+    <testcase classname="tests.test_artifacts" name="test_rollout_log_counts_each_task" time="0.000" />
+    <testcase classname="tests.test_measurements" name="test_recorded_revisions_exist" time="0.352" />
+    <testcase classname="tests.test_measurements" name="test_readme_rollouts" time="0.000" />
+    <testcase classname="tests.test_measurements" name="test_plain_latency_table" time="0.000" />
+    <testcase classname="tests.test_measurements" name="test_readme_int8_claims" time="0.001" />
+    <testcase classname="tests.test_measurements" name="test_fast_preset_claims" time="0.001" />
+    <testcase classname="tests.test_measurements" name="test_matched_flashrt_and_corrected_int8_controls" time="0.001" />
+    <testcase classname="tests.test_measurements" name="test_rtc_archive_replays_reported_results" time="0.194" />
+    <testcase classname="tests.test_measurements" name="test_towel_training_smoke_table" time="0.000" />
+    <testcase classname="tests.test_measurements" name="test_rtx4090_training_table" time="0.001" />
+    <testcase classname="tests.test_measurements" name="test_cuda_snapshot_failure_and_host_privacy" time="0.003" />
+    <testcase classname="tests.test_measurements" name="test_cuda_timed_sample_coverage" time="0.000" />
+    <testcase classname="tests.test_measurements" name="test_cuda_banner_requires_a_version" time="0.000" />
+    <testcase classname="tests.test_parity" name="test_fp32_layerwise[True]" time="1.986" />
+    <testcase classname="tests.test_parity" name="test_fp32_layerwise[False]" time="0.571" />
+    <testcase classname="tests.test_parity" name="test_bf16_error_vs_fp32_truth_no_worse_than_torch_bf16" time="9.209" />
+    <testcase classname="tests.test_parity" name="test_bf16_inference_options_match_plain_policy[opts0]" time="2.742" />
+    <testcase classname="tests.test_parity" name="test_bf16_inference_options_match_plain_policy[opts1]" time="0.189" />
+    <testcase classname="tests.test_parity" name="test_bf16_inference_options_match_plain_policy[opts2]" time="0.215" />
+    <testcase classname="tests.test_parity" name="test_bf16_inference_options_match_plain_policy[opts3]" time="0.172" />
+    <testcase classname="tests.test_parity" name="test_bf16_inference_options_match_plain_policy[opts4]" time="0.158" />
+    <testcase classname="tests.test_parity" name="test_bf16_inference_options_match_plain_policy[opts5]" time="0.172" />
+    <testcase classname="tests.test_parity" name="test_split_kv_expert_matches_plain_at_libero_horizon" time="0.566" />
+    <testcase classname="tests.test_parity" name="test_tuned_bf16_policy_error_vs_fp32[core]" time="2.117" />
+    <testcase classname="tests.test_parity" name="test_tuned_bf16_policy_error_vs_fp32[full]" time="2.025" />
+    <testcase classname="tests.test_parity" name="test_ane_vision_and_actions_within_bf16_noise" time="0.000">
+      <skipped type="pytest.skip" message="needs an exported ANE model and scripts/dump_trajectory.py output">tests/test_parity.py:186: needs an exported ANE model and scripts/dump_trajectory.py output</skipped>
+    </testcase>
+    <testcase classname="tests.test_parity" name="test_ane_gemma_within_bf16_noise" time="0.000">
+      <skipped type="pytest.skip" message="needs an exported ANE Gemma program and scripts/dump_trajectory.py output">tests/test_parity.py:255: needs an exported ANE Gemma program and scripts/dump_trajectory.py output</skipped>
+    </testcase>
+    <testcase classname="tests.test_prefill_quant" name="test_prefill_linear_near_bf16[True-True]" time="0.148" />
+    <testcase classname="tests.test_prefill_quant" name="test_prefill_linear_near_bf16[False-False]" time="0.132" />
+    <testcase classname="tests.test_prefill_quant" name="test_metal_int8_matches_integer_reference_for_model_width[4304-None]" time="0.136" />
+    <testcase classname="tests.test_prefill_quant" name="test_metal_int8_matches_integer_reference_for_model_width[16384-None]" time="0.150" />
+    <testcase classname="tests.test_prefill_quant" name="test_metal_int8_matches_integer_reference_for_model_width[16384-4096]" time="0.151" />
+    <testcase classname="tests.test_prefill_quant" name="test_block_hadamard_preserves_linear_products" time="0.029" />
+    <testcase classname="tests.test_prefill_quant" name="test_rotated_int8_handles_smoothquant_and_groups" time="0.210" />
+    <testcase classname="tests.test_prefill_quant" name="test_expert_projection_modes_with_non_aligned_k[mxfp8]" time="0.039" />
+    <testcase classname="tests.test_prefill_quant" name="test_expert_projection_modes_with_non_aligned_k[mxfp8-a8]" time="0.007" />
+    <testcase classname="tests.test_prefill_quant" name="test_expert_projection_modes_with_non_aligned_k[split-k-nax]" time="0.135" />
+    <testcase classname="tests.test_prefill_quant" name="test_expert_projection_modes_with_non_aligned_k[hadamard-int8]" time="0.196" />
+    <testcase classname="tests.test_prefill_quant" name="test_gemv_wide_projection_matches_plain_matmul[dtype0]" time="0.001" />
+    <testcase classname="tests.test_prefill_quant" name="test_gemv_wide_projection_matches_plain_matmul[dtype1]" time="0.005" />
+    <testcase classname="tests.test_prefill_quant" name="test_omlx_projection_with_partial_quant_group" time="0.000">
+      <skipped type="pytest.skip" message="could not import 'omlx.custom_kernels.nax_skinny_qmm': No module named 'omlx'">tests/test_prefill_quant.py:129: could not import 'omlx.custom_kernels.nax_skinny_qmm': No module named 'omlx'</skipped>
+    </testcase>
+    <testcase classname="tests.test_rtc" name="test_paper_mask_and_clipped_scale" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_guidance_matches_analytic_nondiagonal_vjp" time="0.017" />
+    <testcase classname="tests.test_rtc" name="test_lerobot_resize_uses_float_half_pixel_bilinear" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_lerobot_stats_read_state_from_preprocessor_and_actions_from_postprocessor" time="0.001" />
+    <testcase classname="tests.test_rtc" name="test_served_rtc_controls_overlap_and_preserves_committed_robot_actions" time="4.032" />
+    <testcase classname="tests.test_rtc" name="test_zero_delay_naive_matches_sync" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_futurertc_fixed_handoffs_include_startup[5]" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_futurertc_fixed_handoffs_include_startup[10]" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_futurertc_fixed_handoffs_include_startup[15]" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_futurertc_fixed_handoffs_include_startup[20]" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_alignment_and_measured_delay" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_exhausted_buffer_uses_hold_and_drops_stale_chunks[8-expected0-3-0]" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_exhausted_buffer_uses_hold_and_drops_stale_chunks[10-expected1-6-1]" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_rtc_handoff_after_hold_uses_the_executed_prefix" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_rtc_caps_forecast_and_guides_from_hold_after_stale_reply" time="0.000" />
+    <testcase classname="tests.test_rtc" name="test_tuned_towel_adapter_can_guide_on_fixed_prefix" time="0.961" />
+    <testcase classname="tests.test_rtc" name="test_training_v1_adapter_merges_per_head_projections" time="0.009" />
+    <testcase classname="tests.test_serving" name="test_wire_is_byte_compatible_with_openpi_client" time="0.001" />
+    <testcase classname="tests.test_serving" name="test_norm_roundtrip[True]" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_norm_roundtrip[False]" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_quantile_unnormalize_passes_extra_dims_through" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_load_openpi_norm_stats_json" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_libero_policy_shapes_and_no_state_in_prompt" time="0.009" />
+    <testcase classname="tests.test_serving" name="test_droid_puts_normalized_state_in_prompt" time="0.006" />
+    <testcase classname="tests.test_serving" name="test_fixed_noise_is_deterministic" time="0.008" />
+    <testcase classname="tests.test_serving" name="test_server_speaks_openpi_protocol" time="0.094" />
+    <testcase classname="tests.test_serving" name="test_kn_layout_and_fusion_match_plain_model[parts0-layout0]" time="0.018" />
+    <testcase classname="tests.test_serving" name="test_kn_layout_and_fusion_match_plain_model[parts1-layout1]" time="0.010" />
+    <testcase classname="tests.test_serving" name="test_kn_layout_and_fusion_match_plain_model[parts2-layout2]" time="0.009" />
+    <testcase classname="tests.test_serving" name="test_kn_layout_and_fusion_match_plain_model[parts3-layout3]" time="0.009" />
+    <testcase classname="tests.test_serving" name="test_inference_options_match_plain_policy[True-opts0]" time="0.140" />
+    <testcase classname="tests.test_serving" name="test_inference_options_match_plain_policy[False-opts1]" time="0.256" />
+    <testcase classname="tests.test_serving" name="test_inference_options_match_plain_policy[True-opts2]" time="0.048" />
+    <testcase classname="tests.test_serving" name="test_inference_options_match_plain_policy[True-opts3]" time="0.074" />
+    <testcase classname="tests.test_serving" name="test_inference_options_match_plain_policy[True-opts4]" time="0.018" />
+    <testcase classname="tests.test_serving" name="test_calibrated_int8_policy_matches_dummy_bf16" time="3.281" />
+    <testcase classname="tests.test_serving" name="test_upstream_image_transforms" time="0.006" />
+    <testcase classname="tests.test_serving" name="test_upstream_quantile_transform_and_tokenization" time="0.005" />
+    <testcase classname="tests.test_serving" name="test_masked_camera_and_bucket_match_trimmed_policy" time="0.019" />
+    <testcase classname="tests.test_serving" name="test_upstream_websocket_client_and_health" time="0.035" />
+    <testcase classname="tests.test_serving" name="test_policy_contracts" time="0.002" />
+    <testcase classname="tests.test_serving" name="test_converted_config_round_trip" time="0.009" />
+    <testcase classname="tests.test_serving" name="test_wire_validates_numeric_arrays" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_upstream_robot_transforms[libero]" time="0.009" />
+    <testcase classname="tests.test_serving" name="test_upstream_robot_transforms[droid]" time="0.002" />
+    <testcase classname="tests.test_serving" name="test_mlx_flags_round_trip" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_fast_preset_resolves_to_measured_options" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_fast_preset_rejects_invalid_options[---fast requires --prefill-calibration]" time="0.001" />
+    <testcase classname="tests.test_serving" name="test_fast_preset_rejects_invalid_options[--prefill-calibration calib.safetensors --steps 2---fast conflicts with --steps]" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_fast_preset_rejects_invalid_options[--steps=10 --prefill-calibration calib.safetensors---fast conflicts with --steps]" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_fast_preset_rejects_invalid_options[--prefill-calibration calib.safetensors --image-keep-ratio 1.0---fast conflicts with --image-keep-ratio]" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_fast_preset_rejects_invalid_options[--prefill-calibration calib.safetensors --bucket 32---fast conflicts with --bucket]" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_mlx_benchmark_records_prompt_geometry[end-to-end]" time="0.142" />
+    <testcase classname="tests.test_serving" name="test_mlx_benchmark_records_prompt_geometry[prepared]" time="0.148" />
+    <testcase classname="tests.test_serving" name="test_metal_shared_modulation_and_short_masked_prefix" time="0.144" />
+    <testcase classname="tests.test_serving" name="test_server_health_during_inference_and_per_result_timing" time="0.004" />
+    <testcase classname="tests.test_serving" name="test_tuned_accepts_explicit_token_bucket" time="0.000" />
+    <testcase classname="tests.test_serving" name="test_split_prefill_reuses_vision_graph_for_different_text_lengths" time="0.144" />
+    <testcase classname="tests.test_serving" name="test_pruned_prefix_matches_masked_reference[0]" time="1.349" />
+    <testcase classname="tests.test_serving" name="test_pruned_prefix_matches_masked_reference[8]" time="0.015" />
+    <testcase classname="tests.test_serving" name="test_towel_rtc_rebases_absolute_targets_to_new_state" time="0.018" />
+    <testcase classname="tests.test_serving" name="test_custom_state_dimensions_and_action_output_transform" time="0.009" />
+    <testcase classname="tests.test_towel_smoke" name="test_towel_export_and_saved_adapter" time="0.000">
+      <skipped type="pytest.skip" message="requires towel demos and a trained adapter">tests/test_towel_smoke.py:11: requires towel demos and a trained adapter</skipped>
+    </testcase>
+    <testcase classname="tests.test_training" name="test_update_freezes_backbone_and_serves_merged_and_unmerged" time="0.551" />
+    <testcase classname="tests.test_training" name="test_lerobot_chunks_prompts_and_stats[v2-images]" time="1.807" />
+    <testcase classname="tests.test_training" name="test_lerobot_chunks_prompts_and_stats[v3-video]" time="3.418" />
+    <testcase classname="tests.test_training" name="test_compiled_adamw_matches_eager_and_rejects_nonfinite[micro_sizes0]" time="4.527" />
+    <testcase classname="tests.test_training" name="test_compiled_adamw_matches_eager_and_rejects_nonfinite[micro_sizes1]" time="0.851" />
+    <testcase classname="tests.test_training" name="test_exported_towel_dataset" time="0.043" />
+    <testcase classname="tests.test_training_parity" name="test_checkpoint_parameter_gradients[cpu-dense-all]" time="0.028" />
+    <testcase classname="tests.test_training_parity" name="test_checkpoint_parameter_gradients[cpu-lora-all]" time="0.016" />
+    <testcase classname="tests.test_training_parity" name="test_checkpoint_parameter_gradients[compiled-lora-all]" time="0.675" />
+    <testcase classname="tests.test_training_parity" name="test_checkpoint_parameter_gradients[compiled-lora-vision]" time="0.136" />
+    <testcase classname="tests.test_training_parity" name="test_checkpoint_parameter_gradients[compiled-lora-vlm]" time="0.018" />
+    <testcase classname="tests.test_training_parity" name="test_checkpoint_parameter_gradients[compiled-lora-prefix]" time="0.015" />
+    <testcase classname="tests.test_training_parity" name="test_checkpoint_parameter_gradients[compiled-lora-mlp]" time="0.013" />
+    <testcase classname="tests.test_training_parity" name="test_openpi_torch_lora_parity[tiny]" time="0.000">
+      <skipped type="pytest.skip" message="could not import 'torch': No module named 'torch'">tests/test_training_parity.py:223: could not import 'torch': No module named 'torch'</skipped>
+    </testcase>
+    <testcase classname="tests.test_training_parity" name="test_openpi_torch_lora_parity[pi05-base]" time="0.000">
+      <skipped type="pytest.skip" message="could not import 'torch': No module named 'torch'">tests/test_training_parity.py:223: could not import 'torch': No module named 'torch'</skipped>
+    </testcase>
+    <testcase classname="tests.test_upstream_model" name="test_upstream_fp32_model" time="0.001">
+      <skipped type="pytest.skip" message="could not import 'flax': No module named 'flax'">tests/test_upstream_model.py:17: could not import 'flax': No module named 'flax'</skipped>
+    </testcase>
+  </testsuite>
+</testsuites>

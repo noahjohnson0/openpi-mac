@@ -51,6 +51,11 @@ range fell below the tuned control's range. The serving option is
 `--tuned --fuse vlm+expert`. The timing record also retains the attempts
 rejected by the idle-system gate.
 
+The full-checkpoint suite at `9bac30b` passed the FP32 layerwise check,
+the 16-input BF16 comparison against PyTorch, and the split-prefill
+comparison against the plain BF16 policy. It ran on the M5 Max with
+`MLX_ENABLE_TF32=0`. [Full test report](../results/prefill_bf16_m5_parity.xml)
+
 ### Reproduce the fixed-shape sweep
 
 Run in Bash from the repository root with the converted checkpoint and
