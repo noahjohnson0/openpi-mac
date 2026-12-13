@@ -31,6 +31,13 @@ from openpi_mac.inference_options import add_mlx_args, parse_mlx_args, policy_fr
 MLX_CKPT = DATA_HOME / "pi05_base_mlx_bf16"
 
 
+def adapter_id(path):
+    if path is None:
+        return None
+    file = path.expanduser()
+    return harness.checkpoint_id(file / "adapter.safetensors" if file.is_dir() else file)
+
+
 def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     """MLX policy from CLI args; shared by the benchmark and bench/fidelity.py."""
     from openpi_mac.mlx_pi.convert import load_pretrained
@@ -48,7 +55,9 @@ def bench_mlx(args) -> tuple[str, dict]:
 def time_mlx_policy(args, pol):
     import mlx.core as mx
 
-    images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
+    state_dim = getattr(args, "state_dim", 8)
+    images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon,
+                                        state_dim=state_dim)
     tokens, key_mask, length, st = pol._prepare_prompt(len(images), PROMPT, state)
     image_tokens = len(images) * pol.image_tokens_per_camera
     prefix_tokens = image_tokens + tokens.shape[-1] if key_mask is None else int(mx.sum(key_mask).item())
@@ -128,7 +137,7 @@ def time_mlx_policy(args, pol):
          "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary,
          "seed": args.seed, "prompt_tokens": prefix_tokens - image_tokens, "prefix_tokens": prefix_tokens,
          "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "image_tokens": image_tokens,
-         "action_dim": pol.model.cfg.action_dim,
+         "action_dim": pol.model.cfg.action_dim, "state_dim": state_dim,
          **dataclasses.asdict(pol.cfg)}
     )
     name = f"mlx_pi05_{args.dtype}_s{args.steps}_c{args.cams}" + (f"_fuse{args.fuse.replace('+', '')}" if args.fuse else "") + (
@@ -196,6 +205,7 @@ def main():
     add_mlx_args(ap)
     ap.add_argument("--checkpoint", type=Path, help="model directory (default: cached pi05_base)")
     ap.add_argument("--cams", type=int, choices=[1, 2, 3], default=3)
+    ap.add_argument("--state-dim", type=int, default=8, help="state dimensions in the synthetic MLX input")
     ap.add_argument("--horizon", type=int, help="action horizon (50 for the base checkpoint, 10 for LIBERO)")
     ap.add_argument("--discrete-state-input", action=argparse.BooleanOptionalAction, default=None,
                     help="include discretized state in the prompt (disable for LIBERO)")
@@ -214,6 +224,8 @@ def main():
     args = parse_mlx_args(ap)
     if args.fast and args.target != "mlx":
         ap.error("--fast requires the MLX target")
+    if not 1 <= args.state_dim <= 32 or (args.state_dim != 8 and args.target != "mlx"):
+        ap.error("--state-dim requires an MLX state dimension from 1 to 32")
     if args.horizon is not None and args.horizon < 1:
         ap.error("--horizon must be positive")
     if args.boundary == "prepared" and (args.target != "mlx" or args.vision != "mlx" or args.ane_gemma):
@@ -224,16 +236,20 @@ def main():
         ap.error("--pipeline requires the MLX policy with --vision ane")
     if args.ane_cameras is not None and (args.vision != "ane" or args.ane_cameras < 1):
         ap.error("--ane-cameras requires --vision ane and a positive count")
+    adapter = adapter_id(args.adapter)
     if args.idle_before:
         time.sleep(args.idle_before)
     before = harness.system_snapshot()
     name, res = {"mlx": bench_mlx, "mps": bench_torch, "cuda": bench_torch}[args.target](args)
+    adapter = adapter_id(args.adapter)
     if args.idle_before:
         res["cold_after_idle_s"] = args.idle_before
     after = harness.system_snapshot()
     checkpoint = MLX_CKPT if args.target == "mlx" and args.dtype == "bfloat16" else CHECKPOINT_DIR
     res.update(checkpoint=harness.checkpoint_id(args.checkpoint or checkpoint), input_seed=args.seed, noise_seed=args.seed,
                round=args.round, attempt=args.attempt, image_shape=[224, 224, 3])
+    if adapter is not None:
+        res["adapter"] = adapter
     harness.record(name + (f"_{args.tag}" if args.tag else ""), res, before, after, out=args.out)
 
 
