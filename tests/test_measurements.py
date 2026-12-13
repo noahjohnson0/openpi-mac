@@ -282,3 +282,11 @@ def test_cuda_timed_sample_coverage(monkeypatch):
     sampler.samples = sampler.samples[:1]
     partial = sampler.summary(0, 10)
     assert partial["samples"] == 1 and not partial["coverage_ok"]
+
+def test_cuda_banner_requires_a_version(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench/openpi_cuda"))
+    from train_updates_openpi import cuda_version
+
+    assert cuda_version("| CUDA Version: 12.8 |") == "12.8"
+    assert cuda_version("| CUDA UMD Version: 13.2 |") == "13.2"
+    assert cuda_version("| CUDA Version: N/A |") is None

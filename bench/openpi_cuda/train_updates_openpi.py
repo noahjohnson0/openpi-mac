@@ -214,6 +214,11 @@ def public_host_manifest(path):
     return public
 
 
+def cuda_version(banner):
+    match = re.search(r"\bCUDA (?:UMD )?Version:\s*(\d+(?:\.\d+)+)(?=\s|\||$)", banner)
+    return match.group(1) if match else None
+
+
 def environment(args):
     import jax
 
@@ -235,8 +240,7 @@ def environment(args):
     head = identity_query() or ""
     gpu = identity_query("--query-gpu=name,driver_version,memory.total,power.limit,pcie.link.gen.max,pcie.link.width.max",
                          "--format=csv,noheader")
-    cuda = next((line.split(key)[1].split()[0] for line in head.splitlines()
-                 for key in ("CUDA UMD Version:", "CUDA Version:") if key in line), None)
+    cuda = cuda_version(head)
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.processor())
     mem_kb = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
