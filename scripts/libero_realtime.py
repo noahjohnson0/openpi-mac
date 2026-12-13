@@ -36,6 +36,11 @@ PAPER_PROTOCOLS = {
 }
 
 
+def _hold_action(gripper):
+    """Hold position in a relative action space while keeping the last gripper command."""
+    return [0.0] * 6 + [gripper]
+
+
 def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, stats, guidance_weight=5.0,
             fixed_handoffs=False):
     """Run one settled episode. Step returns true at success or the step limit.
@@ -43,8 +48,11 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
     A fixed delay advances simulation time while a background request runs. For
     real delay, the reply timestamp sets the number of elapsed 50 ms control
     periods even if rendering runs slower than the logical controller clock.
-    Chunk indexing and the ten-delay forecast follow RTC Algorithm 1. With fixed
-    handoffs, the first request is pulled forward to K-d, so swaps are at K, 2K, ...
+    For measured latency, seed the delay queue in RTC Algorithm 1 with the
+    available overlap (H - s). Prefix padding tracks the actual hold action
+    if the predicted delay outlasts that overlap. The prefix_held counter tracks
+    forecast hold rows sent in RTC requests. With fixed handoffs, the first
+    request is pulled forward to K-d, so swaps are at K, 2K, ...
     including startup, as in FutureRTC's stale-input baseline timeline.
     """
     def request(obs, started):
@@ -63,24 +71,26 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
         stats["delays"].append(steps)
         return steps
 
+    stats.setdefault("prefix_held", 0)
     actions, elapsed = request(observe(), time.perf_counter())
-    forecast = deque([record(elapsed)], maxlen=10)
+    record(elapsed)
+    forecast = deque([len(actions) - replan_steps], maxlen=10)
     cursor = 0
     launch_at = replan_steps
     if fixed_handoffs and strategy != "sync":
         if delay is None or not 0 <= delay <= min(replan_steps, len(actions) - replan_steps):
             raise ValueError("fixed handoffs require a fixed d with 0 <= d <= K and K + d <= H")
         launch_at -= delay
-    hold = [0.0] * 6 + [-1.0]
+    last_gripper = -1.0
 
     def advance():
-        nonlocal cursor
+        nonlocal cursor, last_gripper
         if cursor < len(actions):
             action = actions[cursor].tolist()
-            hold[-1] = action[-1]
+            last_gripper = action[-1]
         else:
             stats["hold_steps"] += 1
-            action = hold
+            action = _hold_action(last_gripper)
         cursor += 1
         return step(action)
 
@@ -96,12 +106,23 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
             cursor = 0
             continue
 
-        if strategy == "rtc" and cursor < len(actions):
-            obs["rtc"] = {
-                "previous_actions": actions[cursor:],
-                "delay": max(forecast),
-                "guidance_weight": guidance_weight,
-            }
+        if strategy == "rtc":
+            predicted_delay = min(max(forecast) if delay is None else delay, len(actions) - 1)
+            prior = actions[cursor:]
+            prefix_held = max(0, predicted_delay - len(prior))
+            if prefix_held:
+                # The final buffered action sets the gripper for the upcoming hold.
+                gripper = prior[-1, -1] if len(prior) else last_gripper
+                held = np.asarray(_hold_action(gripper), dtype=actions.dtype)
+                padding = np.broadcast_to(held, (prefix_held, len(held)))
+                prior = np.concatenate((prior, padding), axis=0)
+                stats["prefix_held"] += prefix_held
+            if len(prior):
+                obs["rtc"] = {
+                    "previous_actions": prior,
+                    "delay": predicted_delay,
+                    "guidance_weight": guidance_weight,
+                }
 
         started = time.perf_counter()
         future = executor.submit(request, obs, started)
@@ -146,7 +167,7 @@ def evaluate_episode(env, initial_state, description, infer, executor, args, ups
         env.seed(args.seed)
     env.reset()
     obs = env.set_init_state(initial_state)
-    stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0}
+    stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0, "prefix_held": 0}
     digest = hashlib.sha256()
     steps = 0
     done = False
@@ -231,8 +252,9 @@ def evaluate(args):
                     row.update(evaluate_episode(env, states[idx], description, client.infer, executor,
                                                 args, upstream, image_tools))
                     print(json.dumps(row), file=output)
-                    logging.info("task=%d episode=%d success=%s steps=%d hold=%d stale=%d",
-                                 task_id, idx, row["success"], row["steps"], row["hold_steps"], row["stale_chunks"])
+                    logging.info("task=%d episode=%d success=%s steps=%d hold=%d stale=%d prefix_held=%d",
+                                 task_id, idx, row["success"], row["steps"], row["hold_steps"], row["stale_chunks"],
+                                 row["prefix_held"])
                     if row["error"] is not None:
                         raise RuntimeError(row["error"])
             finally:
