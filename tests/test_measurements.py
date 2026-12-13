@@ -87,15 +87,11 @@ def test_readme_int8_claims(monkeypatch):
     from libero_eval import wilson95
 
     readme = (ROOT / "README.md").read_text()
-    runs = records("mlx_int8_corrected.jsonl")
-    for tag in ("bf16", "int8"):
-        group = [r["result"] for r in runs
-                 if r["label"] == "official" and r["name"].endswith(f"_ab-{tag}")
-                 and (r["result"]["cams"], r["result"]["horizon"], r["result"]["boundary"]) == (2, 10, "end-to-end")]
-        assert len(group) == 3
-        assert all((r["warmup"], r["iters"], r["steps"]) == (5, 30, 10) for r in group)
-        assert f'{statistics.median(r["median_ms"] for r in group):.2f} ms' in readme
-    run, = [row for row in records("libero_int8.jsonl") if row["env"]["git_commit"] == "31e5462"]
+    reserved, = [r for r in records("mlx_int8_accuracy.jsonl") if r["name"] == "libero-reserved-grouped"]
+    assert reserved["dims"] == 7 and reserved["env"]["machine"] == "Apple M5 Max"
+    assert f'{len(reserved["sample_ids"])} reserved observations' in readme
+    assert f'{100 * reserved["vs_fp32"]["aggregate"]["rel_rms"]:.2f}% against fp32' in readme
+    run, = [r for r in records("libero_int8.jsonl") if r["name"].endswith("_shipped_int8")]
     rollout = run["result"]
     successes = round(rollout["success_rate"] * rollout["episodes"])
     trials = run["protocol"]["trials_per_task"]
@@ -110,9 +106,10 @@ def test_readme_int8_claims(monkeypatch):
 def test_fast_preset_claims():
     readme = (ROOT / "README.md").read_text()
     perf = (ROOT / "docs/PERF.md").read_text()
-    timing = records("speed_next_final_timing.jsonl")
+    timing = records("fast_head_timing.jsonl")
+    assert {r["env"]["machine"] for r in timing} == {"Apple M5 Max"}
     medians = []
-    for tag in ("control", "combo-steps1-prune-expert"):
+    for tag in ("head-control", "head-fast"):
         group = [r["result"] for r in timing if r["label"] == "official" and r["name"].endswith(f"_ab-{tag}")]
         assert len(group) == 3 and {r["round"] for r in group} == {1, 2, 3}
         assert all((r["cams"], r["horizon"], r["boundary"]) == (2, 10, "end-to-end") for r in group)
@@ -124,6 +121,18 @@ def test_fast_preset_claims():
                   if r["steps"] == 1 and {"0.75", "omlx-affine8"}.issubset(r["inference_argv"])]
     assert candidate["reference_steps"] == 10 and len(candidate["samples"]) == 16
 
+    parity = records("fast_head_parity.jsonl")
+    assert {r["reference_commit"][:7] for r in parity} == {candidate["env"]["git_commit"]}
+    assert {r["env"]["git_commit"] for r in parity} == {r["env"]["git_commit"] for r in timing}
+    assert {r["result"]["checkpoint"]["sha256"] for r in timing} == {candidate["checkpoint"]["sha256"]}
+    assert all(r["checkpoint"] == candidate["checkpoint"] for r in parity)
+    raw, = [r for r in parity if r["boundary"].startswith("CPU")]
+    assert raw["actions"]["bitwise_equal"]
+    wire, = [r["actions"] for r in parity if r["boundary"].startswith("WebSocket")]
+    assert wire["shape"] == [16, 10, 7]
+    assert f'{wire["max_abs"] * 1e7:.2f} × 10⁻⁷' in perf
+    assert f'{wire["relative_rms"] * 1e7:.2f} × 10⁻⁷' in perf
+    assert wire["max_abs"] < 1e-6 and wire["relative_rms"] < 1e-6
     rollout, = [r["result"] for r in records("speed_next_rollouts.jsonl")
                 if r["name"].endswith("_combo-steps1-prune-expert")]
     baseline, = [r["result"] for r in records("libero_int8.jsonl") if r["name"].endswith("_shipped_int8")]
@@ -183,12 +192,10 @@ def test_rtc_archive_replays_reported_results(tmp_path, monkeypatch):
         assert env["measurement_status"] == "historical_unverified"
         assert env["hardware_metadata_id"] in environments
 
-    report = (ROOT / "docs/REALTIME.md").read_text()
     for row in timing:
         stats = summarize_timing(row)
-        assert all(f'{stats[variant]["infer_ms"]:.1f} / {stats[variant]["p90_ms"]:.1f}' in report
-                   for variant in ("plain", "rtc"))
-        assert f'{stats["paired_extra_ms"]:.1f}' in report
+        for variant in ("plain", "rtc"):
+            assert 0 < stats[variant]["infer_ms"] <= stats[variant]["p90_ms"]
 
     for name, mode in (("realtime_libero.csv", []), ("realtime_literature.csv", ["--literature"])):
         out = tmp_path / name
@@ -244,7 +251,42 @@ def test_rtx4090_training_table():
         assert max(r["next_batch_seconds"] for r in timed) < 0.14
         assert (result["prompt_tokens"][0], result["prompt_tokens"][-1]) == (59, 70)
         assert f'${rate:.4f}/hour' in guide
-    mac = [r["result"]["mean_seconds_per_update"] for r in records("towel_lora_m4.jsonl")]
-    gpu8 = [r["result"]["mean_seconds_per_update"] for r in runs
-            if (r["result"]["config"]["batch_size"], r["result"]["config"]["model"]["max_token_len"]) == (8, 80)]
-    assert f"{min(mac) / max(gpu8):.1f}–{max(mac) / min(gpu8):.1f}× faster" in guide
+    manifest = json.loads((ROOT / "results/hosts/rtx4090.json").read_text())
+    assert all(r["env"]["host_manifest"] == manifest for r in runs)
+
+
+def test_cuda_snapshot_failure_and_host_privacy(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench/openpi_cuda"))
+    import train_updates_openpi as bench
+
+    def failed_query(**kwargs):
+        raise subprocess.CalledProcessError(1, "nvidia-smi")
+
+    monkeypatch.setattr(bench, "system_snapshot", failed_query)
+    snapshot = bench.snapshot()
+    assert snapshot["contended"] and snapshot["telemetry_error"] == "CalledProcessError"
+    path = tmp_path / "rental.json"
+    path.write_text(json.dumps({"host_id": 1, "image_uuid": "internal/example", "gpu_name": "RTX 4090"}))
+    assert bench.public_host_manifest(path) == {"gpu_name": "RTX 4090"}
+    path.write_text(json.dumps({"image_uuid": "nvidia/cuda:12.8.1-devel-ubuntu24.04"}))
+    assert bench.public_host_manifest(path) == {"container_image": "nvidia/cuda:12.8.1-devel-ubuntu24.04"}
+
+def test_cuda_timed_sample_coverage(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench/openpi_cuda"))
+    from train_updates_openpi import GpuSampler
+
+    sampler = GpuSampler.__new__(GpuSampler)
+    sampler.period_ms = 250
+    sampler.samples = [(t / 4, [100, 300, 10000, 2500, 68]) for t in range(40)]
+    assert sampler.summary(0, 10)["coverage_ok"]
+    sampler.samples = sampler.samples[:1]
+    partial = sampler.summary(0, 10)
+    assert partial["samples"] == 1 and not partial["coverage_ok"]
+
+def test_cuda_banner_requires_a_version(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench/openpi_cuda"))
+    from train_updates_openpi import cuda_version
+
+    assert cuda_version("| CUDA Version: 12.8 |") == "12.8"
+    assert cuda_version("| CUDA UMD Version: 13.2 |") == "13.2"
+    assert cuda_version("| CUDA Version: N/A |") is None

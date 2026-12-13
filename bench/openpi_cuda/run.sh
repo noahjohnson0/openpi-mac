@@ -12,12 +12,14 @@ export XLA_PYTHON_CLIENT_MEM_FRACTION=0.95
 cd "$work/openpi"
 [ -f "$HF_LEROBOT_HOME/local/towel/meta/episodes_stats.jsonl" ] ||
     .venv/bin/python "$here/prepare_towel.py" --src "$src" --dst "$HF_LEROBOT_HOME/local/towel" --episodes "${EPISODES:-2}"
+failed=0
 for b in "${batches[@]}"; do
     .venv/bin/python "$here/train_updates_openpi.py" --repo-id local/towel --assets "$work/assets" \
         --scratch "$work/scratch" --records "$records" --host-manifest "$manifest" --source-commit "$commit" \
         --checkpoint-digest "$work/pi05_base_params.sha256" --batch-size "$b" \
-        --max-token-len "${MAX_TOKEN_LEN:-80}" --warmup 5 --iters 30 || echo "batch $b failed (recorded)"
+        --max-token-len "${MAX_TOKEN_LEN:-80}" --warmup 5 --iters 30 || failed=1
 done
-# Verify: one record per batch size was appended.
+# A failed process may have exited before writing its record.
+if ((failed)); then exit 1; fi
 tail -n "${#batches[@]}" "$records" | .venv/bin/python -c \
     'import json,sys; [print(r["name"], r["label"], r["result"].get("mean_seconds_per_update")) for r in map(json.loads, sys.stdin)]'
