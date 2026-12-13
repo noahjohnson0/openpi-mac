@@ -255,6 +255,52 @@ def test_rtx4090_training_table():
     assert all(r["env"]["host_manifest"] == manifest for r in runs)
 
 
+def test_rtx4090_inference_table():
+    import hashlib
+
+    perf = (ROOT / "docs/PERF.md").read_text()
+    runs = records("cuda_4090_inference.jsonl")
+    manifest = json.loads((ROOT / "results/hosts/rtx4090_inference.json").read_text())
+    assert len(runs) == 6 and all(r["label"] == "official" and not r["label_reasons"] for r in runs)
+    for record in runs:
+        result, env = record["result"], record["env"]
+        assert env["host_manifest"] == manifest and env["openpi_git_commit"].startswith("215abfb")
+        script = subprocess.check_output(
+            ["git", "show", f'{env["git_commit"]}:bench/openpi_cuda/infer_openpi.py'], cwd=ROOT)
+        assert hashlib.sha256(script).hexdigest() == env["script_sha256"]
+        assert (result["config"], result["cams"], result["horizon"], result["steps"]) == ("pi05_libero", 2, 10, 10)
+        assert result["prompt_tokens"] == 12 and result["text_positions"] == 200
+        assert result["warmup"] == 5 and len(result["latencies_ms"]) == result["iters"] == 100
+        assert result["deterministic"] and result["gpu_during_timed_calls"]["coverage_ok"]
+    rows = {"two-slot": ("two-slot", 512), "three-slot": ("LIBERO layout", 768)}
+    for layout, (label, tokens) in rows.items():
+        group = [r["result"] for r in runs if r["result"]["layout"] == layout]
+        assert len(group) == 3 and {r["round"] for r in group} == {1, 2, 3}
+        assert {r["image_tokens"] for r in group} == {tokens}
+        times = [r["median_ms"] for r in group]
+        assert (f"| RTX 4090 | openpi JAX bf16, {label} | `pi05_libero` | {tokens} | 200 | "
+                f"{statistics.median(times):.2f} ({min(times):.2f}–{max(times):.2f}) | Official |") in perf
+    mac = (
+        ("mlx_m5_max.jsonl", lambda r: r["name"].endswith("_ab-base"), "MLX plain bf16 | `pi05_base` | 512 | 32"),
+        ("mlx_int8_corrected.jsonl", lambda r: r["name"].endswith("_ab-bf16")
+         and r["env"]["git_commit"] == "e1e7206", "MLX tuned bf16 | `pi05_base` | 512 | 12"),
+        ("fast_head_timing.jsonl", lambda r: r["name"].endswith("_ab-head-control"),
+         "MLX corrected INT8 prefill | `pi05_libero` | 512 | 12"),
+    )
+    for name, select, cells in mac:
+        group = [r["result"] for r in records(name) if r["label"] == "official" and select(r)
+                 and (r["result"]["cams"], r["result"]["horizon"], r["result"]["steps"]) == (2, 10, 10)
+                 and r["result"]["boundary"] != "prepared"]
+        assert len(group) == 3 and {r["prompt_tokens"] for r in group} == {12}
+        times = [r["median_ms"] for r in group]
+        assert (f"| M5 Max Mac Studio | {cells} | "
+                f"{statistics.median(times):.2f} ({min(times):.2f}–{max(times):.2f}) | Official |") in perf
+    gpu = [r["result"]["gpu_during_timed_calls"] for r in runs]
+    assert f'{min(round(g["gpu_util_pct_mean"]) for g in gpu)}–{max(round(g["gpu_util_pct_mean"]) for g in gpu)}% utilization' in perf
+    assert f'{min(round(g["power_w_mean"]) for g in gpu)}–{max(round(g["power_w_mean"]) for g in gpu)} W' in perf
+    assert f'${manifest["dph_total"]:.4f}/hour' in perf
+
+
 def test_cuda_snapshot_failure_and_host_privacy(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "bench/openpi_cuda"))
     import train_updates_openpi as bench
