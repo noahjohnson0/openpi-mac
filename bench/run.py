@@ -133,7 +133,7 @@ def time_mlx_policy(args, pol):
     res.update(
         {"framework": "mlx", "dtype": args.dtype, "steps": args.steps, "cams": args.cams, "fuse": args.fuse,
          "quant": args.quant, "kn": args.kn,
-         "compile": not args.no_compile, "token_bucket": args.bucket,
+         "compile": not args.no_compile,
          "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary,
          "seed": args.seed, "prompt_tokens": prefix_tokens - image_tokens, "prefix_tokens": prefix_tokens,
          "stored_prefix_tokens": tokens.shape[-1] + image_tokens, "image_tokens": image_tokens,

@@ -21,7 +21,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--kn", nargs="?", const="expert", choices=parts, default=None,
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
     ap.add_argument("--adapter", type=Path, help="merge a trainer LoRA checkpoint file or directory before tuning")
-    ap.add_argument("--bucket", type=int, default=32)
+    ap.add_argument("--bucket", type=int, help="pad text to this multiple (default: 32, or 0 with --tuned)")
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--tuned", action="store_true", help="use the tuned MLX inference preset")
     ap.add_argument("--fast", action="store_true",
@@ -61,6 +61,8 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
     args = parser.parse_args(argv, namespace=argparse.Namespace(**dict.fromkeys(settings, unset)))
     if args.fast and args.prefill_calibration is None:
         parser.error("--fast requires --prefill-calibration")
+    if args.fast and args.bucket not in (None, 0):
+        parser.error("--fast conflicts with --bucket")
     for name, value in settings.items():
         supplied = getattr(args, name)
         if args.fast:
@@ -70,6 +72,12 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
         elif supplied is unset:
             setattr(args, name, parser.get_default(name))
     return args
+
+
+def token_bucket(args) -> int:
+    if args.bucket is not None:
+        return args.bucket
+    return 0 if args.tuned else 32
 
 
 def policy_from_options(model, args, discrete_state_input=None, *, lerobot_preprocessing=False, adapter=None):
@@ -110,7 +118,7 @@ def policy_from_options(model, args, discrete_state_input=None, *, lerobot_prepr
         raise ValueError("--ane-cameras requires --vision ane")
     ane_model = args.ane_model if args.vision == "ane" else None
     return Policy(model, cfg=PolicyConfig(
-        num_steps=args.steps, compile=not args.no_compile, token_bucket=0 if args.tuned else args.bucket,
+        num_steps=args.steps, compile=not args.no_compile, token_bucket=token_bucket(args),
         discrete_state_input=discrete_state_input, lerobot_preprocessing=lerobot_preprocessing,
         expert_attention=args.expert_attention or ("packed" if args.tuned else "plain"),
         expert_linear=args.expert_linear,

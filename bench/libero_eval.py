@@ -34,7 +34,7 @@ import harness  # noqa: E402
 from openpi_mac.config import DATA_HOME, TOKENIZER_PATH
 from openpi_mac.serving.policy import find_norm_stats
 from openpi_mac.tokenizer import PaligemmaTokenizer
-from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
+from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args, token_bucket
 
 MAC = Path(__file__).resolve().parents[1]  # this repository
 OPENPI = MAC / "third_party/openpi"  # upstream openpi, pinned as a git submodule
@@ -201,7 +201,7 @@ def main() -> None:
                                 "boundary": "closed-loop simulator episodes", **assets,
                                 "libero_commit": libero_commit, "discrete_state_input": False,
                                 "siglip_gelu_fp32": args.siglip_gelu_fp32 and not args.tuned,
-                                "compile": not args.no_compile, "token_bucket": 0 if args.tuned else args.bucket,
+                                "compile": not args.no_compile, "token_bucket": token_bucket(args),
                                 "num_steps": args.steps, "quant": args.quant, "inference_argv": inference_arguments(args),
                                 "task_ids": args.task_ids, "parallel": args.parallel,
                                 "server_seed": args.seed, "client_seed": 7, "replan_steps": 5},

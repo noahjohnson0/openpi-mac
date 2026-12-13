@@ -470,6 +470,7 @@ def test_fast_preset_resolves_to_measured_options():
     ("--prefill-calibration calib.safetensors --steps 2", "--fast conflicts with --steps"),
     ("--steps=10 --prefill-calibration calib.safetensors", "--fast conflicts with --steps"),
     ("--prefill-calibration calib.safetensors --image-keep-ratio 1.0", "--fast conflicts with --image-keep-ratio"),
+    ("--prefill-calibration calib.safetensors --bucket 32", "--fast conflicts with --bucket"),
 ])
 def test_fast_preset_rejects_invalid_options(flags, error, capsys):
     import argparse
@@ -577,14 +578,34 @@ def test_server_health_during_inference_and_per_result_timing():
     assert len(thread_ids) == 2 and thread_ids[0] == thread_ids[1]
 
 
+def test_tuned_accepts_explicit_token_bucket():
+    import argparse
+    from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args, token_bucket
+
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    assert token_bucket(parse_mlx_args(parser, [])) == 32
+    assert token_bucket(parse_mlx_args(parser, ["--tuned"])) == 0
+    explicit = parse_mlx_args(parser, ["--tuned", "--bucket", "16"])
+    assert token_bucket(explicit) == 16
+    assert parse_mlx_args(parser, inference_arguments(explicit)) == explicit
+
+
 def test_split_prefill_reuses_vision_graph_for_different_text_lengths():
     from openpi_mac.sample import fixed_inputs
 
     mx.random.seed(13)
     model = Pi0(dummy_config(dtype="float32"))
     cfg = PolicyConfig(num_steps=1, token_bucket=0)
+    class TracedPolicy(Policy):
+        vision_traces = 0
+
+        def _encode(self, images):
+            self.vision_traces += 1
+            return super()._encode(images)
+
     plain = Policy(model, _Tok(), cfg)
-    split = Policy(model, _Tok(), dataclasses.replace(cfg, split_prefill=True))
+    split = TracedPolicy(model, _Tok(), dataclasses.replace(cfg, split_prefill=True))
     images, state, _ = fixed_inputs(cams=3)
     pixels, tokens, _, _, _ = plain.prepare(images, "test", state)
     for text in (tokens, mx.concatenate([tokens, tokens], axis=-1)):
@@ -592,6 +613,7 @@ def test_split_prefill_reuses_vision_graph_for_different_text_lengths():
         mx.eval(expected, actual)
         for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
             np.testing.assert_array_equal(np.asarray(actual_tensor), np.asarray(expected_tensor))
+    assert split.vision_traces == 1
 
 
 @pytest.mark.parametrize("bucket", [0, 8])
