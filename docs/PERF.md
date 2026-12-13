@@ -20,6 +20,64 @@ These are baseline timings for the synthetic `pi05_base` workload. The original 
 
 On the same three-camera, horizon-50, ten-step bf16 workload, storing all expert projections in KN layout increased the median, as did padding expert GEMMs to 65 rows. Splitting attention into segments and updating a suffix KV buffer also failed to improve the plain baseline. The individual-option sweeps include the losing variants, interleaved baselines and contended attempts. Historical options that were subsequently removed can be run at the standalone revision on each record. [All experiment attempts](../results/mlx_m5_max_experiments.jsonl) · [Historical driver and commands](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md)
 
+## Compiled BF16 prefill with three cameras
+
+The fixed workload uses the public `pi05_base` checkpoint and a deterministic
+synthetic LoRA merged before inference. It uses three 224 × 224 images,
+a 14-dimensional state, horizon 20, 68 valid text tokens, and ten flow
+steps. The tuned control encodes the three images as a single SigLIP batch
+and computes the prefix K/V once for all denoise steps.
+
+The end-to-end boundary starts with CPU images, text, normalized state and
+fixed noise, and ends with the raw CPU action chunk. On the M5 Max Mac
+Studio, MLX and mlx-metal 0.32.4 ran three official interleaved rounds
+with five warmups and 30 timed calls per run at `23cd5cc`. The table
+uses the median and range of the run medians. The p90 and prefill
+columns are medians of the corresponding run statistics.
+[Raw timing records](../results/prefill_bf16_m5_timing.jsonl)
+
+| Configuration | End-to-end p50 (range), ms | End-to-end p90, ms | Prefill p50, ms |
+|---|---:|---:|---:|
+| Tuned control | 103.96 (103.93–103.98) | 104.07 | 79.36 |
+| Fuse Gemma prefix projections | 103.54 (103.50–103.65) | 103.70 | 78.79 |
+| Force fused Gemma SDPA | 105.22 (105.09–105.25) | 105.38 | 80.54 |
+| Compile vision independently | 104.10 (104.03–104.12) | 104.26 | 79.43 |
+| Store Gemma prefix weights in NK layout | 104.54 (104.52–104.57) | 104.72 | 79.74 |
+| Use native-width SigLIP heads | 104.11 (104.04–104.12) | 104.24 | 79.48 |
+
+The tested fusion combines Q/K/V and gate/up projections and keeps the same
+BF16 matmul policy. It is the only fixed-shape variant whose end-to-end
+range fell below the tuned control's range. The serving option is
+`--tuned --fuse vlm+expert`. The timing record also retains the attempts
+rejected by the idle-system gate.
+
+### Reproduce the fixed-shape sweep
+
+Run in Bash from the repository root with the converted checkpoint and
+tokenizer in the model cache. The fixture generator creates only a synthetic
+adapter for this experiment.
+
+```bash
+git switch --detach 23cd5cc
+uv sync --locked --python 3.12 --group dev
+export PYTHONPATH="$PWD/src:$PWD/bench"
+unset MLX_ENABLE_TF32
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+lock="$cache/gpu.lock"
+mkdir -p .scratch/fixture
+flock "$lock" .venv/bin/python -c \
+    'from pathlib import Path; from rtc_verify import synthesize; synthesize(Path(".scratch/fixture"))'
+adapter=".scratch/fixture/adapter.safetensors"
+printf -v common '%q ' --adapter "$adapter" --cams 3 --horizon 20 --state-dim 14 --discrete-state-input --seed 0
+printf -v core '%q ' --fuse expert --fused-vlm-norm --fused-expert-residual \
+    --expert-attention packed --siglip-bf16-gelu --evaluation overlap
+flock "$lock" .venv/bin/python -u bench/ab.py --lock-held --rounds 3 --official \
+    --max-retries 36 --idle-before 5 --no-fidelity --out .scratch/prefill_timing.jsonl \
+    "tuned=$common --tuned" "fused-sdpa=$common --tuned --fused-prefix-attention" \
+    "split-prefill=$common --tuned --split-prefill" "nk-layout=$common$core --bucket 0 --siglip-pad-heads" \
+    "native-vision=$common$core --kn vlm --bucket 0" "fused-vlm=$common --tuned --fuse vlm+expert"
+```
+
 ## Shipped inference settings
 
 The server, rollout runner and MLX benchmark share the [same option parser and policy construction](../src/openpi_mac/inference_options.py). To reproduce the historical plain computation, pass `--siglip-bf16-gelu`. The current default evaluates this activation in fp32. For the tuned computation, add the following options to the same command.
