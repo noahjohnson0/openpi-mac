@@ -206,6 +206,36 @@ def test_rtc_archive_replays_reported_results(tmp_path, monkeypatch):
         assert out.read_bytes() == (archive / name).read_bytes()
 
 
+def test_rtc_current_records_are_official_and_replay_the_summary(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    from rtc_report import summarize_timing
+
+    current = ROOT / "results/rtc-current"
+    runs = records("rtc-current/realtime_runs.jsonl")
+    timing, = records("rtc-current/realtime_inference.jsonl")
+    assert {(r["phase"], r["run_id"]) for r in runs} >= {
+        ("fixed", f"{suite}-{s}-{d}") for suite in ("libero_10", "libero_spatial")
+        for s, d in [("sync", 0)] + [(s, d) for d in (0, 2, 4, 6, 8) for s in ("naive", "rtc")]}
+    for row in runs:
+        assert row["run"]["measurement_status"] == "official", (row["phase"], row["run_id"])
+        assert row["run"]["system_before"]["gpu_util_pct"] == 0 and not row["env"]["git_dirty"]
+        assert row["run"]["returncode"] == 0
+    assert all(r["parity"]["match"] for r in runs if r["phase"] == "parity")
+    assert timing["measurement_status"] == "official"
+    stats = summarize_timing(timing)
+    assert 0 < stats["plain"]["infer_ms"] < stats["rtc"]["infer_ms"]
+
+    out = tmp_path / "realtime_libero.csv"
+    subprocess.run([
+        sys.executable, str(ROOT / "bench/rtc_report.py"), "--current",
+        "--records", str(current / "realtime_runs.jsonl"),
+        "--timing-records", str(current / "realtime_inference.jsonl"), "--out", str(out),
+    ], cwd=ROOT, check=True, capture_output=True)
+    assert out.read_bytes() == (current / "realtime_libero.csv").read_bytes()
+
+
 def test_towel_training_smoke_table():
     guide = (ROOT / "docs/TRAINING.md").read_text()
     for record in records("towel_lora_m4.jsonl"):
