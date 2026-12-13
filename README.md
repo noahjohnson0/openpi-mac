@@ -30,7 +30,7 @@ The preset changes the numerical behavior of the policy. Its **mean relative RMS
 
 The full study covers the calibrated INT8 serving options, both timing boundaries, same-machine FlashRT results and the historical MLX bf16 experiments. [INT8 investigation](docs/PERF.md#int8-fidelity-investigation) · [Performance study](docs/PERF.md) · [Measurement index](results/README.md)
 
-The MLX server supports inference-time Real-Time Chunking and a towel-folding schema for compatible checkpoints and adapters. The LIBERO client offers fixed-delay, measured-delay and paper-aligned schedules. [RTC protocol, raw records, and serving examples](docs/REALTIME.md)
+The MLX server supports inference-time Real-Time Chunking and a towel-folding schema for compatible checkpoints and adapters. The LIBERO client offers fixed-delay, measured-delay and paper-aligned schedules. The published RTC benchmarks predate the current executor and need to be remeasured. [RTC protocol, raw records, and serving examples](docs/REALTIME.md)
 
 ## Run it
 

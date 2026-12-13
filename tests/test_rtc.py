@@ -95,7 +95,8 @@ def test_served_rtc_controls_overlap_and_preserves_committed_robot_actions():
         infer(previous, 2, -1)
 
 
-def run_controller(strategy, delay, stop_after, latency=None, *, horizon=10, stride=5, fixed_handoffs=False):
+def run_controller(strategy, delay, stop_after, latency=None, *, horizon=10, stride=5, fixed_handoffs=False,
+                   prepare_reply=None):
     actions, observations = [], []
     stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0}
 
@@ -105,6 +106,8 @@ def run_controller(strategy, delay, stop_after, latency=None, *, horizon=10, str
         chunk = np.zeros((horizon, 7))
         chunk[:, 0] = np.arange(first, first + horizon)
         chunk[:, -1] = 1
+        if prepare_reply is not None:
+            prepare_reply(obs, chunk)
         return {"actions": chunk}
 
     def step(action):
@@ -142,7 +145,7 @@ def test_futurertc_fixed_handoffs_include_startup(delay):
     assert [o["step"] for o in obs] == [0, 25 - delay, 50 - delay]
     np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"][:, 0], np.arange(25 - delay, 50))
     np.testing.assert_array_equal(obs[2]["rtc"]["previous_actions"][:, 0], np.arange(125, 150))
-    assert stats["hold_steps"] == stats["stale_chunks"] == 0
+    assert stats["hold_steps"] == stats["stale_chunks"] == stats["prefix_held"] == 0
 
 
 def test_alignment_and_measured_delay(monkeypatch):
@@ -151,8 +154,8 @@ def test_alignment_and_measured_delay(monkeypatch):
     np.testing.assert_array_equal(actions[:, 0], [0, 1, 2, 3, 4, 5, 6, 102, 103, 104, 105, 106])
     assert [o["step"] for o in obs] == [0, 5, 10]
     np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"][:, 0], [5, 6, 7, 8, 9])
-    assert obs[1]["rtc"]["delay"] == 0
-    assert obs[2]["rtc"]["delay"] == 2
+    assert obs[1]["rtc"]["delay"] == 5
+    assert obs[2]["rtc"]["delay"] == 5
     assert stats["delays"][1:] == [2, 2]
 
 
@@ -166,6 +169,49 @@ def test_exhausted_buffer_uses_hold_and_drops_stale_chunks(delay, expected, hold
     np.testing.assert_array_equal(actions[:, -1], 1)
     assert stats["hold_steps"] == holds
     assert stats["stale_chunks"] == stale
+    assert stats["prefix_held"] == 0
+
+
+def test_rtc_handoff_after_hold_uses_the_executed_prefix():
+    horizon, stride, delay = 20, 18, 17
+    handoff = stride + delay
+
+    def prepare_reply(obs, chunk):
+        if "rtc" not in obs:
+            chunk[:, -1] = np.linspace(-1, 0.75, horizon)
+            return
+        # Model a reply that continues from the last committed action.
+        rtc = obs["rtc"]
+        prior = rtc["previous_actions"]
+        frozen = min(len(prior), rtc["delay"])
+        chunk[:frozen] = prior[:frozen]
+        chunk[frozen:] = prior[frozen - 1]
+
+    actions, obs, stats = run_controller(
+        "rtc", delay, handoff + 1, horizon=horizon, stride=stride, prepare_reply=prepare_reply,
+    )
+    held = np.array([0.0] * 6 + [0.75])
+    np.testing.assert_array_equal(actions[handoff - 1], held)
+    np.testing.assert_array_equal(actions[handoff], held)
+    assert obs[1]["rtc"]["delay"] == delay
+    np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"], actions[stride:handoff])
+    assert stats["hold_steps"] == stats["prefix_held"] == handoff - horizon
+
+
+def test_rtc_caps_forecast_and_guides_from_hold_after_stale_reply():
+    def prepare_reply(obs, chunk):
+        chunk[:, -1] = 0.5 if obs["step"] == 0 else -1
+
+    actions, obs, stats = run_controller("rtc", 25, 38, horizon=20, stride=12, prepare_reply=prepare_reply)
+    held = np.array([0.0] * 6 + [0.5])
+    assert [o["step"] for o in obs] == [0, 12, 37]
+    assert [o["rtc"]["delay"] for o in obs[1:]] == [19, 19]
+    np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"], actions[12:31])
+    np.testing.assert_array_equal(obs[2]["rtc"]["previous_actions"], np.tile(held, (19, 1)))
+    np.testing.assert_array_equal(actions[-1], held)
+    assert stats["prefix_held"] == 11 + 19
+    assert stats["hold_steps"] == 18 and stats["stale_chunks"] == 1
+    assert stats["delays"] == [25, 25, 25]
 
 
 def test_tuned_towel_adapter_can_guide_on_fixed_prefix(tmp_path, monkeypatch):
