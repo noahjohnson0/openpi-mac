@@ -114,7 +114,16 @@ def literature_rows(root, protocol, machine, trials, records=None):
         yield collect(delay, PAPER_SUITES)
 
 
-def planned_runs(m4_pro, m5_max):
+def planned_runs(m4_pro, m5_max, current=False):
+    if current:  # one machine ran the whole fixed-delay and measured-latency protocol
+        for suite in SUITES:
+            yield m5_max, "m5-max", suite, "sync", 0
+            for delay in DELAYS:
+                for strategy in STRATEGIES[1:]:
+                    yield m5_max, "m5-max", suite, strategy, delay
+            for strategy in STRATEGIES:
+                yield m5_max, "m5-max", suite, strategy, None
+        return
     for suite in SUITES:
         yield m4_pro, "m4-pro", suite, "sync", 0
         for delay in DELAYS:
@@ -155,10 +164,16 @@ def main():
     parser.add_argument("--timing-records", type=Path, help="committed paired timing JSONL")
     parser.add_argument("--literature", action="store_true", help="aggregate fixed-handoff probes from dN subdirs")
     parser.add_argument("--trials", type=int, default=2, help="expected trials per task in the literature phases")
+    parser.add_argument("--current", action="store_true",
+                        help="the current protocol: fixed and measured phases both on the m5-max tree or records")
     parser.add_argument("--out", type=Path, required=True, help="success-rate CSV")
     args = parser.parse_args()
-    if not args.records and (not args.m4_pro or not args.m5_max):
+    if args.current and (args.literature or args.m4_pro):
+        parser.error("--current aggregates one m5-max tree; drop --literature and --m4-pro")
+    if not args.records and not args.current and (not args.m4_pro or not args.m5_max):
         parser.error("supply --records or both --m4-pro and --m5-max")
+    if args.current and not args.records and not args.m5_max:
+        parser.error("--current needs --m5-max or --records")
     records = None
     if args.records:
         records = {}
@@ -178,7 +193,7 @@ def main():
     else:
         rows = [summarize(directory, machine=machine, suite=suite, strategy=strategy, delay=delay, expected=20,
                           records=records)
-                for directory, machine, suite, strategy, delay in planned_runs(m4_pro, m5_max)]
+                for directory, machine, suite, strategy, delay in planned_runs(m4_pro, m5_max, args.current)]
     with args.out.open("w", newline="") as out:
         writer = csv.DictWriter(out, rows[0], lineterminator="\n")
         writer.writeheader()
@@ -190,7 +205,7 @@ def main():
         else:
             timing = {machine: json.loads(path.read_text()) for machine, directory in (("m4-pro", m4_pro), ("m5-max", m5_max))
                       if (path := directory / "timing/timing.json").exists()}
-        for machine in ("m4-pro", "m5-max"):
+        for machine in ("m5-max",) if args.current else ("m4-pro", "m5-max"):
             print(json.dumps({"machine": machine, "timing": summarize_timing(timing.get(machine))}))
 
 
