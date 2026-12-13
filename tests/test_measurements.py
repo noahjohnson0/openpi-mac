@@ -128,6 +128,11 @@ def test_fast_preset_claims():
     assert all(r["checkpoint"] == candidate["checkpoint"] for r in parity)
     raw, = [r for r in parity if r["boundary"].startswith("CPU")]
     assert raw["actions"]["bitwise_equal"]
+    wire, = [r["actions"] for r in parity if r["boundary"].startswith("WebSocket")]
+    assert wire["shape"] == [16, 10, 7]
+    assert f'{wire["max_abs"] * 1e7:.2f} × 10⁻⁷' in perf
+    assert f'{wire["relative_rms"] * 1e7:.2f} × 10⁻⁷' in perf
+    assert wire["max_abs"] < 1e-6 and wire["relative_rms"] < 1e-6
     rollout, = [r["result"] for r in records("speed_next_rollouts.jsonl")
                 if r["name"].endswith("_combo-steps1-prune-expert")]
     baseline, = [r["result"] for r in records("libero_int8.jsonl") if r["name"].endswith("_shipped_int8")]
@@ -248,3 +253,20 @@ def test_rtx4090_training_table():
         assert f'${rate:.4f}/hour' in guide
     manifest = json.loads((ROOT / "results/hosts/rtx4090.json").read_text())
     assert all(r["env"]["host_manifest"] == manifest for r in runs)
+
+
+def test_cuda_snapshot_failure_and_host_privacy(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench/openpi_cuda"))
+    import train_updates_openpi as bench
+
+    def failed_query(**kwargs):
+        raise subprocess.CalledProcessError(1, "nvidia-smi")
+
+    monkeypatch.setattr(bench, "system_snapshot", failed_query)
+    snapshot = bench.snapshot()
+    assert snapshot["contended"] and snapshot["telemetry_error"] == "CalledProcessError"
+    path = tmp_path / "rental.json"
+    path.write_text(json.dumps({"host_id": 1, "image_uuid": "internal/example", "gpu_name": "RTX 4090"}))
+    assert bench.public_host_manifest(path) == {"gpu_name": "RTX 4090"}
+    path.write_text(json.dumps({"image_uuid": "nvidia/cuda:12.8.1-devel-ubuntu24.04"}))
+    assert bench.public_host_manifest(path) == {"container_image": "nvidia/cuda:12.8.1-devel-ubuntu24.04"}

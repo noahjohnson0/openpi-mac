@@ -12,5 +12,6 @@
   "pci_gen": 4.0,
   "gpu_lanes": 8,
   "os_version": "22.04",
-  "dph_total": 0.48592592592592593
+  "dph_total": 0.48592592592592593,
+  "container_image": "nvidia/cuda:12.8.1-devel-ubuntu24.04"
 }

@@ -21,9 +21,11 @@ import functools
 import hashlib
 import importlib.metadata as md
 import json
+import math
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import threading
@@ -93,22 +95,30 @@ class GpuSampler:
 
     def __init__(self, period_ms=250):
         self.samples = []
-        self.proc = subprocess.Popen(
-            ["nvidia-smi", f"--query-gpu={','.join(SMI_FIELDS)}", "--format=csv,noheader,nounits",
-             f"-lms={period_ms}"], stdout=subprocess.PIPE, text=True)
+        self.proc = None
+        try:
+            self.proc = subprocess.Popen(
+                ["nvidia-smi", f"--query-gpu={','.join(SMI_FIELDS)}", "--format=csv,noheader,nounits",
+                 f"-lms={period_ms}"], stdout=subprocess.PIPE, text=True)
+        except OSError:
+            return
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
 
     def _read(self):
         for line in self.proc.stdout:
             try:
-                self.samples.append((time.perf_counter(), [float(v) for v in line.split(",")]))
+                values = [float(v) for v in line.split(",")]
+                if len(values) == len(SMI_FIELDS) and all(map(math.isfinite, values)):
+                    self.samples.append((time.perf_counter(), values))
             except ValueError:
                 pass
 
     def stop(self):
-        self.proc.terminate()
-        self.proc.wait()
+        if self.proc is not None:
+            self.proc.terminate()
+            self.proc.wait()
+            self.thread.join()
 
     def summary(self, start, end):
         rows = [v for t, v in self.samples if start <= t <= end]
@@ -124,10 +134,19 @@ class GpuSampler:
 
 
 def smi(*query):
-    return subprocess.run(["nvidia-smi", *query], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["nvidia-smi", *query], capture_output=True, text=True, check=True, timeout=10).stdout.strip()
 
 
 def snapshot(*, before_updates=False):
+    try:
+        return system_snapshot(before_updates=before_updates)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"time": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+                "telemetry_error": type(exc).__name__, "contended": True,
+                "contention_reasons": ["system snapshot unavailable"]}
+
+
+def system_snapshot(*, before_updates):
     """Contention check: other GPU compute processes, GPU utilization and CPU use outside this process tree."""
     import psutil
 
@@ -150,6 +169,8 @@ def snapshot(*, before_updates=False):
     apps = [line for line in smi("--query-compute-apps=pid", "--format=csv,noheader").splitlines()
             if line.strip() and int(line) not in mine]
     util = float(smi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"))
+    if not 0 <= util <= 100:
+        raise ValueError("invalid GPU utilization")
     reasons = []
     if before_updates and util > 5:
         reasons.append(f"GPU busy before training ({util:.0f}%)")
@@ -170,7 +191,11 @@ def public_host_manifest(path):
         "provider", "gpu_name", "num_gpus", "gpu_ram", "gpu_mem_bw", "driver_version", "cpu_name",
         "cpu_cores_effective", "cpu_ram", "pcie_bw", "pci_gen", "gpu_lanes", "os_version", "dph_total",
     )
-    return {key: manifest[key] for key in fields if key in manifest}
+    public = {key: manifest[key] for key in fields if key in manifest}
+    image = manifest.get("container_image", manifest.get("image_uuid"))
+    if isinstance(image, str) and re.fullmatch(r"nvidia/cuda:[A-Za-z0-9_.-]+(?:@sha256:[a-f0-9]{64})?", image):
+        public["container_image"] = image
+    return public
 
 
 def environment(args):
@@ -185,11 +210,14 @@ def environment(args):
     rev = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
                                 capture_output=True, text=True).stdout.strip())
-    head = smi()
+    try:
+        head = smi()
+        gpu = smi("--query-gpu=name,driver_version,memory.total,power.limit,pcie.link.gen.max,pcie.link.width.max",
+                  "--format=csv,noheader")
+    except (OSError, subprocess.SubprocessError):
+        head, gpu = "", None
     cuda = next((line.split(key)[1].split()[0] for line in head.splitlines()
                  for key in ("CUDA UMD Version:", "CUDA Version:") if key in line), None)
-    gpu = smi("--query-gpu=name,driver_version,memory.total,power.limit,pcie.link.gen.max,pcie.link.width.max",
-              "--format=csv,noheader")
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.processor())
     mem_kb = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
@@ -351,6 +379,9 @@ def main():
     after = snapshot()
     gpu.stop()
     reasons = before["contention_reasons"] + after["contention_reasons"]
+    has_gpu_data = bool(env["gpu"] and result.get("gpu_during_timed_updates", {}).get("samples"))
+    if not has_gpu_data:
+        reasons.append("GPU identity or timed telemetry unavailable")
     if status is not None:
         label = "oom" if "RESOURCE_EXHAUSTED" in str(status) or "out of memory" in str(status).lower() else "failed"
     else:
@@ -364,7 +395,8 @@ def main():
     print(json.dumps({"name": rec["name"], "label": label, **summary}))
     sys.stdout.flush()
     # Skip interpreter teardown: data loader workers can keep a finished run alive for minutes.
-    os._exit(1 if status is not None else 0)
+    telemetry_failed = not has_gpu_data or "telemetry_error" in before or "telemetry_error" in after
+    os._exit(1 if status is not None or telemetry_failed else 0)
 
 
 if __name__ == "__main__":

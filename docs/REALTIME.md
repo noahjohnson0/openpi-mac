@@ -199,7 +199,7 @@ the GPU lock at `348248e`. [Native test report](../results/rtc_native_metal_test
 
 ### Historical timing and rollout evidence
 
-The archived action traces, timing pairs and rollout summaries can be recomputed from the committed files. Contemporary idle and power telemetry is missing, and the probes predate the standalone serving path. Current-path RTC latency and closed-loop success still require new measurements. The literature tables use different checkpoints or evaluation protocols. [Rollout summary](../results/rtc-historical/realtime_libero.csv) · [Probe summary](../results/rtc-historical/realtime_literature.csv) · [Historical methods](https://github.com/noahjohnson0/openpi-mac/blob/9d4f9de/docs/REALTIME.md#results)
+The archive stores action digests. Readers can compare those digests and recompute the timing and rollout summaries. Recreating the actions themselves requires running the policy and simulator. Contemporary idle and power telemetry is missing, and the probes predate the standalone serving path. Current-path RTC latency and closed-loop success still require new measurements. The literature tables use different checkpoints or evaluation protocols. [Rollout summary](../results/rtc-historical/realtime_libero.csv) · [Probe summary](../results/rtc-historical/realtime_literature.csv) · [Historical methods](https://github.com/noahjohnson0/openpi-mac/blob/9d4f9de/docs/REALTIME.md#results)
 
 ## Reproduction
 
