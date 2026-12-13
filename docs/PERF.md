@@ -58,31 +58,57 @@ comparison against the plain BF16 policy. It ran on the M5 Max with
 
 ### Stage profile and changing text lengths
 
-Each stage has its own evaluated device-input boundary. The table gives
-the range of the available official run medians. Batched SigLIP includes
-the multimodal projector. Token embedding includes language scaling.
-Gemma takes prepared image and text embeddings and returns prefix K/V.
+Each stage has its own evaluated device-input boundary. Batched SigLIP
+includes the multimodal projector. Token embedding includes language
+scaling. Gemma takes prepared image and text embeddings and returns
+prefix K/V. Each row summarizes three official runs.
 [Stage records](../results/prefill_bf16_m5_stages.jsonl)
 
-| Mac Studio stage | Official runs | Run p50 (or range), ms |
+| Mac Studio stage | p50 (run range), ms | p90, ms |
 |---|---:|---:|
-| SigLIP, three images together | 1 | 17.58 |
-| Token embedding | 2 | 0.16–0.19 |
-| Gemma prefix | 2 | 61.81–61.86 |
-| Whole prefill | 2 | 79.20–79.30 |
-| SigLIP, three serial images | 2 | 24.24–24.26 |
+| SigLIP, three images together | 17.58 (17.58–17.60) | 17.71 |
+| Token embedding | 0.18 (0.16–0.19) | 0.23 |
+| Gemma prefix | 61.81 (61.80–61.86) | 61.96 |
+| Whole prefill | 79.25 (79.20–79.30) | 79.40 |
+| SigLIP, three serial images | 24.26 (24.24–24.30) | 24.73 |
 
 The varying-state profile warms one state shape and then evaluates 30
-state seeds. The fixture had ten exact text lengths, which fit into one
-stored shape with `--bucket 32`. The trace test verifies reuse of the
-vision trace under `--split-prefill`. The profile files record the valid
-and stored token lengths for every timed request, including contended
-attempts. [Varying-state records](../results/prefill_bf16_m5_shapes.jsonl) ·
+state seeds per run. The fixture had ten exact text lengths, which fit into
+one stored shape with `--bucket 32`. Splitting compilation reuses the
+vision trace across those text lengths. Bucketing gives the lowest p90
+on this sequence, with a higher median than the exact-length control.
+Each row summarizes three official runs. The records retain the valid
+and stored token lengths for every request and all contended attempts.
+[Varying-state records](../results/prefill_bf16_m5_shapes.jsonl) ·
 [Trace test](../tests/test_serving.py)
 
-The tuned BF16 control's mean relative RMS action error was 1.73% across
-16 fixed inputs against FP32 with the same merged adapter. The reference
-uses TF32 disabled. [Action-error record](../results/prefill_bf16_m5_accuracy.jsonl)
+| Mac Studio varying-state prefill | Stored text shapes | p50 (run range), ms | p90 (run range), ms |
+|---|---:|---:|---:|
+| Tuned control | 10 | 79.55 (79.51–79.60) | 83.56 (83.53–105.97) |
+| Compile vision independently | 10 | 79.49 (79.46–79.53) | 80.90 (80.86–80.94) |
+| Bucket text to a multiple of 32 | 1 | 80.41 (80.41–80.43) | 80.53 (80.52–80.55) |
+
+### Full-checkpoint action error
+
+The action comparison uses 16 fixed inputs and all 32 raw output channels.
+The FP32 reference disables TF32 and uses the same generated adapter. The
+tuned BF16 comparison uses the converted checkpoint and the same schedule.
+Independent compilation matched the tuned raw actions across the fixture.
+Forced fused SDPA and native-width SigLIP exceeded the existing 2.2% BF16
+relative RMS tolerance on at least one input. Projection fusion and both
+bucket settings were within the 2.2% relative RMS and 0.9997 cosine
+thresholds on every input. [Per-input action errors](../results/prefill_bf16_m5_accuracy.jsonl)
+
+| Configuration | Mean relative RMS vs FP32 | Max relative RMS vs tuned BF16 | Min cosine vs tuned BF16 |
+|---|---:|---:|---:|
+| Tuned control | 1.73% | 0.00% | 1.000000 |
+| Compile vision independently | 1.73% | 0.00% | 1.000000 |
+| Bucket text to a multiple of 16 | 1.72% | 0.36% | 0.999994 |
+| Bucket text to a multiple of 32 | 1.72% | 0.38% | 0.999995 |
+| Force fused Gemma SDPA | 1.56% | 2.47% | 0.999716 |
+| Store Gemma prefix weights in NK layout | 1.73% | 0.00% | 1.000000 |
+| Use native-width SigLIP heads | 1.60% | 3.71% | 0.999328 |
+| Fuse Gemma prefix projections | 1.89% | 1.43% | 0.999906 |
 
 The M4 Pro attempts encountered a GPU already at 98–99% utilization and
 carry contended labels. [M4 Pro diagnostic attempts](../results/prefill_bf16_m4_diagnostics.jsonl)
@@ -90,8 +116,9 @@ carry contended labels. [M4 Pro diagnostic attempts](../results/prefill_bf16_m4_
 ### Reproduce the fixed-shape sweep
 
 Run in Bash from the repository root with the converted checkpoint and
-tokenizer in the model cache. The fixture generator creates only a synthetic
-adapter for this experiment.
+tokenizer in the model cache. The fixture generator creates a synthetic
+adapter. Each command acquires one GPU lock. The A/B driver uses
+`--lock-held` when called under `flock`.
 
 ```bash
 git switch --detach 23cd5cc
@@ -131,7 +158,9 @@ flock "$lock" .venv/bin/python -u bench/prefill_profile.py --tuned \
 
 The action scorer uses the original FP32 checkpoint as its reference
 and the converted BF16 checkpoint as its candidate. The reference and
-candidate both merge the generated adapter.
+candidate both merge the generated adapter. Repeat the scoring command
+with the corresponding inference flags for each option. Use
+`--tuned --bucket 16` and `--tuned --bucket 32` for the bucket comparisons.
 
 ```bash
 git switch --detach 9bac30b
