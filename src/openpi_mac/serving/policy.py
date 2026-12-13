@@ -162,10 +162,11 @@ class ServedPolicy:
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:
         """Infer from an openpi observation with optional RTC context.
 
-        Send the remaining part of the previous response as `rtc.previous_actions`
-        in robot units, aligned to the observation timestep. `rtc.delay` is the
-        predicted number of control steps before the reply. The optional
-        `rtc.guidance_weight` overrides the guidance cap.
+        Send the remaining actions as `rtc.previous_actions` in robot units,
+        aligned to the observation timestep. Include any hold actions the
+        executor predicts it will use before the reply. `rtc.delay` gives the
+        number of committed rows, with any further overlap used as soft
+        guidance. The optional `rtc.guidance_weight` overrides the guidance cap.
         """
         images, state = self.cfg.inputs(obs)
         if state.shape != (self._state_dims,):
