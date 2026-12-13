@@ -87,24 +87,34 @@ class PrefixEncoder:
         wd, hd, heads = w.width, w.head_dim, w.heads
         prog = ctx.program() if prog is None else prog
         for i in range(w.depth):
+            prog.role = "prefill.norm"
             ops.rms_affine(ctx, prog, self.x, self.input_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)
             for weight, dest in ((self.k[i], self._k(i)), (self.v[i], self._v(i))):
+                prog.role = "prefill.kv"
                 ops.matmul(ctx, prog, self.h, weight, dest, t, hd, wd, transpose_b=False, scratch=self.scratch)
+            prog.role = "prefill.rope"
             ops.rope(ctx, prog, self._k(i), t, 1, hd, base=w.rope_base)
             if i + 1 == w.depth:
                 break  # The last layer only provides keys and values.
+            prog.role = "prefill.q"
             ops.matmul(ctx, prog, self.h, self.q[i], self.qb, t, heads * hd, wd, transpose_b=False,
                        scratch=self.scratch)
+            prog.role = "prefill.rope"
             ops.rope(ctx, prog, self.qb, t, heads, hd, base=w.rope_base)
+            prog.role = "prefill.attention"
             ops.attention(ctx, prog, self.qb, self._k(i), self._v(i), self.att, heads=heads, kv_heads=1, q_len=t,
                           k_len=t, head_dim=hd, scale=hd ** -0.5, q_strides=(0, hd, heads * hd),
                           k_strides=(0, 0, hd), v_strides=(0, 0, hd), o_strides=(0, hd, heads * hd),
                           tiling=(16, 32, 1, 2))  # 16-query blocks instead of 64
+            prog.role = "prefill.o"
             ops.matmul(ctx, prog, self.att, self.o[i], self.x, t, wd, heads * hd, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
+            prog.role = "prefill.norm"
             ops.rms_affine(ctx, prog, self.x, self.post_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)
+            prog.role = "prefill.gate_up"
             ops.matmul(ctx, prog, self.h, self.gate_up[i], self.act, t, 2 * w.mlp_dim, wd, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_GELU_MUL)
+            prog.role = "prefill.down"
             ops.matmul(ctx, prog, self.act, self.down[i], self.x, t, wd, w.mlp_dim, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
         return prog

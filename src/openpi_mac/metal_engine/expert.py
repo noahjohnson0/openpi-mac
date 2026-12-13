@@ -48,7 +48,8 @@ class ExpertDenoiser:
     """Buffers are sized for prefixes up to `max_prefix` tokens; `record` fixes the prefix length of one program."""
 
     def __init__(self, ctx: Context, w: ExpertWeights, *, prefix_len: int, horizon: int, steps: int,
-                 own_program: bool = True, max_prefix: int | None = None):
+                 own_program: bool = True, max_prefix: int | None = None, fused_reduce: bool = False):
+        """`fused_reduce` folds the split-attention reduction into the split kernel (same arithmetic)."""
         self.ctx, self.w = ctx, w
         self.prefix_len, self.horizon, self.steps = prefix_len, horizon, steps
         self.action_dim = w.action_in_w.shape[1]
@@ -84,6 +85,7 @@ class ExpertDenoiser:
         self.act = ctx.alloc(r * w.mlp_dim * BF16)
         blocks = 64  # upper bound of the split-KV block count for up to 128 query rows
         self.scratch = ctx.alloc(h * heads * blocks * (hd + 2) * 4)
+        self.counters = ctx.array(np.zeros(-(-h * heads // 16), np.int32)) if fused_reduce else None
         self.program = self.record() if own_program else None
 
     # ------------------------------------------------------------------ layout helpers
@@ -125,34 +127,45 @@ class ExpertDenoiser:
 
         for s in range(self.steps):
             if want("head"):
+                prog.role = "denoise.action_in"
                 ops.linear_f32_bias(ctx, prog, self.x_t, *self.action_in, self.x, h, wd, self.action_dim)
             if want("norm"):
+                prog.role = "denoise.norm"
                 ops.rms_affine(ctx, prog, self.x, self._mod(s, 0), self.h, h, wd, eps=w.eps, adaptive=True)
             for i in range(w.depth):
                 if want("qkv"):
+                    prog.role = "denoise.qkv"
                     ops.gemm_thin(ctx, prog, self.h, self.qkv[i], self.q, r, (heads + 2) * hd, wd,
                                   epilogue=ops.EPI_QKV_ROPE, k_cache=self._k(i), v_cache=self._v(i),
                                   q_cols=heads * hd, kv_cols=hd, head_dim=hd, position=self.prefix_len,
                                   rope_base=w.rope_base, tile=thin, cache_rows=h)
                 if want("attention"):
+                    prog.role = "denoise.attention"
                     ops.attention_split(ctx, prog, self.q, self._k(i), self._v(i), self.att, self.scratch,
-                                        rows=h * heads, k_len=self.cache_rows, head_dim=hd, scale=hd ** -0.5)
+                                        rows=h * heads, k_len=self.cache_rows, head_dim=hd, scale=hd ** -0.5,
+                                        counters=self.counters)
                 if want("o"):
+                    prog.role = "denoise.o"
                     ops.gemm_thin(ctx, prog, self.att, self.o[i], self.y, r, wd, heads * hd, tile=thin)
                 if want("norm"):
+                    prog.role = "denoise.norm"
                     ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * i + 1), self.h, h, wd, eps=w.eps,
                                    adaptive=True, branch=self.y, previous=self._mod(s, 2 * i), state=self.x)
                 if want("gate_up"):
+                    prog.role = "denoise.gate_up"
                     ops.gemm_thin(ctx, prog, self.h, self.gate_up[i], self.act, r, 2 * w.mlp_dim, wd,
                                   epilogue=ops.EPI_GELU_MUL, tile=thin)
                 if want("down"):
+                    prog.role = "denoise.down"
                     ops.gemm_thin(ctx, prog, self.act, self.down[i], self.y, r, wd, w.mlp_dim, tile=thin)
                 last = i + 1 == w.depth
                 if want("norm"):
+                    prog.role = "denoise.norm"
                     ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * w.depth if last else 2 * i + 2), self.h, h,
                                    wd, eps=w.eps, adaptive=True, branch=self.y, previous=self._mod(s, 2 * i + 1),
                                    state=self.x, out_f32=self.h_f32 if last else None)
             if want("head"):
+                prog.role = "denoise.action_out"
                 ops.linear_f32_euler(ctx, prog, self.h_f32, *self.action_out, self.x_t, self.partials, h,
                                      self.action_dim, wd, dt)
         return prog

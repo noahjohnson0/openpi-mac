@@ -41,6 +41,8 @@ const char* pe_device_name(PeContext* ctx);
 // shared by every Metal user in the process, so the second form also measures MLX's allocations.
 uint64_t pe_device_allocated(PeContext* ctx);
 uint64_t pe_default_device_allocated(void);
+// MTLDevice supportsFamily: for choosing a kernel path by GPU family (MTLGPUFamily raw value).
+int32_t pe_device_supports_family(PeContext* ctx, int64_t family);
 
 int64_t pe_alloc(PeContext* ctx, uint64_t bytes);
 void* pe_contents(PeContext* ctx, int64_t buffer);

@@ -48,6 +48,7 @@ def _load(path: Path):
         "pe_device_name": (ctypes.c_char_p, [p]),
         "pe_device_allocated": (u64, [p]),
         "pe_default_device_allocated": (u64, []),
+        "pe_device_supports_family": (i32, [p, i64]),
         "pe_alloc": (i64, [p, u64]),
         "pe_contents": (p, [p, i64]),
         "pe_size": (u64, [p, i64]),
@@ -117,6 +118,12 @@ class Context:
         self.uploaded_bytes = 0
         self.working_bytes = 0
 
+    # MTLGPUFamily raw values.
+    APPLE9, APPLE10, METAL4 = 1009, 1010, 5002
+
+    def supports_family(self, family: int) -> bool:
+        return bool(self.lib.pe_device_supports_family(self.ptr, family))
+
     def device_allocated(self) -> int:
         """MTLDevice.currentAllocatedSize: every Metal allocation of this process, in bytes."""
         return int(self.lib.pe_device_allocated(self.ptr))
@@ -167,6 +174,8 @@ class Program:
         self.ctx, self.handle = ctx, handle
         self._keep: list = []
         self.labels: list[str] = []  # pipeline function per dispatch, for profiling
+        self.role = ""  # set by recorders before each operation; kept per dispatch in `roles`
+        self.roles: list[str] = []
 
     def __len__(self) -> int:
         return self.ctx.lib.pe_program_size(self.ctx.ptr, self.handle)
@@ -175,6 +184,7 @@ class Program:
         self.ctx.lib.pe_program_clear(self.ctx.ptr, self.handle)
         self._keep.clear()
         self.labels.clear()
+        self.roles.clear()
 
     def dispatch(self, pipeline: int, buffers: dict[int, Buffer | tuple[Buffer, int]], grid, threadgroup,
                  constants: dict[int, bytes | np.ndarray] | None = None, threadgroup_memory: int = 0) -> int:
@@ -197,6 +207,7 @@ class Program:
         if index < 0:
             raise RuntimeError("invalid dispatch")
         self.labels.append(self.ctx.pipeline_names.get(pipeline, "?"))
+        self.roles.append(self.role)
         return index
 
     def barrier(self):

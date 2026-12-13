@@ -263,10 +263,14 @@ def attention(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o
 
 def attention_split(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o: Operand,
                     scratch: Buffer, *, rows: int, k_len: int, head_dim: int, scale: float,
-                    k_row_stride: int | None = None, split_blocks: int | None = None) -> None:
+                    k_row_stride: int | None = None, split_blocks: int | None = None,
+                    counters: Buffer | None = None) -> None:
     """Attention of `rows` single-token query rows [rows, head_dim] (contiguous) to one key/value head,
     split over key blocks as MLX's split kernel (16-row groups, 32-key blocks, 320 target threadgroups),
-    then reduced into o [rows, head_dim]. `split_blocks` overrides MLX's key blocks per split."""
+    then reduced into o [rows, head_dim]. `split_blocks` overrides MLX's key blocks per split.
+
+    With `counters` (zeroed int32s, one per 16-row group; left zeroed) the last split of each row group
+    performs the reduction in the same dispatch, with the same arithmetic."""
     bk, bq, target = 32, 16, 320
     nk = -(-k_len // bk)
     row_groups = -(-rows // bq)
@@ -284,9 +288,17 @@ def attention_split(ctx: Context, prog: Program, q: Operand, k: Operand, v: Oper
     if scratch.nbytes < need:
         raise ValueError("attention scratch buffer too small")
     partials, sums, maxs = (scratch, 0), (scratch, rows * blocks * head_dim * 4), (scratch, rows * blocks * (head_dim + 1) * 4)
-    pso = ctx.pipeline(f"pe_attention_split_nax_32_{head_dim}_2", {201: k_len % bk == 0, 301: False})
-    prog.dispatch(pso, {0: q, 1: k, 2: v, 3: partials, 4: sums, 5: maxs}, grid=(blocks * row_groups, 1, 1),
+    fused = counters is not None
+    if fused and counters.nbytes < row_groups * 4:
+        raise ValueError("one counter per 16-row group")
+    pso = ctx.pipeline(f"pe_attention_split_nax_32_{head_dim}_2", {201: k_len % bk == 0, 301: False, 305: fused})
+    buffers = {0: q, 1: k, 2: v, 3: partials, 4: sums, 5: maxs}
+    if fused:
+        buffers.update({8: counters, 9: o})
+    prog.dispatch(pso, buffers, grid=(blocks * row_groups, 1, 1),
                   threadgroup=(32, 2, 1), constants={6: params, 7: np.int32(split_blocks).tobytes()})
+    if fused:
+        return
     prog.barrier()
     red = ctx.pipeline(f"pe_split_reduce_{head_dim}")
     prog.dispatch(red, {0: partials, 1: sums, 2: maxs, 3: o}, grid=(1, rows, 1), threadgroup=(32, 1, 1),

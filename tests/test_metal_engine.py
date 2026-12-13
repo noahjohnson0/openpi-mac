@@ -218,6 +218,22 @@ def test_split_attention_matches_mlx(ctx):
     assert_close(read(o, (tokens, heads * hd)), want)
 
 
+@pytest.mark.parametrize("keys", [534, 524, 37])
+def test_split_attention_fused_reduce_is_exact(ctx, keys):
+    tokens, heads, hd = 10, 8, 256
+    q, k, v = (ctx.array(bf16_bits(shape)) for shape in ((tokens, heads * hd), (keys, hd), (keys, hd)))
+    outs = [ctx.alloc(tokens * heads * hd * 2) for _ in range(2)]
+    counters = ctx.array(np.zeros(16, np.int32))
+    prog = ctx.program()
+    for o, fused in zip(outs, (None, counters), strict=True):
+        for _ in range(3):  # repeated use must leave the counters at zero
+            ops.attention_split(ctx, prog, q, k, v, o, ctx.alloc(tokens * heads * 64 * (hd + 2) * 4),
+                                rows=tokens * heads, k_len=keys, head_dim=hd, scale=hd ** -0.5, counters=fused)
+    run(prog)
+    assert np.array_equal(outs[0].view(np.uint16, (tokens, heads * hd)), outs[1].view(np.uint16, (tokens, heads * hd)))
+    assert not counters.view(np.int32, (16,)).any()
+
+
 @pytest.mark.parametrize("tiling", [(64, 32, 4, 2), (16, 32, 1, 2)])
 def test_prefix_attention_matches_mlx(ctx, tiling):
     """MLX runs maskless head-dim-256 prefill attention unfused (bf16 scores, softmax, matmul); the engine

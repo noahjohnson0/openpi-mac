@@ -19,7 +19,8 @@ from openpi_mac.metal_engine.vision import VisionEncoder
 
 class Pi05Engine:
     def __init__(self, checkpoint: str | Path, *, cameras: int, horizon: int, steps: int, max_text: int = 200,
-                 ctx: Context | None = None):
+                 ctx: Context | None = None, fused_reduce: bool = False):
+        """`fused_reduce`: fold the denoise attention's split reduction into its split kernel (bit-identical)."""
         ck = weights_io.Checkpoint(checkpoint)
         self.ck, self.cameras, self.horizon, self.steps = ck, cameras, horizon, steps
         self.ctx = ctx or Context()
@@ -27,7 +28,8 @@ class Pi05Engine:
         image_tokens = cameras * self.patches
         max_prefix = image_tokens + max_text
         self.expert = ExpertDenoiser(self.ctx, weights_io.expert_weights(ck, steps), prefix_len=image_tokens,
-                                     horizon=horizon, steps=steps, own_program=False, max_prefix=max_prefix)
+                                     horizon=horizon, steps=steps, own_program=False, max_prefix=max_prefix,
+                                     fused_reduce=fused_reduce)
         self.prefix = PrefixEncoder(self.ctx, weights_io.prefix_weights(ck), tokens=image_tokens, kv=self.expert.kv,
                                     cache_rows=image_tokens + horizon, own_program=False, max_tokens=max_prefix)
         self.vision = VisionEncoder(self.ctx, weights_io.vision_weights(ck), images=cameras, out=self.prefix.x,
