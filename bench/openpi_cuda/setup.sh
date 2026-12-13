@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Prepare a fresh Ubuntu CUDA box to time official openpi (JAX) LoRA training.
-# Usage: bash setup.sh [workdir]   (default: $HOME/bench)
+# Prepare a fresh Ubuntu CUDA box to time official openpi (JAX) training or inference.
+# Usage: [CHECKPOINTS="pi05_base pi05_libero"] bash setup.sh [workdir]   (default: $HOME/bench, pi05_base)
 # Installs uv, clones openpi at the pinned commit, syncs its locked environment and
-# downloads the pi05_base checkpoint into openpi's cache.
+# downloads the requested checkpoints into openpi's cache.
 set -euo pipefail
 OPENPI_REV=215abfb217dbac7d5f1273282331b9b1866c0479
 work="${1:-$HOME/bench}"
@@ -21,6 +21,11 @@ fi
 cd openpi
 git checkout -q "$OPENPI_REV"
 GIT_LFS_SKIP_SMUDGE=1 uv sync --frozen
-# Fetch the checkpoint through openpi's own downloader (public GCS bucket).
-.venv/bin/python -c "from openpi.shared import download; print(download.maybe_download('gs://openpi-assets/checkpoints/pi05_base/params'))"
+# Fetch checkpoints through openpi's own downloader (public GCS bucket). Training reads only
+# pi05_base's params; inference loads pi05_libero's params and its norm-stat assets.
+for ckpt in ${CHECKPOINTS:-pi05_base}; do
+    path="gs://openpi-assets/checkpoints/$ckpt"
+    [ "$ckpt" = pi05_base ] && path="$path/params"
+    .venv/bin/python -c "import sys; from openpi.shared import download; print(download.maybe_download(sys.argv[1]))" "$path"
+done
 .venv/bin/python -c "import jax; print(jax.__version__, jax.devices())"

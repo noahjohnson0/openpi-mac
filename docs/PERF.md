@@ -20,6 +20,36 @@ These are baseline timings for the synthetic `pi05_base` workload. The original 
 
 On the same three-camera, horizon-50, ten-step bf16 workload, storing all expert projections in KN layout increased the median, as did padding expert GEMMs to 65 rows. Splitting attention into segments and updating a suffix KV buffer also failed to improve the plain baseline. The individual-option sweeps include the losing variants, interleaved baselines and contended attempts. Historical options that were subsequently removed can be run at the standalone revision on each record. [All experiment attempts](../results/mlx_m5_max_experiments.jsonl) · [Historical driver and commands](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md)
 
+## RTX 4090 reference with official openpi
+
+openpi's own JAX policy ran on one rented RTX 4090 at openpi `215abfb`, with the `pi05_libero` config and checkpoint, bf16 weights, two 224 px cameras, horizon 10 and ten flow steps. The timed call uses the MLX end-to-end boundary. It starts at the same seed-0 CPU uint8 images, task text, normalized state and noise as `bench/run.py`, and ends with the full raw action chunk as a NumPy array. Inside the call it tokenizes, pads the state, batches onto the device, splits the rng, builds the `Observation`, runs openpi's jitted `sample_actions` and copies the chunk back. Policy input transforms and output unnormalization are outside the boundary, as on the Mac. Each run warmed up five times and timed 100 calls. The table reports the median of three interleaved run medians, with their range. All six runs are labelled official.
+
+openpi always encodes three image slots. Its LIBERO layout sends the two cameras plus a zero, masked right-wrist image, so SigLIP encodes 768 image tokens. The two-slot row restricts `preprocess_observation` to the two present cameras, giving the 512 image tokens of the MLX two-camera rows. That is a one-line wrapper and the model code is unchanged.
+
+| Device | Implementation | Weights | Image tokens | Text positions | Median (run range), ms | Label |
+|---|---|---|---:|---:|---:|---|
+| RTX 4090 | openpi JAX bf16, two-slot | `pi05_libero` | 512 | 200 | 61.75 (61.62–62.63) | Official |
+| RTX 4090 | openpi JAX bf16, LIBERO layout | `pi05_libero` | 768 | 200 | 72.67 (72.61–73.00) | Official |
+| M5 Max Mac Studio | MLX plain bf16 | `pi05_base` | 512 | 32 | 85.01 (84.90–85.05) | Official |
+| M5 Max Mac Studio | MLX tuned bf16 | `pi05_base` | 512 | 12 | 79.80 (79.79–79.80) | Official |
+| M5 Max Mac Studio | MLX corrected INT8 prefill | `pi05_libero` | 512 | 12 | 66.88 (66.78–66.91) | Official |
+
+All rows have 12 valid text tokens. No bf16 MLX record uses the `pi05_libero` weights at this shape, so the bf16 Mac rows use `pi05_base`, which has the same architecture and tensor shapes. The 4090 rows differ from the Mac rows in these ways:
+
+- **Text padding.** openpi pads the prompt to 200 masked positions. The plain MLX row rounds to 32 and the tuned rows trim to the 12 valid tokens.
+- **Timed calls.** 100 per run on the 4090 and 30 on the Mac, both after five warmups.
+- **Numerics and kernels.** XLA on CUDA against compiled MLX on Metal. Each implementation returned identical actions on every timed call. Actions were not compared across implementations.
+- **Host.** The 4090 box had an Intel Core Ultra 5 225F, PCIe 4.0 x16 and a 450 W power limit. During timed calls the GPU averaged 90–93% utilization and 286–301 W. Host dispatch is inside the boundary on both machines.
+
+The records hold every latency, `nvidia-smi` samples at 100 ms, package versions, driver and CUDA versions, contention snapshots, input and checkpoint digests and the [host manifest](../results/hosts/rtx4090_inference.json). The box cost $0.4489/hour. [4090 records](../results/cuda_4090_inference.jsonl) · [MLX bf16 records](../results/mlx_m5_max.jsonl), [tuned](../results/mlx_int8_corrected.jsonl), [INT8](../results/fast_head_timing.jsonl)
+
+On a fresh Ubuntu CUDA box with an openpi-mac checkout at the recorded revision:
+
+```bash
+CHECKPOINTS=pi05_libero bash bench/openpi_cuda/setup.sh "$HOME/bench"
+bash bench/openpi_cuda/infer.sh cuda_4090_inference.jsonl host.json "$(git rev-parse HEAD)" 3
+```
+
 ## Shipped inference settings
 
 The server, rollout runner and MLX benchmark share the [same option parser and policy construction](../src/openpi_mac/inference_options.py). To reproduce the historical plain computation, pass `--siglip-bf16-gelu`. The current default evaluates this activation in fp32. For the tuned computation, add the following options to the same command.

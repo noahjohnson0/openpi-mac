@@ -1,10 +1,10 @@
 # openpi-mac
 
-An unofficial Apple Silicon port of Physical Intelligence’s π0.5. The MLX server accepts the pinned openpi client’s LIBERO and DROID observation formats. The repository also includes a PyTorch MPS implementation.
+An unofficial macOS port of Physical Intelligence’s π0.5. It has two goals: LIBERO success rates that match the reference implementation, and inference fast enough to drive real-robot cloth folding on Apple Silicon, benchmarked against official openpi on NVIDIA GPUs. It provides several backends (MLX with custom Metal kernels, PyTorch on MPS). The MLX server accepts the pinned openpi client’s LIBERO and DROID observation formats.
 
 ## Results
 
-**The historical plain MLX policy completed 1,935 of 2,000 LIBERO episodes successfully (96.75%).** It served PI’s `pi05_libero` on a 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The bf16 policy used bf16 SigLIP GELU, two camera views, horizon 10 and ten flow steps. Each suite covered ten tasks with 50 trials each. The client replanned every five simulator steps, with client seed 7 and server seed 0. The intervals below are two-sided 95% Wilson intervals over episodes. The pooled interval describes these trials on the fixed task set. [Per-task counts, token lengths and environment](results/libero.jsonl)
+**The bf16 MLX backend completed 1,935 of 2,000 LIBERO episodes successfully (96.75%)** at revision `d40bcbb`. It served PI’s `pi05_libero` on a 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The bf16 policy used bf16 SigLIP GELU, two camera views, horizon 10 and ten flow steps. Each suite covered ten tasks with 50 trials each. The client replanned every five simulator steps, with client seed 7 and server seed 0. The intervals below are two-sided 95% Wilson intervals over episodes. The pooled interval describes these trials on the fixed task set. [Per-task counts, token lengths and environment](results/libero.jsonl)
 
 | Suite | Successful episodes | 95% Wilson interval |
 |---|---:|---:|
