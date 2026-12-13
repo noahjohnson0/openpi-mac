@@ -33,6 +33,10 @@
 | [speed_next_final_accuracy.jsonl](speed_next_final_accuracy.jsonl) | Relative RMS action error against the shared FP32 fixture for each timed combination. |
 | [speed_next_rollouts.jsonl](speed_next_rollouts.jsonl) | LIBERO-10 rollout counts and Wilson intervals for the fast preset and individual changes, paired with the control in `libero_int8.jsonl`. |
 | [prefill_bf16_m5_parity.xml](prefill_bf16_m5_parity.xml) | GPU test report for the full-checkpoint FP32 and BF16 parity suite on the M5 Max, with TF32 disabled. |
+| [prefill_bf16_m5_stages.jsonl](prefill_bf16_m5_stages.jsonl) | Compiled SigLIP, token embedding and Gemma prefix profiles on the M5 Max, with serial SigLIP and contention attempts. |
+| [prefill_bf16_m5_shapes.jsonl](prefill_bf16_m5_shapes.jsonl) | Varying-state prefill with exact lengths, split compilation and text bucketing. Per-request token lengths are recorded. |
+| [prefill_bf16_m5_accuracy.jsonl](prefill_bf16_m5_accuracy.jsonl) | Full-checkpoint action error against FP32 with a matched synthetic adapter. |
+| [prefill_bf16_m4_diagnostics.jsonl](prefill_bf16_m4_diagnostics.jsonl) | Rejected initial M4 Pro timing attempts with GPU utilization at the sampling boundary. |
 | [prefill_bf16_m5_timing.jsonl](prefill_bf16_m5_timing.jsonl) | Interleaved three-camera BF16 prefill options on the M5 Max Mac Studio, with a synthetic merged LoRA. |
 | [fast_head_timing.jsonl](fast_head_timing.jsonl) | Interleaved timing of the shipped `--fast` path and matched control on the Mac Studio. |
 | [fast_head_parity.jsonl](fast_head_parity.jsonl) | Raw and WebSocket action comparisons of `--fast` against the timed source revision, including input seeds and action digests. |

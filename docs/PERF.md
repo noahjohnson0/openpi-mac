@@ -56,6 +56,37 @@ the 16-input BF16 comparison against PyTorch, and the split-prefill
 comparison against the plain BF16 policy. It ran on the M5 Max with
 `MLX_ENABLE_TF32=0`. [Full test report](../results/prefill_bf16_m5_parity.xml)
 
+### Stage profile and changing text lengths
+
+Each stage has its own evaluated device-input boundary. The table gives
+the range of the available official run medians. Batched SigLIP includes
+the multimodal projector. Token embedding includes language scaling.
+Gemma takes prepared image and text embeddings and returns prefix K/V.
+[Stage records](../results/prefill_bf16_m5_stages.jsonl)
+
+| Mac Studio stage | Official runs | Run p50 (or range), ms |
+|---|---:|---:|
+| SigLIP, three images together | 1 | 17.58 |
+| Token embedding | 2 | 0.16–0.19 |
+| Gemma prefix | 2 | 61.81–61.86 |
+| Whole prefill | 2 | 79.20–79.30 |
+| SigLIP, three serial images | 2 | 24.24–24.26 |
+
+The varying-state profile warms one state shape and then evaluates 30
+state seeds. The fixture had ten exact text lengths, which fit into one
+stored shape with `--bucket 32`. The trace test verifies reuse of the
+vision trace under `--split-prefill`. The profile files record the valid
+and stored token lengths for every timed request, including contended
+attempts. [Varying-state records](../results/prefill_bf16_m5_shapes.jsonl) ·
+[Trace test](../tests/test_serving.py)
+
+The tuned BF16 control's mean relative RMS action error was 1.73% across
+16 fixed inputs against FP32 with the same merged adapter. The reference
+uses TF32 disabled. [Action-error record](../results/prefill_bf16_m5_accuracy.jsonl)
+
+The M4 Pro attempts encountered a GPU already at 98–99% utilization and
+carry contended labels. [M4 Pro diagnostic attempts](../results/prefill_bf16_m4_diagnostics.jsonl)
+
 ### Reproduce the fixed-shape sweep
 
 Run in Bash from the repository root with the converted checkpoint and
@@ -81,6 +112,36 @@ flock "$lock" .venv/bin/python -u bench/ab.py --lock-held --rounds 3 --official 
     "tuned=$common --tuned" "fused-sdpa=$common --tuned --fused-prefix-attention" \
     "split-prefill=$common --tuned --split-prefill" "nk-layout=$common$core --bucket 0 --siglip-pad-heads" \
     "native-vision=$common$core --kn vlm --bucket 0" "fused-vlm=$common --tuned --fuse vlm+expert"
+```
+
+Profile the same prepared inputs with the tuned settings and then
+change the input geometry. Use the same fixture generator and GPU lock.
+For the serial SigLIP comparison, add `--serial-vision --stage siglip`.
+For the varying-state comparison, repeat the last command with
+`--split-prefill` and with `--bucket 32` in separate invocations and give
+each variant a distinct tag.
+
+```bash
+flock "$lock" .venv/bin/python -u bench/prefill_profile.py --tuned \
+    --adapter "$adapter" --round 1 --tag batched --idle-before 8 --out .scratch/prefill_stages.jsonl
+flock "$lock" .venv/bin/python -u bench/prefill_profile.py --tuned \
+    --adapter "$adapter" --stage prefill --vary-state --round 1 --tag tuned --idle-before 8 \
+    --out .scratch/prefill_shapes.jsonl
+```
+
+The action scorer uses the original FP32 checkpoint as its reference
+and the converted BF16 checkpoint as its candidate. The reference and
+candidate both merge the generated adapter.
+
+```bash
+git switch --detach 9bac30b
+geometry=(--checkpoint "$cache/pi05_base" --adapter "$adapter" \
+          --cams 3 --horizon 20 --state-dim 14 --discrete-state-input --seeds 16)
+flock "$lock" env MLX_ENABLE_TF32=0 .venv/bin/python -u bench/policy_accuracy.py "${geometry[@]}" \
+    --save-reference --out .scratch/prefill_fp32.npz
+flock "$lock" env -u MLX_ENABLE_TF32 .venv/bin/python -u bench/policy_accuracy.py "${geometry[@]}" \
+    --reference .scratch/prefill_fp32.npz --candidate-checkpoint "$cache/pi05_base_mlx_bf16" \
+    --tuned --compare-tuned-bf16 --out .scratch/prefill_accuracy.jsonl
 ```
 
 ## Shipped inference settings
