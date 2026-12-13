@@ -94,11 +94,13 @@ class Context:
         build = Path(build or BUILD)
         self.lib = _load(build / "libpi05engine.dylib")
         err = ctypes.create_string_buffer(1024)
-        self.ptr = self.lib.pe_create(str(build / "pi05.metallib").encode(), err, 1024)
+        self.library_path = build / "pi05.metallib"
+        self.ptr = self.lib.pe_create(str(self.library_path).encode(), err, 1024)
         if not self.ptr:
             raise RuntimeError(f"Metal engine: {err.value.decode()}")
         self.device = self.lib.pe_device_name(self.ptr).decode()
         self._buffers: list[Buffer] = []
+        self.pipeline_names: dict[int, str] = {}
 
     def close(self):
         if self.ptr:
@@ -128,6 +130,7 @@ class Context:
         handle = self.lib.pe_pipeline(self.ptr, function.encode(), ";".join(spec).encode(), err, 4096)
         if handle < 0:
             raise RuntimeError(f"pipeline {function}: {err.value.decode()}")
+        self.pipeline_names[handle] = function
         return handle
 
     def program(self, concurrent: bool = False) -> Program:
@@ -141,6 +144,7 @@ class Program:
     def __init__(self, ctx: Context, handle: int):
         self.ctx, self.handle = ctx, handle
         self._keep: list = []
+        self.labels: list[str] = []  # pipeline function per dispatch, for profiling
 
     def __len__(self) -> int:
         return self.ctx.lib.pe_program_size(self.ctx.ptr, self.handle)
@@ -148,6 +152,7 @@ class Program:
     def clear(self):
         self.ctx.lib.pe_program_clear(self.ctx.ptr, self.handle)
         self._keep.clear()
+        self.labels.clear()
 
     def dispatch(self, pipeline: int, buffers: dict[int, Buffer | tuple[Buffer, int]], grid, threadgroup,
                  constants: dict[int, bytes | np.ndarray] | None = None, threadgroup_memory: int = 0) -> int:
@@ -169,6 +174,7 @@ class Program:
                                          threadgroup_memory, g, t)
         if index < 0:
             raise RuntimeError("invalid dispatch")
+        self.labels.append(self.ctx.pipeline_names.get(pipeline, "?"))
         return index
 
     def barrier(self):

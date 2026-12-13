@@ -2,6 +2,7 @@
 
   uv run python bench/run.py mlx --steps 10 --cams 3
   uv run python bench/run.py mlx --fuse --quant expert:8
+  uv run python bench/run.py mlx --engine metal --cams 2 --horizon 10   (standalone Metal engine)
   uv run python bench/run.py mps --dtype bfloat16 --attn sdpa
   uv run python bench/run.py cuda --attn sdpa [--torch-compile max-autotune]   (Linux/WSL + NVIDIA)
 
@@ -36,11 +37,18 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     from openpi_mac.mlx_pi.convert import load_pretrained
 
     src = getattr(args, "checkpoint", None) or (MLX_CKPT if args.dtype == "bfloat16" else CHECKPOINT_DIR)
+    if getattr(args, "engine", "mlx") == "metal":
+        from openpi_mac.metal_engine.engine import MetalPolicy
+
+        return MetalPolicy(src, action_horizon=action_horizon or 50, num_steps=args.steps,
+                           discrete_state_input=discrete_state_input)
     model = load_pretrained(src, dtype=args.dtype, action_horizon=action_horizon)
     return policy_from_options(model, args, discrete_state_input)
 
 
 def bench_mlx(args) -> tuple[str, dict]:
+    if args.engine == "metal":
+        return bench_metal(args)
     with closing(build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)) as pol:
         return time_mlx_policy(args, pol)
 
@@ -149,6 +157,35 @@ def time_mlx_policy(args, pol):
     return name, res
 
 
+def bench_metal(args) -> tuple[str, dict]:
+    """The standalone Metal engine at the MLX policy boundary: CPU uint8 RGB, text, state, noise to CPU actions."""
+    with closing(build_policy(args, action_horizon=args.horizon, discrete_state_input=args.discrete_state_input)) as pol:
+        images, state, noise = fixed_inputs(seed=args.seed, cams=args.cams, action_horizon=pol.model.cfg.action_horizon)
+        _, tokens = pol.prepare(images, PROMPT, state)
+        splits: dict[str, list[float]] = {}
+
+        def run():
+            pol(images, PROMPT, state, noise)
+            for k, value in pol.last_timing.items():
+                splits.setdefault(k, []).append(value)
+
+        res = harness.time_it(run, warmup=args.warmup, iters=args.iters)
+        timed = slice(args.warmup, None)
+        res["chunks_per_s"] = round(1000 / res["mean_ms"], 3)
+        for k, v in splits.items():
+            res[k.replace("_ms", "_median_ms")] = round(statistics.median(v[timed]), 2)
+        image_tokens = args.cams * pol.engine.patches
+        res.update(
+            {"framework": "metal-engine", "dtype": "bfloat16", "steps": args.steps, "cams": args.cams,
+             "horizon": pol.model.cfg.action_horizon, "boundary": args.boundary,
+             "boundary_details": "CPU uint8 RGB, text, normalized state and noise to raw CPU actions",
+             "seed": args.seed, "prompt_tokens": len(tokens), "prefix_tokens": image_tokens + len(tokens),
+             "image_tokens": image_tokens, "action_dim": pol.model.cfg.action_dim,
+             "dispatches": len(pol.engine.program(args.cams, len(tokens))),
+             "metal_library": harness.checkpoint_id(pol.engine.ctx.library_path)})
+        return f"metal_engine_pi05_bf16_s{args.steps}_c{args.cams}", res
+
+
 def bench_torch(args) -> tuple[str, dict]:
     """openpi's own PyTorch pi0.5 (vendored) on MPS or CUDA: same weights, inputs and steps as MLX."""
     import torch
@@ -216,7 +253,8 @@ def main():
         ap.error("--fast requires the MLX target")
     if args.horizon is not None and args.horizon < 1:
         ap.error("--horizon must be positive")
-    if args.boundary == "prepared" and (args.target != "mlx" or args.vision != "mlx" or args.ane_gemma):
+    if args.boundary == "prepared" and (args.target != "mlx" or args.vision != "mlx" or args.ane_gemma
+                                        or args.engine != "mlx"):
         ap.error("prepared boundary requires MLX-only inference")
     if args.steps < 1 or args.warmup < 0 or args.iters < 1:
         ap.error("steps and timed calls must be positive, and warmups nonnegative")

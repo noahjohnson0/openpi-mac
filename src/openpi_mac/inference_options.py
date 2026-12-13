@@ -43,6 +43,8 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--ane-model", type=Path, default=DATA_HOME / "ane/pi05_base_siglip.mlpackage")
     ap.add_argument("--ane-cameras", type=int, help="number of cameras to offload (default: all)")
     ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
+    ap.add_argument("--engine", choices=["mlx", "metal"], default="mlx",
+                    help="metal: the standalone Metal engine (BF16 π0.5, numerics of --tuned; native/metal_engine)")
 
 
 def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Namespace:
@@ -67,6 +69,10 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
             setattr(args, name, value)
         elif supplied is unset:
             setattr(args, name, parser.get_default(name))
+    if args.engine == "metal" and (args.fast or args.prefill_quant or args.quant or args.adapter
+                                   or args.expert_linear or args.vision != "mlx" or args.image_keep_ratio != 1.0
+                                   or args.dtype != "bfloat16"):
+        parser.error("--engine metal runs the BF16 model without quantization, adapters, ANE or token pruning")
     return args
 
 
@@ -137,4 +143,6 @@ def inference_arguments(args):
             result.append("--" + name.replace("_", "-"))
     if not args.siglip_gelu_fp32:
         result.append("--siglip-bf16-gelu")
+    if getattr(args, "engine", "mlx") != "mlx":
+        result.extend(["--engine", args.engine])
     return result

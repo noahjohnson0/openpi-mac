@@ -9,7 +9,7 @@
 //   EPI_QKV_ROPE  q | k | v projection with q and k rows permuted so that each 32-row block holds 16 dims
 //                 from the first half of a head and the matching 16 from the second half; applies rotary
 //                 position embedding (as mx.fast.rope, non-traditional) and writes q to D and k, v into
-//                 the key and value caches at row `position + r`.
+//                 the key and value caches at row `position + r` for r < cache_rows (later rows pad M).
 #include "common.h"
 #include "activations.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
@@ -24,6 +24,7 @@ struct ThinParams {
   // EPI_QKV_ROPE
   int q_cols, kv_cols, head_dim, position, ld_cache;
   float log2_base;
+  int cache_rows;  // rows written to the caches; rows past it are padding
 };
 
 constant bool align_M [[function_constant(200)]];
@@ -168,12 +169,12 @@ template <int UM, int UN, int KS>
         device bf16* q = D + int64_t(row) * p.ldd + head * p.head_dim;
         q[d] = r1;
         q[d + hd2] = r2;
-      } else {
+      } else if (row < p.cache_rows) {
         device bf16* k = Kc + int64_t(p.position + row) * p.ld_cache;
         k[d] = r1;
         k[d + hd2] = r2;
       }
-    } else {
+    } else if (row < p.cache_rows) {
       // Value columns keep their natural order.
       device bf16* v = Vc + int64_t(p.position + row) * p.ld_cache + (col - p.q_cols - p.kv_cols);
       v[0] = bf16(lo);
@@ -192,3 +193,4 @@ PE_THIN(1, 2, 4)
 PE_THIN(1, 2, 8)
 PE_THIN(1, 4, 4)
 PE_THIN(2, 2, 8)
+PE_THIN(2, 4, 2)
