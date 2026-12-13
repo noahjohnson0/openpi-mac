@@ -16,10 +16,10 @@ import numpy as np
 
 from openpi_mac.metal_engine.dtypes import from_bf16, to_bf16
 from openpi_mac.metal_engine.expert import ExpertWeights
-from openpi_mac.metal_engine.prefill import PrefixWeights
+from openpi_mac.metal_engine.prefill import Int8Projection, PrefixWeights
 from openpi_mac.metal_engine.vision import VisionWeights
 
-_DTYPES = {"BF16": np.uint16, "F32": np.float32, "F16": np.float16, "I32": np.int32}
+_DTYPES = {"BF16": np.uint16, "F32": np.float32, "F16": np.float16, "I32": np.int32, "I8": np.int8}
 
 
 class Checkpoint:
@@ -83,23 +83,53 @@ def vision_weights(ck: Checkpoint) -> VisionWeights:
     )
 
 
-def prefix_weights(ck: Checkpoint) -> PrefixWeights:
+def prefix_weights(ck: Checkpoint, int8: str | Path | None = None) -> PrefixWeights:
+    """Gemma 2B weights; with `int8` (an exported file) the quantized projections replace the BF16 ones."""
     cfg = ck.config["vlm"]
     n = cfg["depth"]
+    quantized = prefix_int8(int8, n) if int8 is not None else None
 
     def kn(i, name):
         return np.ascontiguousarray(ck.bf16(f"vlm.layers.{i}.{name}.weight").T)
+
+    def projections(name, module):
+        if quantized is not None and (name != "down" or all("down" in q for q in quantized[:-1])):
+            return [None] * n
+        return [kn(i, module) for i in range(n)]
 
     return PrefixWeights(
         width=cfg["width"], mlp_dim=cfg["mlp_dim"], heads=cfg["num_heads"], head_dim=cfg["head_dim"], eps=cfg["eps"],
         rope_base=cfg["rope_base"],
         input_norm=[ck.f32(f"vlm.layers.{i}.input_layernorm.weight") for i in range(n)],
         post_norm=[ck.f32(f"vlm.layers.{i}.post_attention_layernorm.weight") for i in range(n)],
-        q=[kn(i, "self_attn.q_proj") for i in range(n)], k=[kn(i, "self_attn.k_proj") for i in range(n)],
-        v=[kn(i, "self_attn.v_proj") for i in range(n)], o=[kn(i, "self_attn.o_proj") for i in range(n)],
-        gate=[kn(i, "mlp.gate_proj") for i in range(n)], up=[kn(i, "mlp.up_proj") for i in range(n)],
-        down=[kn(i, "mlp.down_proj") for i in range(n)],
+        q=projections("q", "self_attn.q_proj"), k=projections("k", "self_attn.k_proj"),
+        v=projections("v", "self_attn.v_proj"), o=projections("o", "self_attn.o_proj"),
+        gate=projections("gate", "mlp.gate_proj"), up=projections("up", "mlp.up_proj"),
+        down=projections("down", "mlp.down_proj"), int8=quantized,
     )
+
+
+def prefix_int8(path: str | Path, depth: int) -> list[dict[str, Int8Projection]]:
+    """INT8 projections exported by openpi_mac.metal_engine.quantize, per layer and projection name."""
+    ck = Checkpoint(path)
+    with open(ck.file, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        meta = json.loads(f.read(n)).get("__metadata__", {})
+    block = int(meta["block"]) if meta.get("block") else None
+    layers = []
+    for i in range(depth):
+        found = {}
+        for name in ("q", "k", "v", "o", "gate", "up", "down"):
+            prefix = f"vlm.layers.{i}.{name}"
+            if f"{prefix}.codes" not in ck:
+                continue
+            codes = np.ascontiguousarray(ck.raw(f"{prefix}.codes"))
+            inverse = ck.raw(f"{prefix}.inverse") if f"{prefix}.inverse" in ck else None
+            found[name] = Int8Projection(codes=codes, scales=np.ascontiguousarray(ck.raw(f"{prefix}.scales")),
+                                         inverse=None if inverse is None else np.ascontiguousarray(inverse),
+                                         block=block if name == "down" else None)
+        layers.append(found)
+    return layers
 
 
 def time_embedding(t: float, dim: int, min_period: float = 4e-3, max_period: float = 4.0) -> np.ndarray:

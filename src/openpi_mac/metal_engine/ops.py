@@ -362,3 +362,111 @@ def unpad_heads(ctx: Context, prog: Program, src: Operand, dst: Operand, rows: i
     pso = ctx.pipeline("pe_unpad_heads")
     prog.dispatch(pso, {0: src, 1: dst}, grid=(heads, rows, 1), threadgroup=(head_dim, 1, 1),
                   constants={2: np.int32(padded).tobytes()})
+
+
+# ------------------------------------------------------------------------------------------- INT8 prefix
+I8_STORE, I8_RESIDUAL, I8_BIAS = 0, 1, 2
+
+
+def quantize_rows(ctx: Context, prog: Program, x: Operand, codes: Operand, scales: Operand, rows: int, k: int, *,
+                  inverse: Operand | None = None, padded: int | None = None, groups: int = 1,
+                  f32_input: bool = False) -> None:
+    """Symmetric per-row INT8 codes of x [rows, k] (times `inverse` per column when given), as MLX's
+    pi_quantize_int8_rows: scales[r] = amax / 127, codes [rows, padded]. With `groups` > 1, x holds
+    rows / groups token rows of groups * k values, quantized in k-wide blocks with 128 threads."""
+    padded = k if padded is None else padded
+    threads = 256 if groups == 1 else 128
+    pso = ctx.pipeline(f"pe_quantize_rows_{threads}", {500: inverse is not None, 501: f32_input})
+    dims = np.array([k, padded, groups], dtype=np.int32).tobytes()
+    prog.dispatch(pso, {0: x, 1: x, 2: inverse if inverse is not None else scales, 3: codes, 4: scales}, grid=(rows, 1, 1),
+                  threadgroup=(threads, 1, 1), constants={5: dims})
+
+
+def int8_matmul(ctx: Context, prog: Program, codes: Operand, weight: Operand, x_scales: Operand, w_scales: Operand,
+                y: Operand, m: int, n: int, k: int, *, epilogue: int = I8_STORE, c: Operand | None = None,
+                bias: Operand | None = None, ldy: int | None = None) -> None:
+    """y [m, n] = bf16(codes [m, k] . weight [n, k] * x_scales[m] * w_scales[n]) (MLX's pi_int8_matmul)."""
+    tm, tn, groups = 32, 128, 4
+    pso = ctx.pipeline(f"pe_int8_matmul_{tm}_{tn}_{groups}", {502: epilogue})
+    dims = np.array([m, n, k, n if ldy is None else ldy, n], dtype=np.int32).tobytes()
+    prog.dispatch(pso, {0: codes, 1: weight, 2: x_scales, 3: w_scales, 4: bias if bias is not None else y, 5: y,
+                        6: c if c is not None else y}, grid=(-(-n // tn), -(-m // tm), 1),
+                  threadgroup=(groups * 32, 1, 1), constants={7: dims})
+
+
+def grouped_int8(ctx: Context, prog: Program, codes: Operand, weight: Operand, x_scales: Operand, w_scales: Operand,
+                 y: Operand, m: int, n: int, k: int, *, block: int = 4096, epilogue: int = I8_STORE,
+                 c: Operand | None = None) -> None:
+    """INT8 GEMM with one scale pair per `block`-wide K group (MLX's pi_grouped_down)."""
+    if k % block:
+        raise ValueError("K must be a multiple of the block width")
+    pso = ctx.pipeline(f"pe_grouped_int8_{block}", {502: epilogue})
+    dims = np.array([m, n, k, n, n], dtype=np.int32).tobytes()
+    prog.dispatch(pso, {0: codes, 1: weight, 2: x_scales, 3: w_scales, 5: y, 6: c if c is not None else y},
+                  grid=(-(-n // 64), -(-m // 32), 1), threadgroup=(64, 1, 1), constants={7: dims})
+
+
+def gelu_mul(ctx: Context, prog: Program, gate: Operand, up: Operand, out: Operand, count: int) -> None:
+    """out = bf16(gelu_approx(gate) * up), rounded as MLX's compiled elementwise kernel."""
+    pso = ctx.pipeline("pe_gelu_mul")
+    prog.dispatch(pso, {0: gate, 1: up, 2: out}, grid=(-(-count // 256), 1, 1), threadgroup=(256, 1, 1),
+                  constants={3: np.uint32(count).tobytes()})
+
+
+def int8_gate_up(ctx: Context, prog: Program, gate_codes: Operand, up_codes: Operand, gate_w: Operand,
+                 up_w: Operand, gate_scales: Operand, up_scales: Operand, gate_w_scales: Operand,
+                 up_w_scales: Operand, out: Operand, m: int, n: int, k: int) -> None:
+    """out [m, n] = bf16(gelu_approx(gate) * up) of two INT8 projections (as int8_matmul twice, then gelu_mul)."""
+    tm, tn, groups = 32, 128, 4
+    pso = ctx.pipeline(f"pe_int8_gate_up_{tm}_{tn}_{groups}")
+    dims = np.array([m, n, k, n, n], dtype=np.int32).tobytes()
+    prog.dispatch(pso, {0: gate_codes, 1: up_codes, 2: gate_w, 3: up_w, 4: gate_scales, 5: up_scales,
+                        6: gate_w_scales, 8: up_w_scales, 9: out}, grid=(-(-n // tn), -(-m // tm), 1),
+                  threadgroup=(groups * 32, 1, 1), constants={7: dims})
+
+
+def softmax_rows(ctx: Context, prog: Program, x: Operand, out: Operand, rows: int, axis: int, *,
+                 scale: float = 1.0) -> None:
+    """out = softmax(scale * x) over rows of `axis` bf16 values (MLX's precise softmax, single-row kernel)."""
+    if axis > 4096 or scale <= 0 or np.log2(scale) != round(np.log2(scale)):
+        raise ValueError("rows up to 4096 wide and a power-of-two scale")
+    threads = 32 * -(-(-(-axis // 4)) // 32)
+    pso = ctx.pipeline("pe_softmax_rows")
+    prog.dispatch(pso, {0: x, 1: out}, grid=(rows, 1, 1), threadgroup=(threads, 1, 1),
+                  constants={2: np.int32(axis).tobytes(), 3: np.float32(scale).tobytes()})
+
+
+def attention_unfused(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o: Operand,
+                      scores: Buffer, *, heads: int, tokens: int, head_dim: int, scale: float) -> None:
+    """MLX's fallback for maskless prefix attention, reproduced exactly: per head, scores =
+    bf16((q * scale) @ k^T), softmax (float32, bf16 out), o = bf16(scores @ v). q and o are
+    [tokens, heads * head_dim]; k and v [tokens, head_dim] (one KV head); scores holds heads x tokens^2."""
+    if scores.nbytes < heads * tokens * tokens * 2:
+        raise ValueError("score buffer too small")
+    tile = GemmTile(64, 128, 256, 2, 4, 2)
+    qb, qoff = (q if isinstance(q, tuple) else (q, 0))
+    ob, ooff = (o if isinstance(o, tuple) else (o, 0))
+    for h in range(heads):
+        s = (scores, h * tokens * tokens * 2)
+        gemm(ctx, prog, (qb, qoff + h * head_dim * 2), k, s, tokens, tokens, head_dim, transpose_b=True,
+             lda=heads * head_dim, ldb=head_dim, tile=tile)
+    softmax_rows(ctx, prog, scores, scores, heads * tokens, tokens, scale=scale)
+    for h in range(heads):
+        s = (scores, h * tokens * tokens * 2)
+        gemm(ctx, prog, s, v, (ob, ooff + h * head_dim * 2), tokens, head_dim, tokens, transpose_b=False,
+             ldb=head_dim, ldd=heads * head_dim, tile=tile)
+
+
+def quantize_rows_multi(ctx: Context, prog: Program, x: Operand, outputs: list[tuple[Operand, Operand, Operand]],
+                        rows: int, k: int, *, padded: int | None = None) -> None:
+    """quantize_rows of one bf16 input for up to three projections, each (inverse, codes, scales)."""
+    if not 1 <= len(outputs) <= 3:
+        raise ValueError("one to three projections")
+    padded = k if padded is None else padded
+    pso = ctx.pipeline("pe_quantize_rows_multi", {503: len(outputs)})
+    buffers = {0: x}
+    for i in range(3):
+        inverse, codes, scales = outputs[min(i, len(outputs) - 1)]
+        buffers.update({2 + 3 * i: inverse, 3 + 3 * i: codes, 4 + 3 * i: scales})
+    prog.dispatch(pso, buffers, grid=(rows, 1, 1), threadgroup=(256, 1, 1),
+                  constants={1: np.array([k, padded, 1], dtype=np.int32).tobytes()})

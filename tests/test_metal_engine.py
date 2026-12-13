@@ -236,6 +236,20 @@ def test_prefix_attention_matches_mlx(ctx, tiling):
     assert_close(got, want, exact=0.0, rel=1e-2)
 
 
+def test_prefix_attention_unfused_is_mlx_exact(ctx):
+    tokens, heads, hd = 524, 8, 256
+    q, k, v = bf16_bits((tokens, heads * hd)), bf16_bits((tokens, hd)), bf16_bits((tokens, hd))
+    Q = mlx_bf16(q).reshape(1, tokens, heads, hd).transpose(0, 2, 1, 3)
+    K, V = mlx_bf16(k)[None, None], mlx_bf16(v)[None, None]
+    want = as_np(mx.fast.scaled_dot_product_attention(Q, K, V, scale=hd ** -0.5).transpose(0, 2, 1, 3))
+    o = ctx.alloc(tokens * heads * hd * 2)
+    prog = ctx.program()
+    ops.attention_unfused(ctx, prog, ctx.array(q), ctx.array(k), ctx.array(v), o, ctx.alloc(heads * tokens ** 2 * 2),
+                          heads=heads, tokens=tokens, head_dim=hd, scale=hd ** -0.5)
+    run(prog)
+    assert_close(read(o, (tokens, heads * hd)), want.reshape(tokens, heads * hd))
+
+
 def test_vision_attention_matches_mlx(ctx):
     images, tokens, heads, hd, pad = 2, 256, 16, 72, 96
     # SigLIP pads 72-wide heads to 96 for the fused kernel; the engine stores q, k, v padded.
@@ -360,3 +374,102 @@ def test_qkv_heads_epilogue_matches_mlx(ctx):
     got = read(out, (3, m, heads, pad))
     assert_close(got[..., :hd], want)
     assert not got[..., hd:].any()
+
+
+# ------------------------------------------------------------------------------------------- INT8 prefix
+def _int8_linear(n, k, block=None, rows=524):
+    from openpi_mac.mlx_pi.prefill_quant import _Int8Linear
+
+    linear = nn.Linear(k, n, bias=False)
+    linear.weight = mlx_bf16(bf16_bits((n, k), k ** -0.5))
+    maxima = mx.array(np.abs(RNG.standard_normal(k) * 4).astype(np.float32))
+    q8 = _Int8Linear(linear, maxima, 0.5, block)
+    x = bf16_bits((rows, k), 2.0)
+    want = as_np(q8(mlx_bf16(x)))
+    return q8, x, want
+
+
+@pytest.mark.parametrize("n,k", [(2048, 2048), (256, 2048), (16384, 2048)])
+def test_int8_projection_matches_mlx(ctx, n, k):
+    q8, x, want = _int8_linear(n, k)
+    rows, padded = x.shape[0], q8.weight.shape[1]
+    codes, scales = ctx.alloc(rows * padded), ctx.alloc(rows * 4)
+    out = ctx.alloc(rows * n * 2)
+    prog = ctx.program()
+    ops.quantize_rows(ctx, prog, ctx.array(x), codes, scales, rows, k, inverse=ctx.array(np.array(q8.inverse)),
+                      padded=padded)
+    ops.int8_matmul(ctx, prog, codes, ctx.array(np.array(q8.weight)), scales, ctx.array(np.array(q8.scales)), out,
+                    rows, n, padded)
+    run(prog)
+    assert_close(read(out, (rows, n)), want)
+
+
+def test_grouped_int8_residual_matches_mlx(ctx):
+    n, k, rows = 2048, 16384, 524
+    q8, x, y = _int8_linear(n, k, block=4096, rows=rows)
+    res = bf16_bits((rows, n))
+    want = as_np(mlx_bf16(res) + mx.array(y).astype(mx.bfloat16))
+    groups = k // 4096
+    codes, scales = ctx.alloc(rows * k), ctx.alloc(rows * groups * 4)
+    xb = ctx.array(res)
+    prog = ctx.program()
+    ops.quantize_rows(ctx, prog, ctx.array(x), codes, scales, rows * groups, 4096,
+                      inverse=ctx.array(np.array(q8.inverse)), groups=groups)
+    ops.grouped_int8(ctx, prog, codes, ctx.array(np.array(q8.weight)), scales, ctx.array(np.array(q8.scales)), xb,
+                     rows, n, k, epilogue=ops.I8_RESIDUAL, c=xb)
+    run(prog)
+    assert_close(read(xb, (rows, n)), want)
+
+
+def test_gelu_mul_matches_compiled_mlx(ctx):
+    count = 524 * 1024
+    g, u = bf16_bits(count, 2.0), bf16_bits(count, 2.0)
+    want = as_np(mx.compile(lambda a, b: nn.gelu_approx(a) * b)(mlx_bf16(g), mlx_bf16(u)))
+    out = ctx.alloc(count * 2)
+    prog = ctx.program()
+    ops.gelu_mul(ctx, prog, ctx.array(g), ctx.array(u), out, count)
+    run(prog)
+    assert_close(read(out, (count,)), want)
+
+
+def test_int8_gate_up_matches_mlx(ctx):
+    k, n, rows = 2048, 4096, 524
+    from openpi_mac.mlx_pi.prefill_quant import _Int8Linear
+
+    x = bf16_bits((rows, k), 2.0)
+    maxima = mx.array(np.abs(RNG.standard_normal(k) * 4).astype(np.float32))
+    projections = []
+    for _ in range(2):
+        linear = nn.Linear(k, n, bias=False)
+        linear.weight = mlx_bf16(bf16_bits((n, k), k ** -0.5))
+        projections.append(_Int8Linear(linear, maxima, 0.5))
+    gate, up = projections
+    X = mlx_bf16(x)
+    want = as_np(mx.compile(lambda a: nn.gelu_approx(gate(a)) * up(a))(X))
+    bufs = []
+    prog = ctx.program()
+    for q8 in projections:
+        codes, scales = ctx.alloc(rows * k), ctx.alloc(rows * 4)
+        ops.quantize_rows(ctx, prog, ctx.array(x), codes, scales, rows, k, inverse=ctx.array(np.array(q8.inverse)))
+        bufs.append((codes, scales, ctx.array(np.array(q8.weight)), ctx.array(np.array(q8.scales))))
+    out = ctx.alloc(rows * n * 2)
+    (gc, gs, gw, gws), (uc, us, uw, uws) = bufs
+    ops.int8_gate_up(ctx, prog, gc, uc, gw, uw, gs, us, gws, uws, out, rows, n, k)
+    run(prog)
+    assert_close(read(out, (rows, n)), want)
+
+
+def test_shared_input_quantization_matches_separate(ctx):
+    rows, k = 524, 2048
+    x = ctx.array(bf16_bits((rows, k), 2.0))
+    inverses = [ctx.array((1.0 / np.abs(RNG.standard_normal(k) + 2)).astype(np.float32)) for _ in range(3)]
+    separate = [(ctx.alloc(rows * k), ctx.alloc(rows * 4)) for _ in range(3)]
+    shared = [(ctx.alloc(rows * k), ctx.alloc(rows * 4)) for _ in range(3)]
+    prog = ctx.program()
+    for inverse, (codes, scales) in zip(inverses, separate, strict=True):
+        ops.quantize_rows(ctx, prog, x, codes, scales, rows, k, inverse=inverse)
+    ops.quantize_rows_multi(ctx, prog, x, [(inv, c, s) for inv, (c, s) in zip(inverses, shared, strict=True)], rows, k)
+    run(prog)
+    for (c1, s1), (c2, s2) in zip(separate, shared, strict=True):
+        assert np.array_equal(c1.view(np.int8, (rows, k)), c2.view(np.int8, (rows, k)))
+        assert np.array_equal(s1.view(np.float32, (rows,)), s2.view(np.float32, (rows,)))

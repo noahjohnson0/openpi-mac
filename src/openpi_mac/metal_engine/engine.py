@@ -19,7 +19,10 @@ from openpi_mac.metal_engine.vision import VisionEncoder
 
 class Pi05Engine:
     def __init__(self, checkpoint: str | Path, *, cameras: int, horizon: int, steps: int, max_text: int = 200,
-                 ctx: Context | None = None):
+                 ctx: Context | None = None, prefill_int8: str | Path | None = None, mlx_attention: bool = False):
+        """`prefill_int8`: INT8 prefix projections exported by openpi_mac.metal_engine.quantize (the
+        `--prefill-quant metal-int8` policy); BF16 projections otherwise. `mlx_attention` runs the prefix
+        attention as MLX's unfused fallback (exact parity with the MLX policy, slower)."""
         ck = weights_io.Checkpoint(checkpoint)
         self.ck, self.cameras, self.horizon, self.steps = ck, cameras, horizon, steps
         self.ctx = ctx or Context()
@@ -28,8 +31,9 @@ class Pi05Engine:
         max_prefix = image_tokens + max_text
         self.expert = ExpertDenoiser(self.ctx, weights_io.expert_weights(ck, steps), prefix_len=image_tokens,
                                      horizon=horizon, steps=steps, own_program=False, max_prefix=max_prefix)
-        self.prefix = PrefixEncoder(self.ctx, weights_io.prefix_weights(ck), tokens=image_tokens, kv=self.expert.kv,
-                                    cache_rows=image_tokens + horizon, own_program=False, max_tokens=max_prefix)
+        self.prefix = PrefixEncoder(self.ctx, weights_io.prefix_weights(ck, prefill_int8), tokens=image_tokens, kv=self.expert.kv,
+                                    cache_rows=image_tokens + horizon, own_program=False, max_tokens=max_prefix,
+                                    mlx_attention=mlx_attention)
         self.vision = VisionEncoder(self.ctx, weights_io.vision_weights(ck), images=cameras, out=self.prefix.x,
                                     own_program=False)
         self.width = ck.config["vlm"]["width"]
@@ -77,12 +81,14 @@ class _PolicyConfig:
 
 class MetalPolicy:
     """Batch-1 π0.5 policy on the Metal engine with the interface of openpi_mac.mlx_pi.runtime.Policy
-    (infer_with_timing), for serving. Matches the tuned BF16 MLX policy (`--tuned`, token bucket 0)."""
+    (infer_with_timing), for serving. Matches the tuned BF16 MLX policy (`--tuned`, token bucket 0), or
+    with a calibration file its `--prefill-quant metal-int8` variant."""
 
     backend = "metal-engine"
 
     def __init__(self, checkpoint: str | Path, *, action_horizon: int, num_steps: int = 10, cameras: int = 3,
-                 discrete_state_input: bool | None = None, lerobot_preprocessing: bool = False):
+                 discrete_state_input: bool | None = None, lerobot_preprocessing: bool = False,
+                 prefill_calibration: str | Path | None = None, smooth_alpha: float = 0.5):
         import dataclasses
         import json
 
@@ -101,8 +107,14 @@ class MetalPolicy:
             raise ValueError("the Metal engine runs π0.5 checkpoints")
         self.model = _Model(cfg, meta.get("training_config"))
         self.cfg = _PolicyConfig(num_steps)
+        int8 = None
+        if prefill_calibration is not None:
+            from openpi_mac.metal_engine import quantize
+
+            int8 = quantize.ensure(folder, prefill_calibration, alpha=smooth_alpha, horizon=action_horizon)
+        self.prefill_int8 = int8
         self.engine = Pi05Engine(folder, cameras=cameras, horizon=action_horizon, steps=num_steps,
-                                 max_text=cfg.max_token_len)
+                                 max_text=cfg.max_token_len, prefill_int8=int8)
         self.tok = PaligemmaTokenizer(cfg.max_token_len)
         self.discrete_state_input = cfg.pi05 if discrete_state_input is None else discrete_state_input
         self.lerobot_preprocessing = lerobot_preprocessing

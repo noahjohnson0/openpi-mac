@@ -17,8 +17,27 @@ bash bench/metal_engine.sh                   # interleaved timing and FP32-refer
 ```
 
 `--engine metal` also works with the policy server (`openpi_mac.serving`) and `bench/policy_accuracy.py`.
-It accepts only the BF16 options the engine implements (no quantization, adapters, ANE vision or token
-pruning) and does not implement RTC guidance.
+It runs the BF16 model, optionally with the INT8 prefix of `--prefill-quant metal-int8
+--prefill-calibration FILE`; other quantization, adapters, ANE vision, token pruning and RTC guidance
+are not implemented.
+
+### INT8 prefix
+
+With `--prefill-quant metal-int8` the engine runs the Gemma projections as MLX's INT8 policy does:
+SmoothQuant-scaled activations quantized per row, INT8 GEMMs on the tensor units, and 4096-wide scale
+groups for the down projection at horizon 10 (`kernels/int8.metal`, ported from
+`mlx_pi/prefill_quant.py` and `mlx_pi/grouped_int8.py`). The weight codes and scales come from MLX's
+own quantizer: `openpi_mac.metal_engine.quantize` exports them once per checkpoint and calibration
+(in a subprocess, cached under `~/.cache/openpi-mac/metal_engine/`), so the engine's operands are
+identical to the MLX policy's. Projections that read one input share a quantization dispatch, and
+gate and up run in one GEMM pass with the GELU product in its epilogue.
+
+### Exact-parity mode
+
+`Pi05Engine(..., mlx_attention=True)` replaces the fused prefix attention with MLX's unfused fallback
+(per-head bf16 scores, MLX's float32 softmax kernel, bf16 probabilities times values). Every other
+kernel already reproduces MLX, so in this mode a whole chunk can be compared bit for bit against the
+MLX policy. It is slower and meant for verification.
 
 The kernels need the Metal 4 tensor API and a GPU with tensor units (M5 family). Fast math stays off
 in the build: fused elementwise epilogues only reproduce MLX's bf16 rounding sequence without

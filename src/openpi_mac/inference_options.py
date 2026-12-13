@@ -69,10 +69,13 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
             setattr(args, name, value)
         elif supplied is unset:
             setattr(args, name, parser.get_default(name))
-    if args.engine == "metal" and (args.fast or args.prefill_quant or args.quant or args.adapter
-                                   or args.expert_linear or args.vision != "mlx" or args.image_keep_ratio != 1.0
-                                   or args.dtype != "bfloat16"):
-        parser.error("--engine metal runs the BF16 model without quantization, adapters, ANE or token pruning")
+    if args.engine == "metal":
+        if (args.fast or args.quant or args.adapter or args.expert_linear or args.vision != "mlx"
+                or args.image_keep_ratio != 1.0 or args.dtype != "bfloat16" or args.hadamard_down):
+            parser.error("--engine metal runs the BF16 model, optionally with --prefill-quant metal-int8; "
+                         "no other quantization, adapters, ANE or token pruning")
+        if args.prefill_quant not in (None, "metal-int8") or (args.prefill_quant and not args.prefill_calibration):
+            parser.error("--engine metal supports --prefill-quant metal-int8 with --prefill-calibration")
     return args
 
 

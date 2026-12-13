@@ -41,7 +41,9 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
         from openpi_mac.metal_engine.engine import MetalPolicy
 
         return MetalPolicy(src, action_horizon=action_horizon or 50, num_steps=args.steps,
-                           discrete_state_input=discrete_state_input)
+                           discrete_state_input=discrete_state_input,
+                           prefill_calibration=args.prefill_calibration if args.prefill_quant else None,
+                           smooth_alpha=args.smooth_alpha)
     model = load_pretrained(src, dtype=args.dtype, action_horizon=action_horizon)
     return policy_from_options(model, args, discrete_state_input)
 
@@ -183,7 +185,13 @@ def bench_metal(args) -> tuple[str, dict]:
              "image_tokens": image_tokens, "action_dim": pol.model.cfg.action_dim,
              "dispatches": len(pol.engine.program(args.cams, len(tokens))),
              "metal_library": harness.checkpoint_id(pol.engine.ctx.library_path)})
-        return f"metal_engine_pi05_bf16_s{args.steps}_c{args.cams}", res
+        name = f"metal_engine_pi05_bf16_s{args.steps}_c{args.cams}"
+        if pol.prefill_int8 is not None:
+            res.update(prefill_quant=args.prefill_quant, smooth_alpha=args.smooth_alpha,
+                       calibration_sha256=hashlib.sha256(Path(args.prefill_calibration).read_bytes()).hexdigest(),
+                       prefill_int8=harness.checkpoint_id(pol.prefill_int8))
+            name += "_prefill-int8"
+        return name, res
 
 
 def bench_torch(args) -> tuple[str, dict]:
