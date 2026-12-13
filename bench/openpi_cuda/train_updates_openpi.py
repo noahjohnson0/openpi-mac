@@ -124,10 +124,10 @@ class GpuSampler:
 
 
 def smi(*query):
-    return subprocess.run(["nvidia-smi", *query], capture_output=True, text=True, check=False).stdout.strip()
+    return subprocess.run(["nvidia-smi", *query], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def snapshot():
+def snapshot(*, before_updates=False):
     """Contention check: other GPU compute processes, GPU utilization and CPU use outside this process tree."""
     import psutil
 
@@ -149,8 +149,10 @@ def snapshot():
     other_pct = other / psutil.cpu_count()
     apps = [line for line in smi("--query-compute-apps=pid", "--format=csv,noheader").splitlines()
             if line.strip() and int(line) not in mine]
-    util = float(smi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits") or 0)
+    util = float(smi("--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"))
     reasons = []
+    if before_updates and util > 5:
+        reasons.append(f"GPU busy before training ({util:.0f}%)")
     if other_pct > 10:
         reasons.append(f"other processes use {other_pct:.0f}% CPU")
     if apps:
@@ -160,6 +162,15 @@ def snapshot():
             "gpu_state": smi("--query-gpu=temperature.gpu,clocks.sm,power.draw,pstate,memory.used",
                              "--format=csv,noheader"),
             "contended": bool(reasons), "contention_reasons": reasons}
+
+
+def public_host_manifest(path):
+    manifest = json.loads(path.read_text())
+    fields = (
+        "provider", "gpu_name", "num_gpus", "gpu_ram", "gpu_mem_bw", "driver_version", "cpu_name",
+        "cpu_cores_effective", "cpu_ram", "pcie_bw", "pci_gen", "gpu_lanes", "os_version", "dph_total",
+    )
+    return {key: manifest[key] for key in fields if key in manifest}
 
 
 def environment(args):
@@ -197,7 +208,7 @@ def environment(args):
                                               "nvidia-cudnn-cu12", "nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"]},
         "env": {k: os.environ.get(k) for k in ["XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_PREALLOCATE",
                                                 "XLA_FLAGS", "JAX_PLATFORMS"]},
-        "host_manifest": json.loads(args.host_manifest.read_text()) if args.host_manifest else None,
+        "host_manifest": public_host_manifest(args.host_manifest) if args.host_manifest else None,
     }
 
 
@@ -329,18 +340,19 @@ def main():
     }
     env = environment(args)
     gpu = GpuSampler()
-    before = snapshot()
+    before = snapshot(before_updates=True)
     try:
         result.update(run(args, config, gpu))
         status = None
     except Exception as e:  # noqa: BLE001 - record OOM and other failures, then re-raise
         status = e
-        result.update(error=f"{type(e).__name__}: {str(e)[:2000]}", traceback=traceback.format_exc()[-4000:])
+        traceback.print_exc()
+        result["error"] = type(e).__name__
     after = snapshot()
     gpu.stop()
     reasons = before["contention_reasons"] + after["contention_reasons"]
     if status is not None:
-        label = "oom" if "RESOURCE_EXHAUSTED" in result["error"] or "out of memory" in result["error"].lower() else "failed"
+        label = "oom" if "RESOURCE_EXHAUSTED" in str(status) or "out of memory" in str(status).lower() else "failed"
     else:
         label = "contended" if reasons else "official"
     rec = {"name": f"openpi_jax_pi05_lora_b{args.batch_size}_tok{args.max_token_len}", "label": label,

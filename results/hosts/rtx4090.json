@@ -1,0 +1,16 @@
+{
+  "provider": "vast.ai",
+  "gpu_name": "RTX 4090",
+  "num_gpus": 1,
+  "gpu_ram": 24564,
+  "gpu_mem_bw": 879.2,
+  "driver_version": "610.57.04",
+  "cpu_name": "AMD EPYC 9684X 96-Core Processor",
+  "cpu_cores_effective": 32.0,
+  "cpu_ram": 110654,
+  "pcie_bw": 12.7,
+  "pci_gen": 4.0,
+  "gpu_lanes": 8,
+  "os_version": "22.04",
+  "dph_total": 0.48592592592592593
+}

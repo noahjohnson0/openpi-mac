@@ -4,7 +4,7 @@ An unofficial Apple Silicon port of Physical Intelligence’s π0.5. The MLX ser
 
 ## Results
 
-**The plain MLX policy completed 1,935 of 2,000 LIBERO episodes successfully (96.75%).** It served PI’s `pi05_libero` on a 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The bf16 policy used bf16 SigLIP GELU, two camera views, horizon 10 and ten flow steps. Each suite covered ten tasks with 50 trials each. The client replanned every five simulator steps, with client seed 7 and server seed 0. The intervals below are two-sided 95% Wilson intervals over episodes. The pooled interval describes these trials on the fixed task set. [Per-task counts, token lengths and environment](results/libero.jsonl)
+**The historical plain MLX policy completed 1,935 of 2,000 LIBERO episodes successfully (96.75%).** It served PI’s `pi05_libero` on a 40-GPU-core M5 Max Mac Studio with 128 GiB of memory. The bf16 policy used bf16 SigLIP GELU, two camera views, horizon 10 and ten flow steps. Each suite covered ten tasks with 50 trials each. The client replanned every five simulator steps, with client seed 7 and server seed 0. The intervals below are two-sided 95% Wilson intervals over episodes. The pooled interval describes these trials on the fixed task set. [Per-task counts, token lengths and environment](results/libero.jsonl)
 
 | Suite | Successful episodes | 95% Wilson interval |
 |---|---:|---:|
@@ -14,15 +14,17 @@ An unofficial Apple Silicon port of Physical Intelligence’s π0.5. The MLX ser
 | LIBERO-10 | 456/500 | 88.39–93.38% |
 | **Pooled** | **1,935/2,000** | **95.88–97.44%** |
 
-https://github.com/user-attachments/assets/be23d540-ef22-438c-aa0a-10612fbc27d5
+![LIBERO-10 simulation rollouts](media/libero10_rollouts.gif)
 
 The video uses openpi’s LIBERO entry point through the macOS offscreen renderer. DROID has a weight-free observation and action-shape test. [Wrapper](scripts/libero_main_mac.py) · [Serving tests](tests/test_serving.py)
 
-**The merged Gemma INT8 serving path completed 473 of 500 LIBERO-10 episodes (94.6%, 95% Wilson interval 92.26–96.26%).** The earlier INT8 run completed 460 of 500 (92.0%, 95% Wilson interval 89.29–94.07%). At the same two-camera, horizon-10 shape on synthetic `pi05_base` inputs, the median was **66.92 ms end to end** across three official runs on the same Mac Studio, compared with **79.80 ms** for tuned MLX bf16 in the interleaved sweep. The fixed input had **1.96% relative RMS action error** against fp32. On 33 reserved observations using the `pi05_libero` checkpoint, aggregate error was **0.51%**. [Rollout record](results/libero_int8.jsonl) · [Timing records](results/mlx_int8_corrected.jsonl) · [Action-error records](results/mlx_int8_accuracy.jsonl)
+**Calibrated Gemma INT8 completed 473 of 500 LIBERO-10 episodes** (94.6%, 95% Wilson interval 92.26–96.26%) on the M5 Max Mac Studio at serving revision `08edb4c`. On 33 reserved observations from the same fine-tune, aggregate relative RMS error over the seven robot action channels was **0.51% against fp32**. [Rollout record](results/libero_int8.jsonl) · [Action-error records](results/mlx_int8_accuracy.jsonl)
 
-**Opt-in fast preset.** On the M5 Max Mac Studio, median end-to-end latency fell from **66.80 to 41.32 ms (−38.1%)** in a matched sweep on two-camera, horizon-10 `pi05_libero` inputs. The preset uses one flow step, 75% image token retention and an oMLX affine8 expert. [Matched timing records](results/speed_next_final_timing.jsonl)
+**Opt-in fast preset.** On the M5 Max Mac Studio, the shipped `--fast` flag reduced median policy latency from **66.88 to 41.30 ms (−38.2%)** against the calibrated ten-step INT8 control. Both used the same two-camera, horizon-10 `pi05_libero` fixture. Timing starts with CPU inputs and ends with raw CPU actions, before WebSocket serialization. The preset uses one flow step, 75% image token retention and an oMLX affine8 expert. [Shipped-flag timing records](results/fast_head_timing.jsonl)
 
-The preset completed **464/500 LIBERO-10 episodes**. Its 95% Wilson interval of **90.19–94.75%** overlaps the tuned INT8 control's **92.26–96.26%** interval (473/500). [Fast rollout](results/speed_next_rollouts.jsonl) · [Control rollout](results/libero_int8.jsonl)
+The explicit flags used to select the preset completed **464/500 LIBERO-10 episodes**. Its 95% Wilson interval of **90.19–94.75%** overlaps the tuned INT8 control's **92.26–96.26%** interval (473/500). [Fast rollout](results/speed_next_rollouts.jsonl) · [Control rollout](results/libero_int8.jsonl)
+
+These episodes were also used for candidate selection. A separate fixed-input replay verified the shipped flag against the explicit flags through both the raw policy and the WebSocket server. [Parity records](results/fast_head_parity.jsonl)
 
 The preset changes the numerical behavior of the policy. Its **mean relative RMS action error was 80.59% against 10-step FP32** across the 16 synthetic fixtures. Enable it with `--fast` after setting up calibration and the oMLX kernel. [Action-error records](results/speed_next_final_accuracy.jsonl) · [Fast preset setup](docs/PERF.md#opt-in-fast-preset)
 
