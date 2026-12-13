@@ -592,7 +592,7 @@ def test_tuned_accepts_explicit_token_bucket():
 
 
 def test_split_prefill_reuses_vision_graph_for_different_text_lengths():
-    from openpi_mac.sample import fixed_inputs
+    from openpi_mac.sample import PROMPT, fixed_inputs
 
     mx.random.seed(13)
     model = Pi0(dummy_config(dtype="float32"))
@@ -604,16 +604,16 @@ def test_split_prefill_reuses_vision_graph_for_different_text_lengths():
             self.vision_traces += 1
             return super()._encode(images)
 
-    plain = Policy(model, _Tok(), cfg)
+    plain = TracedPolicy(model, _Tok(), cfg)
     split = TracedPolicy(model, _Tok(), dataclasses.replace(cfg, split_prefill=True))
     images, state, _ = fixed_inputs(cams=3)
-    pixels, tokens, _, _, _ = plain.prepare(images, "test", state)
+    pixels, tokens, _, _, _ = plain.prepare(images, PROMPT, state)
     for text in (tokens, mx.concatenate([tokens, tokens], axis=-1)):
         expected, actual = plain._prefill(pixels, text, None), split._prefill(pixels, text, None)
         mx.eval(expected, actual)
         for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
             np.testing.assert_array_equal(np.asarray(actual_tensor), np.asarray(expected_tensor))
-    assert split.vision_traces == 1
+    assert (plain.vision_traces, split.vision_traces) == (2, 1)
 
 
 @pytest.mark.parametrize("bucket", [0, 8])
