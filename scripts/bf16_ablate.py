@@ -77,8 +77,11 @@ def sdpa(q, k, v, scale, mask=None):
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
 
-def attend(self, q, k, v, mask, *, attention_layout='plain'):
-    o = sdpa(q, k, v, self.scale, mask)
+def attend(self, q, k, v, mask, *, attention_layout='plain', force_fused=False):
+    if force_fused:
+        o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask, force_fused=True)
+    else:
+        o = sdpa(q, k, v, self.scale, mask)
     b, _, n, _ = o.shape
     return self.o_proj(o.transpose(0, 2, 1, 3).reshape(b, n, -1))
 

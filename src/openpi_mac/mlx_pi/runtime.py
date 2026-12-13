@@ -189,6 +189,8 @@ class PolicyConfig:
     image_keep_ratio: float = 1.0
     # SigLIP GELU in float32 (as PyTorch computes it). False = bf16 GELU, used for the published LIBERO run.
     siglip_gelu_fp32: bool = True
+    split_prefill: bool = False
+    fused_prefix_attention: bool = False
     fused_vlm_norm: bool = False
     fused_expert_residual: bool = False
     evaluation: Literal["separate", "overlap"] = "separate"
@@ -203,6 +205,10 @@ class PolicyConfig:
             raise ValueError("steps must be positive and token bucket nonnegative")
         if not 0 < self.image_keep_ratio <= 1:
             raise ValueError("image_keep_ratio must be in (0, 1]")
+        if self.split_prefill and (self.image_keep_ratio != 1 or self.ane_model or self.ane_gemma):
+            raise ValueError("split prefill requires MLX prefill with full image retention")
+        if self.fused_prefix_attention and self.ane_gemma:
+            raise ValueError("fused prefix attention requires MLX Gemma")
         if self.image_keep_ratio != 1 and (self.ane_model is not None or self.ane_gemma is not None):
             raise ValueError("image token pruning requires MLX vision and Gemma")
 
@@ -261,7 +267,12 @@ class Policy:
         # pi0.5: the adaRMS modulations depend only on t, which is a fixed grid -> precompute.
         self._mods = [model.time_modulations(t) for t in self._temb] if model.cfg.pi05 else [None] * n
         mx.eval(self._mods)
-        self._prefill = mx.compile(self._prefill_impl) if self.cfg.compile else self._prefill_impl
+        if self.cfg.split_prefill and self.cfg.compile:
+            self._vision = mx.compile(self._encode)
+            self._text_prefill = mx.compile(self._prefill_tokens)
+            self._prefill = self._prefill_split
+        else:
+            self._prefill = mx.compile(self._prefill_impl) if self.cfg.compile else self._prefill_impl
         if self._ane is not None or self._gemma is not None:
             self._vision = mx.compile(self._encode) if self.cfg.compile else self._encode
             self._language = mx.compile(self._embed_language) if self.cfg.compile else self._embed_language
@@ -272,6 +283,12 @@ class Policy:
     # Pure functions of arrays so mx.compile can trace them.
     def _prefill_impl(self, images: mx.array, tokens: mx.array, key_mask: mx.array | None) -> list[mx.array]:
         return self._prefill_embedded(images, self._embed_language(tokens), key_mask)
+
+    def _prefill_split(self, images: mx.array, tokens: mx.array, key_mask: mx.array | None) -> list[mx.array]:
+        return self._text_prefill(self._vision(images), tokens, key_mask)
+
+    def _prefill_tokens(self, feats: mx.array, tokens: mx.array, key_mask: mx.array | None) -> list[mx.array]:
+        return self._prefill_features(feats, self._embed_language(tokens), key_mask)
 
     def _embed_language(self, tokens: mx.array) -> mx.array:
         m = self.model
@@ -305,7 +322,9 @@ class Policy:
         img = feats.astype(self.model.dtype).reshape(1, -1, feats.shape[-1])
         x = mx.concatenate([img, lang], axis=1)
         mask = None if key_mask is None else key_mask[:, None, None, :]
-        return [t for kv in self.model.vlm.prefill(x, positions, mask, fused_norm=self.cfg.fused_vlm_norm) for t in kv]
+        kv = self.model.vlm.prefill(x, positions, mask, fused_norm=self.cfg.fused_vlm_norm,
+                                    fused_attention=self.cfg.fused_prefix_attention)
+        return [tensor for pair in kv for tensor in pair]
 
     def _prefill_selected(self, feats: mx.array, lang: mx.array, key_mask: mx.array | None) -> list[mx.array]:
         if self._gemma is None:

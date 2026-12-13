@@ -15,7 +15,7 @@ from openpi_mac.config import TOKENIZER_PATH
 from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
 from openpi_mac.mlx_pi.parity import metrics
 from openpi_mac.sample import PROMPT, fixed_inputs
-from run import build_policy
+from run import adapter_id, build_policy
 
 
 def evaluate(args, images_and_noise, horizon, discrete):
@@ -34,10 +34,13 @@ def main():
     add_mlx_args(parser)
     parser.add_argument("--checkpoint", type=Path, required=True, help="one source checkpoint for both compute dtypes")
     parser.add_argument("--cams", type=int, choices=(1, 2, 3), required=True)
+    parser.add_argument("--state-dim", type=int, default=8)
     parser.add_argument("--horizon", type=int, required=True)
     parser.add_argument("--discrete-state-input", action=argparse.BooleanOptionalAction, required=True)
     parser.add_argument("--reference-steps", type=int, default=10)
     parser.add_argument("--seeds", type=int, default=16)
+    parser.add_argument("--compare-tuned-bf16", action="store_true",
+                        help="also score against the tuned BF16 policy with matched weights and flow steps")
     parser.add_argument("--candidate-checkpoint", type=Path, help="converted weights for the timed candidate")
     parser.add_argument("--out", type=Path, required=True)
     files = parser.add_mutually_exclusive_group()
@@ -46,6 +49,8 @@ def main():
     args = parse_mlx_args(parser)
     if min(args.horizon, args.seeds, args.steps, args.reference_steps) < 1:
         parser.error("horizon, seeds and flow steps must be positive")
+    if not 1 <= args.state_dim <= 32:
+        parser.error("--state-dim must be in [1, 32]")
     if not args.checkpoint.is_dir():
         parser.error("--checkpoint requires a model directory")
     if args.reference is None and mx.default_device() == mx.gpu and os.environ.get("MLX_ENABLE_TF32") != "0":
@@ -55,13 +60,19 @@ def main():
     reference = defaults.parse_args([])
     reference.dtype, reference.steps, reference.checkpoint = "float32", args.reference_steps, args.checkpoint
 
-    inputs = [fixed_inputs(seed=i, cams=args.cams, action_horizon=args.horizon) for i in range(args.seeds)]
+    reference.adapter = args.adapter
+    inputs = [fixed_inputs(seed=i, cams=args.cams, action_horizon=args.horizon, state_dim=args.state_dim)
+              for i in range(args.seeds)]
     environment = harness.environment()
     before = harness.system_snapshot()
     checkpoint = harness.checkpoint_id(args.checkpoint)
     geometry = {"checkpoint": checkpoint, "tokenizer": harness.checkpoint_id(TOKENIZER_PATH),
                 "cams": args.cams, "horizon": args.horizon, "discrete_state_input": args.discrete_state_input,
                 "reference_steps": args.reference_steps, "seeds": args.seeds}
+    if args.state_dim != 8:
+        geometry["state_dim"] = args.state_dim
+    if args.adapter is not None:
+        geometry["adapter"] = adapter_id(args.adapter)
     if args.reference is None:
         truth, reference_tokens = evaluate(reference, inputs, args.horizon, args.discrete_state_input)
         if args.save_reference:
@@ -83,6 +94,13 @@ def main():
     if args.candidate_checkpoint is not None:
         args.checkpoint = args.candidate_checkpoint
     candidate, prompt_tokens = evaluate(args, inputs, args.horizon, args.discrete_state_input)
+    control = None
+    if args.compare_tuned_bf16:
+        control_args = defaults.parse_args(["--tuned"])
+        control_args.checkpoint, control_args.adapter, control_args.steps = args.checkpoint, args.adapter, args.steps
+        control, control_tokens = evaluate(control_args, inputs, args.horizon, args.discrete_state_input)
+        if prompt_tokens != control_tokens:
+            raise ValueError("token counts differ between candidate and tuned BF16")
     after = harness.system_snapshot()
     if prompt_tokens != reference_tokens:
         raise ValueError("token counts differ between candidate and reference")
@@ -102,6 +120,13 @@ def main():
               "inference_argv": inference_arguments(args), "discrete_state_input": args.discrete_state_input,
               "samples": samples, "mean_rel_rms": float(np.mean([e["rel_rms"] for e in samples])),
               "system_before": before, "system_after": after}
+    if control is not None:
+        for sample, actual, expected in zip(samples, candidate, control, strict=True):
+            sample["vs_tuned_bf16"] = metrics(actual, expected)
+        record["tuned_bf16_argv"] = inference_arguments(control_args)
+    if "adapter" in geometry:
+        record["adapter"] = geometry["adapter"]
+    record["state_dim"] = args.state_dim
     if args.prefill_calibration:
         record["prefill_calibration"] = harness.checkpoint_id(Path(args.prefill_calibration))
     args.out.parent.mkdir(parents=True, exist_ok=True)

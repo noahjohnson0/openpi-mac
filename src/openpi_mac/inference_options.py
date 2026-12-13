@@ -21,7 +21,7 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--kn", nargs="?", const="expert", choices=parts, default=None,
                     help="[K, N] weight layout for thin GEMMs: 'expert' (bare flag) or 'vlm+expert'")
     ap.add_argument("--adapter", type=Path, help="merge a trainer LoRA checkpoint file or directory before tuning")
-    ap.add_argument("--bucket", type=int, default=32)
+    ap.add_argument("--bucket", type=int, help="pad text to this multiple (default: 32, or 0 with --tuned)")
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--tuned", action="store_true", help="use the tuned MLX inference preset")
     ap.add_argument("--fast", action="store_true",
@@ -36,6 +36,8 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--siglip-pad-heads", action="store_true", help="pad SigLIP's 72-wide heads to 96 for SDPA")
     ap.add_argument("--siglip-bf16-gelu", dest="siglip_gelu_fp32", action="store_false",
                     help="evaluate SigLIP GELU in the encoder dtype (bf16 in the historical LIBERO run)")
+    ap.add_argument("--split-prefill", action="store_true", help="compile vision independently of text length")
+    ap.add_argument("--fused-prefix-attention", action="store_true", help="force fused SDPA in Gemma prefill")
     ap.add_argument("--fused-vlm-norm", action="store_true")
     ap.add_argument("--fused-expert-residual", action="store_true", help="fuse the gated residual with expert adaRMS")
     ap.add_argument("--evaluation", choices=["separate", "overlap"], default="separate")
@@ -59,6 +61,8 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
     args = parser.parse_args(argv, namespace=argparse.Namespace(**dict.fromkeys(settings, unset)))
     if args.fast and args.prefill_calibration is None:
         parser.error("--fast requires --prefill-calibration")
+    if args.fast and args.bucket not in (None, 0):
+        parser.error("--fast conflicts with --bucket")
     for name, value in settings.items():
         supplied = getattr(args, name)
         if args.fast:
@@ -68,6 +72,12 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
         elif supplied is unset:
             setattr(args, name, parser.get_default(name))
     return args
+
+
+def token_bucket(args) -> int:
+    if args.bucket is not None:
+        return args.bucket
+    return 0 if args.tuned else 32
 
 
 def policy_from_options(model, args, discrete_state_input=None, *, lerobot_preprocessing=False, adapter=None):
@@ -108,12 +118,13 @@ def policy_from_options(model, args, discrete_state_input=None, *, lerobot_prepr
         raise ValueError("--ane-cameras requires --vision ane")
     ane_model = args.ane_model if args.vision == "ane" else None
     return Policy(model, cfg=PolicyConfig(
-        num_steps=args.steps, compile=not args.no_compile, token_bucket=0 if args.tuned else args.bucket,
+        num_steps=args.steps, compile=not args.no_compile, token_bucket=token_bucket(args),
         discrete_state_input=discrete_state_input, lerobot_preprocessing=lerobot_preprocessing,
         expert_attention=args.expert_attention or ("packed" if args.tuned else "plain"),
         expert_linear=args.expert_linear,
         siglip_pad_heads=args.tuned or args.siglip_pad_heads, image_keep_ratio=args.image_keep_ratio,
         siglip_gelu_fp32=args.siglip_gelu_fp32 and not args.tuned,
+        split_prefill=args.split_prefill, fused_prefix_attention=args.fused_prefix_attention,
         fused_vlm_norm=args.tuned or args.fused_vlm_norm,
         fused_expert_residual=args.tuned or args.fused_expert_residual,
         evaluation="overlap" if args.tuned else args.evaluation,
@@ -132,7 +143,8 @@ def inference_arguments(args):
         value = getattr(args, name)
         if value is not None:
             result.extend(["--" + name.replace("_", "-"), str(value)])
-    for name in ("no_compile", "siglip_pad_heads", "fused_vlm_norm", "fused_expert_residual", "tuned", "hadamard_down"):
+    for name in ("no_compile", "siglip_pad_heads", "split_prefill", "fused_prefix_attention", "fused_vlm_norm",
+                 "fused_expert_residual", "tuned", "hadamard_down"):
         if getattr(args, name):
             result.append("--" + name.replace("_", "-"))
     if not args.siglip_gelu_fp32:

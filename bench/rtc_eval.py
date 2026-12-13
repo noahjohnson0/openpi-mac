@@ -24,7 +24,7 @@ from libero_eval import _wait_server
 import numpy as np
 from openpi_mac.config import DATA_HOME
 from openpi_mac.config import TOKENIZER_PATH
-from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
+from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args, token_bucket
 from openpi_mac.sample import fixed_inputs
 from openpi_mac.serving.policy import CONFIGS
 from openpi_mac.serving.policy import find_norm_stats
@@ -75,7 +75,7 @@ def run_environment(args):
             env["input_assets"][str(path)] = hashlib.file_digest(source, "sha256").hexdigest()
     env["inference_arguments"] = inference_arguments(args)
     env["input_shape"] = {"cameras": 2, "model_image_hw": [224, 224], "action_horizon": cfg.action_horizon,
-                          "max_prompt_tokens": 200, "token_bucket": 0 if args.tuned else args.bucket, "state_tokens": cfg.discrete_state_input,
+                          "max_prompt_tokens": 200, "token_bucket": token_bucket(args), "state_tokens": cfg.discrete_state_input,
                           "flow_steps": args.steps, "dtype": args.dtype}
     return env
 

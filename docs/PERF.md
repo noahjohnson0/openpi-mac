@@ -20,6 +20,159 @@ These are baseline timings for the synthetic `pi05_base` workload. The original 
 
 On the same three-camera, horizon-50, ten-step bf16 workload, storing all expert projections in KN layout increased the median, as did padding expert GEMMs to 65 rows. Splitting attention into segments and updating a suffix KV buffer also failed to improve the plain baseline. The individual-option sweeps include the losing variants, interleaved baselines and contended attempts. Historical options that were subsequently removed can be run at the standalone revision on each record. [All experiment attempts](../results/mlx_m5_max_experiments.jsonl) · [Historical driver and commands](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md)
 
+## Compiled BF16 prefill with three cameras
+
+The fixed workload uses the public `pi05_base` checkpoint and a deterministic
+synthetic LoRA merged before inference. It uses three 224 × 224 images,
+a 14-dimensional state, horizon 20, 68 valid text tokens, and ten flow
+steps. The tuned control encodes the three images as a single SigLIP batch
+and computes the prefix K/V once for all denoise steps.
+
+The end-to-end boundary starts with CPU images, text, normalized state and
+fixed noise, and ends with the raw CPU action chunk. On the M5 Max Mac
+Studio, MLX and mlx-metal 0.32.4 ran three official interleaved rounds
+with five warmups and 30 timed calls per run at `23cd5cc`. The table
+uses the median and range of the run medians. The p90 and prefill
+columns are medians of the corresponding run statistics.
+[Raw timing records](../results/prefill_bf16_m5_timing.jsonl)
+
+| Configuration | End-to-end p50 (range), ms | End-to-end p90, ms | Prefill p50, ms |
+|---|---:|---:|---:|
+| Tuned control | 103.96 (103.93–103.98) | 104.07 | 79.36 |
+| Fuse Gemma prefix projections | 103.54 (103.50–103.65) | 103.70 | 78.79 |
+| Force fused Gemma SDPA | 105.22 (105.09–105.25) | 105.38 | 80.54 |
+| Compile vision independently | 104.10 (104.03–104.12) | 104.26 | 79.43 |
+| Store Gemma prefix weights in NK layout | 104.54 (104.52–104.57) | 104.72 | 79.74 |
+| Use native-width SigLIP heads | 104.11 (104.04–104.12) | 104.24 | 79.48 |
+
+The tested fusion combines Q/K/V and gate/up projections and keeps the same
+BF16 matmul policy. It is the only fixed-shape variant whose end-to-end
+range fell below the tuned control's range. The serving option is
+`--tuned --fuse vlm+expert`. The timing record also retains the attempts
+rejected by the idle-system gate.
+
+The full-checkpoint suite at `9bac30b` passed the FP32 layerwise check,
+the 16-input BF16 comparison against PyTorch, and the split-prefill
+comparison against the plain BF16 policy. It ran on the M5 Max with
+`MLX_ENABLE_TF32=0`. [Full test report](../results/prefill_bf16_m5_parity.xml)
+
+### Stage profile and changing text lengths
+
+Each stage has its own evaluated device-input boundary. Batched SigLIP
+includes the multimodal projector. Token embedding includes language
+scaling. Gemma takes prepared image and text embeddings and returns
+prefix K/V. Each row summarizes three official runs.
+[Stage records](../results/prefill_bf16_m5_stages.jsonl)
+
+| Mac Studio stage | p50 (run range), ms | p90, ms |
+|---|---:|---:|
+| SigLIP, three images together | 17.58 (17.58–17.60) | 17.71 |
+| Token embedding | 0.18 (0.16–0.19) | 0.23 |
+| Gemma prefix | 61.81 (61.80–61.86) | 61.96 |
+| Whole prefill | 79.25 (79.20–79.30) | 79.40 |
+| SigLIP, three serial images | 24.26 (24.24–24.30) | 24.73 |
+
+The varying-state profile warms one state shape and then evaluates 30
+state seeds per run. The fixture had ten exact text lengths, which fit into
+one stored shape with `--bucket 32`. Splitting compilation reuses the
+vision trace across those text lengths. Bucketing gives the lowest p90
+on this sequence, with a higher median than the exact-length control.
+Each row summarizes three official runs. The records retain the valid
+and stored token lengths for every request and all contended attempts.
+[Varying-state records](../results/prefill_bf16_m5_shapes.jsonl) ·
+[Trace test](../tests/test_serving.py)
+
+| Mac Studio varying-state prefill | Stored text shapes | p50 (run range), ms | p90 (run range), ms |
+|---|---:|---:|---:|
+| Tuned control | 10 | 79.55 (79.51–79.60) | 83.56 (83.53–105.97) |
+| Compile vision independently | 10 | 79.49 (79.46–79.53) | 80.90 (80.86–80.94) |
+| Bucket text to a multiple of 32 | 1 | 80.41 (80.41–80.43) | 80.53 (80.52–80.55) |
+
+### Full-checkpoint action error
+
+The action comparison uses 16 fixed inputs and all 32 raw output channels.
+The FP32 reference disables TF32 and uses the same generated adapter. The
+tuned BF16 comparison uses the converted checkpoint and the same schedule.
+Independent compilation matched the tuned raw actions across the fixture.
+Forced fused SDPA and native-width SigLIP exceeded the existing 2.2% BF16
+relative RMS tolerance on at least one input. Projection fusion and both
+bucket settings were within the 2.2% relative RMS and 0.9997 cosine
+thresholds on every input. [Per-input action errors](../results/prefill_bf16_m5_accuracy.jsonl)
+
+| Configuration | Mean relative RMS vs FP32 | Max relative RMS vs tuned BF16 | Min cosine vs tuned BF16 |
+|---|---:|---:|---:|
+| Tuned control | 1.73% | 0.00% | 1.000000 |
+| Compile vision independently | 1.73% | 0.00% | 1.000000 |
+| Bucket text to a multiple of 16 | 1.72% | 0.36% | 0.999994 |
+| Bucket text to a multiple of 32 | 1.72% | 0.38% | 0.999995 |
+| Force fused Gemma SDPA | 1.56% | 2.47% | 0.999716 |
+| Store Gemma prefix weights in NK layout | 1.73% | 0.00% | 1.000000 |
+| Use native-width SigLIP heads | 1.60% | 3.71% | 0.999328 |
+| Fuse Gemma prefix projections | 1.89% | 1.43% | 0.999906 |
+
+The M4 Pro attempts encountered a GPU already at 98–99% utilization and
+carry contended labels. [M4 Pro diagnostic attempts](../results/prefill_bf16_m4_diagnostics.jsonl)
+
+### Reproduce the fixed-shape sweep
+
+Run in Bash from the repository root with the converted checkpoint and
+tokenizer in the model cache. The fixture generator creates a synthetic
+adapter. Each command acquires one GPU lock. The A/B driver uses
+`--lock-held` when called under `flock`.
+
+```bash
+git switch --detach 23cd5cc
+uv sync --locked --python 3.12 --group dev
+export PYTHONPATH="$PWD/src:$PWD/bench"
+unset MLX_ENABLE_TF32
+cache="${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}"
+lock="$cache/gpu.lock"
+mkdir -p .scratch/fixture
+flock "$lock" .venv/bin/python -c \
+    'from pathlib import Path; from rtc_verify import synthesize; synthesize(Path(".scratch/fixture"))'
+adapter=".scratch/fixture/adapter.safetensors"
+printf -v common '%q ' --adapter "$adapter" --cams 3 --horizon 20 --state-dim 14 --discrete-state-input --seed 0
+printf -v core '%q ' --fuse expert --fused-vlm-norm --fused-expert-residual \
+    --expert-attention packed --siglip-bf16-gelu --evaluation overlap
+flock "$lock" .venv/bin/python -u bench/ab.py --lock-held --rounds 3 --official \
+    --max-retries 36 --idle-before 5 --no-fidelity --out .scratch/prefill_timing.jsonl \
+    "tuned=$common --tuned" "fused-sdpa=$common --tuned --fused-prefix-attention" \
+    "split-prefill=$common --tuned --split-prefill" "nk-layout=$common$core --bucket 0 --siglip-pad-heads" \
+    "native-vision=$common$core --kn vlm --bucket 0" "fused-vlm=$common --tuned --fuse vlm+expert"
+```
+
+Profile the same prepared inputs with the tuned settings and then
+change the input geometry. Use the same fixture generator and GPU lock.
+For the serial SigLIP comparison, add `--serial-vision --stage siglip`.
+For the varying-state comparison, repeat the last command with
+`--split-prefill` and with `--bucket 32` in separate invocations and give
+each variant a distinct tag.
+
+```bash
+flock "$lock" .venv/bin/python -u bench/prefill_profile.py --tuned \
+    --adapter "$adapter" --round 1 --tag batched --idle-before 8 --out .scratch/prefill_stages.jsonl
+flock "$lock" .venv/bin/python -u bench/prefill_profile.py --tuned \
+    --adapter "$adapter" --stage prefill --vary-state --round 1 --tag tuned --idle-before 8 \
+    --out .scratch/prefill_shapes.jsonl
+```
+
+The action scorer uses the original FP32 checkpoint as its reference
+and the converted BF16 checkpoint as its candidate. The reference and
+candidate both merge the generated adapter. Repeat the scoring command
+with the corresponding inference flags for each option. Use
+`--tuned --bucket 16` and `--tuned --bucket 32` for the bucket comparisons.
+
+```bash
+git switch --detach 9bac30b
+geometry=(--checkpoint "$cache/pi05_base" --adapter "$adapter" \
+          --cams 3 --horizon 20 --state-dim 14 --discrete-state-input --seeds 16)
+flock "$lock" env MLX_ENABLE_TF32=0 .venv/bin/python -u bench/policy_accuracy.py "${geometry[@]}" \
+    --save-reference --out .scratch/prefill_fp32.npz
+flock "$lock" env -u MLX_ENABLE_TF32 .venv/bin/python -u bench/policy_accuracy.py "${geometry[@]}" \
+    --reference .scratch/prefill_fp32.npz --candidate-checkpoint "$cache/pi05_base_mlx_bf16" \
+    --tuned --compare-tuned-bf16 --out .scratch/prefill_accuracy.jsonl
+```
+
 ## Shipped inference settings
 
 The server, rollout runner and MLX benchmark share the [same option parser and policy construction](../src/openpi_mac/inference_options.py). To reproduce the historical plain computation, pass `--siglip-bf16-gelu`. The current default evaluates this activation in fp32. For the tuned computation, add the following options to the same command.

@@ -174,7 +174,7 @@ def environment() -> dict:
         env["host_note"] = note
     if revision := os.environ.get("OPENPI_MAC_OMLX_REVISION"):
         env["omlx_commit"] = revision
-    for package in ("mlx", "torch", "transformers", "coremltools", "numpy", "pillow", "sentencepiece", "pyarrow"):
+    for package in ("mlx", "mlx-metal", "torch", "transformers", "coremltools", "numpy", "pillow", "sentencepiece", "pyarrow"):
         try:
             env[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
