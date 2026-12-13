@@ -114,8 +114,27 @@ def time_policy(args):
             "fixture_seed": 0, "server_seed": 0, "guidance_weight": 5, "delay": 2, "overlap": 5}
 
 
+def run_id(suite, strategy, delay):
+    return f"{suite}-{strategy}-{'wall' if delay is None else delay}"
+
+
+def phase_runs(args):
+    """The (suite, strategy, delay) runs a smoke, fixed, real or literature phase evaluates, in order."""
+    paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
+    if args.phase == "smoke":
+        conditions = [("rtc", 2)]
+    elif args.phase == "fixed":
+        conditions = [("sync", 0)] + [(s, d) for d in (0, 2, 4, 6, 8) for s in ("naive", "rtc")]
+    elif paper:
+        conditions = [("rtc", d) for d in args.delays or paper.delays]
+    else:
+        conditions = [(s, None) for s in ("sync", "naive", "rtc")]
+    runs = [(suite, strategy, delay) for strategy, delay in conditions for suite in args.suites]
+    return [r for r in runs if not args.runs or run_id(*r) in args.runs]
+
+
 def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
-    tag = f"{suite}-{strategy}-{'wall' if delay is None else delay}"
+    tag = run_id(suite, strategy, delay)
     if parity:
         tag += "-upstream" if upstream else "-parity"
     directory = args.out / tag
@@ -210,6 +229,8 @@ def parse_args(argv=None):
     parser.add_argument("--suites", choices=PAPER_SUITES, nargs="+")
     parser.add_argument("--protocol", choices=PAPER_PROTOCOLS, default="futurertc")
     parser.add_argument("--delays", type=int, nargs="+", help="subset of the literature sweep")
+    parser.add_argument("--runs", nargs="+", metavar="RUN_ID",
+                        help="evaluate only these runs of a fixed or real phase, e.g. libero_10-rtc-4 (to repeat contended runs)")
     args = parse_mlx_args(parser, argv)
     paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
     args.config = paper.config if paper else "pi05_libero"
@@ -223,13 +244,18 @@ def parse_args(argv=None):
         args.trials = 50 if paper else 2
     if args.delays and (not paper or not set(args.delays).issubset(paper.delays)):
         parser.error("--delays must be a subset of the selected literature protocol's delays")
+    if args.runs:
+        if args.phase not in ("fixed", "real"):
+            parser.error("--runs applies to the fixed and real phases")
+        planned = {run_id(*r) for r in phase_runs(argparse.Namespace(**{**vars(args), "runs": None}))}
+        if unknown := sorted(set(args.runs) - planned):
+            parser.error(f"--runs names runs the {args.phase} phase does not plan: {', '.join(unknown)}")
     args.out = args.out.resolve()
     return args
 
 
 def main():
     args = parse_args()
-    paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
     args.out.mkdir(parents=True)
     if args.phase == "timing":
         (args.out / "timing.json").write_text(json.dumps(time_policy(args), indent=2) + "\n")
@@ -241,16 +267,8 @@ def main():
         raise SystemExit(0 if all(matches) else 1)
     if args.phase == "smoke":
         args.max_tasks, args.trials = 1, 1
-        conditions = [("rtc", 2)]
-    elif args.phase == "fixed":
-        conditions = [("sync", 0)] + [(s, d) for d in (0, 2, 4, 6, 8) for s in ("naive", "rtc")]
-    elif paper:
-        conditions = [("rtc", d) for d in args.delays or paper.delays]
-    else:
-        conditions = [(s, None) for s in ("sync", "naive", "rtc")]
-    for strategy, delay in conditions:
-        for suite in args.suites:
-            evaluate(args, suite, strategy, delay)
+    for suite, strategy, delay in phase_runs(args):
+        evaluate(args, suite, strategy, delay)
 
 
 if __name__ == "__main__":

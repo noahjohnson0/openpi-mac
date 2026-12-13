@@ -5,7 +5,11 @@
 
 Writes realtime_runs.jsonl (one row per evaluated condition, with its run manifest, system snapshots
 and every episode row), realtime_inference.jsonl (the paired timing phase) and
-realtime_environment.jsonl (one row per phase). Each row carries the phase environment as `env`.
+realtime_environment.jsonl (one row per phase attempt). Each row carries the phase environment as `env`.
+
+A run repeated with `bench/rtc_eval.py <phase> --runs RUN_ID ...` goes in the tree as `<phase>-rerun<N>/`.
+The highest N holding a run id is its record; every earlier attempt of that run id is kept in
+realtime_runs_superseded.jsonl with `superseded_by` naming the attempt that replaced it.
 """
 
 from __future__ import annotations
@@ -30,26 +34,32 @@ def upstream_trace(log):
     return {key: match[0] if match else None for key, match in found.items()}
 
 
+def attempts(tree, phase):
+    """The phase directory, then its rerun directories in rerun order."""
+    reruns = [(int(m[1]), p) for p in tree.glob(f"{phase}-rerun*") if (m := re.fullmatch(rf"{phase}-rerun(\d+)", p.name))]
+    return [tree / phase, *(p for _, p in sorted(reruns))]
+
+
 def pack(tree, machine):
-    environments, runs, inference = [], [], []
+    environments, runs, inference, superseded = [], [], [], []
+    latest = {}
     timing = tree / "timing/timing.json"
     if timing.exists():
         record = json.loads(timing.read_text())
         inference.append({"env": record["environment"], "machine": machine, "host": machine, **record})
         environments.append({"env": record["environment"], "machine": machine, "phase": "timing"})
-    for phase in PHASES:
-        root = tree / phase
+    for phase, root in ((phase, root) for phase in PHASES for root in attempts(tree, phase)):
         if not (root / "environment.json").exists():
             continue
         env = json.loads((root / "environment.json").read_text())
-        environments.append({"env": env, "machine": machine, "phase": phase})
+        environments.append({"env": env, "machine": machine, "phase": phase, "attempt": root.name})
         checks = {path.name.removesuffix("-parity.json"): json.loads(path.read_text())
                   for path in root.glob("*-parity.json")}
         for directory in sorted(p for p in root.iterdir() if p.is_dir()):
             manifest = directory / "run.json"
             if not manifest.exists():
                 raise ValueError(f"{directory} has no run.json; pack only finished phases")
-            row = {"env": env, "machine": machine, "phase": phase, "run_id": directory.name,
+            row = {"env": env, "machine": machine, "phase": phase, "attempt": root.name, "run_id": directory.name,
                    "run": json.loads(manifest.read_text()),
                    "episodes": read_jsonl(directory / "episodes.jsonl")}
             if phase == "parity":
@@ -57,8 +67,11 @@ def pack(tree, machine):
                 row["parity"] = checks.get(suite)
                 if directory.name.endswith("-upstream"):
                     row["upstream_trace"] = upstream_trace((directory / "client.log").read_text())
-            runs.append(row)
-    return environments, runs, inference
+            if (phase, directory.name) in latest:
+                superseded.append({**latest[phase, directory.name], "superseded_by": root.name})
+            latest[phase, directory.name] = row
+    runs = list(latest.values())
+    return environments, runs, inference, superseded
 
 
 def main():
@@ -67,14 +80,14 @@ def main():
     parser.add_argument("--machine", required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    environments, runs, inference = pack(args.tree, args.machine)
+    environments, runs, inference, superseded = pack(args.tree, args.machine)
     args.out.mkdir(parents=True, exist_ok=True)
     for name, rows in (("realtime_environment", environments), ("realtime_runs", runs),
-                       ("realtime_inference", inference)):
+                       ("realtime_inference", inference), ("realtime_runs_superseded", superseded)):
         with (args.out / f"{name}.jsonl").open("w") as out:
             out.writelines(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
     print(f"packed {len(runs)} runs, {sum(len(r['episodes']) for r in runs)} episodes, "
-          f"{len(inference)} timing record(s) into {args.out}")
+          f"{len(inference)} timing record(s), {len(superseded)} superseded attempt(s) into {args.out}")
 
 
 if __name__ == "__main__":

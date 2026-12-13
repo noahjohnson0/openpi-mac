@@ -344,3 +344,43 @@ def test_rtc_eval_environment_hashes_the_policy_inputs(tmp_path, monkeypatch):
                                 "--norm-stats", str(tmp_path / "assets"), "--adapter", str(adapter)])
     env = rtc_eval.run_environment(args)
     assert set(env["input_assets"]) == {str(checkpoint / "model.safetensors"), str(stats), str(tokenizer), str(adapter)}
+
+
+def test_rtc_eval_reruns_only_the_named_runs_of_a_phase(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+    import rtc_eval
+
+    out = str(tmp_path / "out")
+    full = rtc_eval.phase_runs(rtc_eval.parse_args(["fixed", "--out", out]))
+    assert len(full) == 22 and full[:2] == [("libero_10", "sync", 0), ("libero_spatial", "sync", 0)]
+    assert rtc_eval.phase_runs(rtc_eval.parse_args(["real", "--out", out, "--runs", "libero_spatial-rtc-wall"])) == [
+        ("libero_spatial", "rtc", None)]
+    picked = rtc_eval.parse_args(["fixed", "--out", out, "--runs", "libero_spatial-rtc-8", "libero_10-naive-0"])
+    assert rtc_eval.phase_runs(picked) == [("libero_10", "naive", 0), ("libero_spatial", "rtc", 8)]
+    for bad in (["fixed", "--out", out, "--runs", "libero_10-rtc-3"], ["smoke", "--out", out, "--runs", "libero_10-rtc-2"]):
+        with pytest.raises(SystemExit):
+            rtc_eval.parse_args(bad)
+
+
+def test_rtc_pack_keeps_the_latest_attempt_and_records_the_superseded_one(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+    import json
+    import rtc_pack
+
+    for attempt, runs, status in (("fixed", ("libero_10-rtc-2", "libero_10-rtc-4"), "contended"),
+                                  ("fixed-rerun2", ("libero_10-rtc-4",), "official"),
+                                  ("fixed-rerun10", ("libero_10-rtc-2",), "official")):
+        (tmp_path / attempt).mkdir()
+        (tmp_path / attempt / "environment.json").write_text(json.dumps({"git_commit": attempt}))
+        for run in runs:
+            (tmp_path / attempt / run).mkdir()
+            (tmp_path / attempt / run / "run.json").write_text(json.dumps({"measurement_status": status}))
+            (tmp_path / attempt / run / "episodes.jsonl").write_text(json.dumps({"success": attempt}) + "\n")
+    environments, runs, inference, superseded = rtc_pack.pack(tmp_path, "m5-max")
+    assert [e["attempt"] for e in environments] == ["fixed", "fixed-rerun2", "fixed-rerun10"]
+    assert [(r["run_id"], r["attempt"], r["env"]["git_commit"], r["episodes"][0]["success"]) for r in runs] == [
+        ("libero_10-rtc-2", "fixed-rerun10", "fixed-rerun10", "fixed-rerun10"),
+        ("libero_10-rtc-4", "fixed-rerun2", "fixed-rerun2", "fixed-rerun2")]
+    assert sorted((r["run_id"], r["attempt"], r["superseded_by"]) for r in superseded) == [
+        ("libero_10-rtc-2", "fixed", "fixed-rerun10"), ("libero_10-rtc-4", "fixed", "fixed-rerun2")]
+    assert inference == []
