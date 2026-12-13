@@ -577,6 +577,23 @@ def test_server_health_during_inference_and_per_result_timing():
     assert len(thread_ids) == 2 and thread_ids[0] == thread_ids[1]
 
 
+def test_split_prefill_reuses_vision_graph_for_different_text_lengths():
+    from openpi_mac.sample import fixed_inputs
+
+    mx.random.seed(13)
+    model = Pi0(dummy_config(dtype="float32"))
+    cfg = PolicyConfig(num_steps=1, token_bucket=0)
+    plain = Policy(model, _Tok(), cfg)
+    split = Policy(model, _Tok(), dataclasses.replace(cfg, split_prefill=True))
+    images, state, _ = fixed_inputs(cams=3)
+    pixels, tokens, _, _, _ = plain.prepare(images, "test", state)
+    for text in (tokens, mx.concatenate([tokens, tokens], axis=-1)):
+        expected, actual = plain._prefill(pixels, text, None), split._prefill(pixels, text, None)
+        mx.eval(expected, actual)
+        for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(np.asarray(actual_tensor), np.asarray(expected_tensor))
+
+
 @pytest.mark.parametrize("bucket", [0, 8])
 def test_pruned_prefix_matches_masked_reference(bucket):
     from openpi_mac.sample import fixed_inputs

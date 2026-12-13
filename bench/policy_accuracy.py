@@ -15,7 +15,7 @@ from openpi_mac.config import TOKENIZER_PATH
 from openpi_mac.inference_options import add_mlx_args, inference_arguments, parse_mlx_args
 from openpi_mac.mlx_pi.parity import metrics
 from openpi_mac.sample import PROMPT, fixed_inputs
-from run import build_policy
+from run import adapter_id, build_policy
 
 
 def evaluate(args, images_and_noise, horizon, discrete):
@@ -34,6 +34,7 @@ def main():
     add_mlx_args(parser)
     parser.add_argument("--checkpoint", type=Path, required=True, help="one source checkpoint for both compute dtypes")
     parser.add_argument("--cams", type=int, choices=(1, 2, 3), required=True)
+    parser.add_argument("--state-dim", type=int, default=8)
     parser.add_argument("--horizon", type=int, required=True)
     parser.add_argument("--discrete-state-input", action=argparse.BooleanOptionalAction, required=True)
     parser.add_argument("--reference-steps", type=int, default=10)
@@ -46,6 +47,8 @@ def main():
     args = parse_mlx_args(parser)
     if min(args.horizon, args.seeds, args.steps, args.reference_steps) < 1:
         parser.error("horizon, seeds and flow steps must be positive")
+    if not 1 <= args.state_dim <= 32:
+        parser.error("--state-dim must be in [1, 32]")
     if not args.checkpoint.is_dir():
         parser.error("--checkpoint requires a model directory")
     if args.reference is None and mx.default_device() == mx.gpu and os.environ.get("MLX_ENABLE_TF32") != "0":
@@ -55,13 +58,19 @@ def main():
     reference = defaults.parse_args([])
     reference.dtype, reference.steps, reference.checkpoint = "float32", args.reference_steps, args.checkpoint
 
-    inputs = [fixed_inputs(seed=i, cams=args.cams, action_horizon=args.horizon) for i in range(args.seeds)]
+    reference.adapter = args.adapter
+    inputs = [fixed_inputs(seed=i, cams=args.cams, action_horizon=args.horizon, state_dim=args.state_dim)
+              for i in range(args.seeds)]
     environment = harness.environment()
     before = harness.system_snapshot()
     checkpoint = harness.checkpoint_id(args.checkpoint)
     geometry = {"checkpoint": checkpoint, "tokenizer": harness.checkpoint_id(TOKENIZER_PATH),
                 "cams": args.cams, "horizon": args.horizon, "discrete_state_input": args.discrete_state_input,
                 "reference_steps": args.reference_steps, "seeds": args.seeds}
+    if args.state_dim != 8:
+        geometry["state_dim"] = args.state_dim
+    if args.adapter is not None:
+        geometry["adapter"] = adapter_id(args.adapter)
     if args.reference is None:
         truth, reference_tokens = evaluate(reference, inputs, args.horizon, args.discrete_state_input)
         if args.save_reference:
@@ -102,6 +111,9 @@ def main():
               "inference_argv": inference_arguments(args), "discrete_state_input": args.discrete_state_input,
               "samples": samples, "mean_rel_rms": float(np.mean([e["rel_rms"] for e in samples])),
               "system_before": before, "system_after": after}
+    if "adapter" in geometry:
+        record["adapter"] = geometry["adapter"]
+    record["state_dim"] = args.state_dim
     if args.prefill_calibration:
         record["prefill_calibration"] = harness.checkpoint_id(Path(args.prefill_calibration))
     args.out.parent.mkdir(parents=True, exist_ok=True)

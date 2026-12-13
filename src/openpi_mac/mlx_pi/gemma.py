@@ -68,7 +68,8 @@ class GemmaAttention(nn.Module):
         return apply_rope(q, positions, self.rope_base)
 
     def attend(
-        self, q: mx.array, k: mx.array, v: mx.array, mask: mx.array | None, *, attention_layout: AttentionLayout = "plain"
+        self, q: mx.array, k: mx.array, v: mx.array, mask: mx.array | None, *, attention_layout: AttentionLayout = "plain",
+        force_fused: bool = False,
     ) -> mx.array:
         b, h, n, d = q.shape
         if (attention_layout == "split-kv" and mask is None and d == 256
@@ -79,7 +80,10 @@ class GemmaAttention(nn.Module):
         pack = attention_layout != "plain" and k.shape[1] == 1 and (mask is None or mask.shape[-2] == 1)
         if pack:
             q = q.transpose(0, 2, 1, 3).reshape(b, 1, n * h, d)
-        o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+        if force_fused:
+            o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask, force_fused=True)
+        else:
+            o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         return self.o_proj((o if pack else o.transpose(0, 2, 1, 3)).reshape(b, n, -1))
 
 
@@ -126,6 +130,7 @@ class GemmaLayer(nn.Module):
         mods: tuple[mx.array, mx.array] | None = None,
         attention_layout: AttentionLayout = "plain",
         fused_norm: bool = False,
+        fused_attention: bool = False,
     ) -> tuple[mx.array | None, KV]:
         """Returns (new hidden, this layer's own K/V). With `past`, queries also attend to it.
         `mods`: precomputed adaRMS modulations (input, post-attention) replacing `cond`."""
@@ -135,7 +140,8 @@ class GemmaLayer(nn.Module):
             h, gate = self.input_layernorm(x, cond, fused=fused_norm)
         if kv_only:
             return None, self.self_attn.kv(h, positions)
-        y, kv = self.attention(h, positions, mask, past, attention_layout=attention_layout)
+        y, kv = self.attention(h, positions, mask, past, attention_layout=attention_layout,
+                               force_fused=fused_attention)
         x = gated_residual(x, y, gate)
         if mods is not None:
             h, gate = self.post_attention_layernorm.apply(x, mods[1], fused=fused_norm)
@@ -146,6 +152,7 @@ class GemmaLayer(nn.Module):
 
     def attention(
         self, h: mx.array, positions, mask: mx.array | None, past: KV | None, *, attention_layout: AttentionLayout,
+        force_fused: bool = False,
     ) -> tuple[mx.array, KV]:
         q, k, v = self.self_attn.qkv(h, positions)
         if past is None:
@@ -153,7 +160,7 @@ class GemmaLayer(nn.Module):
         else:
             keys = mx.concatenate([past[0], k], axis=2)
             values = mx.concatenate([past[1], v], axis=2)
-        return self.self_attn.attend(q, keys, values, mask, attention_layout=attention_layout), (k, v)
+        return self.self_attn.attend(q, keys, values, mask, attention_layout=attention_layout, force_fused=force_fused), (k, v)
 
 
 class GemmaStack(nn.Module):
@@ -166,7 +173,8 @@ class GemmaStack(nn.Module):
         self.norm = AdaRMSNorm(cfg.width, cfg.width, cfg.eps) if cfg.adarms else RMSNorm(cfg.width, cfg.eps)
         self.checkpoint = False
 
-    def prefill(self, x: mx.array, positions, mask: mx.array | None, *, fused_norm: bool = False) -> list[KV]:
+    def prefill(self, x: mx.array, positions, mask: mx.array | None, *, fused_norm: bool = False,
+                fused_attention: bool = False) -> list[KV]:
         """Run the prefix through all layers and return per-layer K/V (post-RoPE).
 
         The prefix hidden state after the last layer is never used by pi0, so the last
@@ -176,7 +184,7 @@ class GemmaStack(nn.Module):
         for i, layer in enumerate(self.layers):
             last = i == len(self.layers) - 1
             run = nn.utils.checkpoint(layer) if self.checkpoint and not last else layer
-            x, kv = run(x, positions, mask, kv_only=last, fused_norm=fused_norm)
+            x, kv = run(x, positions, mask, kv_only=last, fused_norm=fused_norm, fused_attention=fused_attention)
             cache.append(kv)
         return cache
 
