@@ -71,7 +71,9 @@ def test_latency_records_carry_memory(monkeypatch):
                 latency += 1
                 missing[name] += not has_memory(result)
     assert latency > sum(WITHOUT_MEMORY.values())
-    assert +missing == WITHOUT_MEMORY
+    unexpected = {name: count for name, count in (+missing).items() if WITHOUT_MEMORY.get(name) != count}
+    assert not unexpected, f"latency records without peak_mem_gb/active_mem_gb: {unexpected}"
+    assert +missing == WITHOUT_MEMORY, "update WITHOUT_MEMORY: a listed file now carries memory"
 
 
 def test_readme_rollouts(monkeypatch):

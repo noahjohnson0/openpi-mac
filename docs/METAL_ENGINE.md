@@ -55,6 +55,12 @@ prefix attention keeps float32 scores). It matches the INT8-prefix MLX policy's 
 half its action error. Of the 67.8 ms, 66.9 ms is GPU time in one command buffer; preprocessing and
 tokenization take 0.2 ms and the remaining host work 0.7 ms.
 
+In closed loop the engine solves LIBERO-10 in 455 of 500 episodes (91.0%, Wilson 95% interval
+88.2–93.2%; 50 trials per task, seed 0, served by `openpi_mac.serving` with `--engine metal`). The
+historical plain BF16 MLX policy solved 456 of 500 with the same client seed and replanning
+([engine record](../results/metal_engine_libero.jsonl), [MLX record](../results/libero.jsonl)). The
+weakest task is the same in both: putting both moka pots on the stove, 27 of 50 for each.
+
 GPU time per stage, each dispatch of the program timed alone (exploratory, same machine):
 
 | Stage | GPU | Dominant kernels |
