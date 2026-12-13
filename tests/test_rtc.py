@@ -319,3 +319,28 @@ def test_training_v1_adapter_merges_per_head_projections(tmp_path):
     np.testing.assert_array_equal(model.action_out_proj.bias, 0.125)
     assert model.cfg.max_token_len == 19
     assert model._training_config == "towel_fold"
+
+
+def test_rtc_eval_environment_hashes_the_policy_inputs(tmp_path, monkeypatch):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+    import rtc_eval
+    from openpi_mac.serving.policy import CONFIGS
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    stats = tmp_path / "assets" / CONFIGS["pi05_libero"].asset_id / "norm_stats.json"
+    stats.parent.mkdir(parents=True)
+    stats.write_text("{}")
+    tokenizer = tmp_path / "tokenizer.model"
+    tokenizer.write_bytes(b"tokenizer")
+    adapter = tmp_path / "adapter.safetensors"
+    adapter.write_bytes(b"adapter")
+    monkeypatch.setattr(rtc_eval, "TOKENIZER_PATH", tokenizer)
+    monkeypatch.setattr(rtc_eval.harness, "environment", lambda: {})
+    monkeypatch.setattr(rtc_eval.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(rtc_eval.subprocess, "check_output", lambda *a, **k: "0" * 40)
+    args = rtc_eval.parse_args(["timing", "--out", str(tmp_path / "out"), "--checkpoint", str(checkpoint),
+                                "--norm-stats", str(tmp_path / "assets"), "--adapter", str(adapter)])
+    env = rtc_eval.run_environment(args)
+    assert set(env["input_assets"]) == {str(checkpoint / "model.safetensors"), str(stats), str(tokenizer), str(adapter)}

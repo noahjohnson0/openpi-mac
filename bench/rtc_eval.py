@@ -69,7 +69,7 @@ def run_environment(args):
         stats = [find_norm_stats(norm, cfg.asset_id)]
     weights = checkpoint / "model.safetensors" if checkpoint.is_dir() else checkpoint
     env["input_assets"] = {}
-    for path in (weights, *stats, TOKENIZER_PATH, *[p for p in (args.lora, args.prefill_calibration) if p]):
+    for path in (weights, *stats, TOKENIZER_PATH, *[p for p in (args.adapter, args.prefill_calibration) if p]):
         path = Path(path).expanduser()
         with path.open("rb") as source:
             env["input_assets"][str(path)] = hashlib.file_digest(source, "sha256").hexdigest()
@@ -197,7 +197,7 @@ def check_parity(args, suite):
     return check["match"]
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke", "literature"))
     parser.add_argument("--out", type=Path, required=True)
@@ -210,7 +210,7 @@ def main():
     parser.add_argument("--suites", choices=PAPER_SUITES, nargs="+")
     parser.add_argument("--protocol", choices=PAPER_PROTOCOLS, default="futurertc")
     parser.add_argument("--delays", type=int, nargs="+", help="subset of the literature sweep")
-    args = parse_mlx_args(parser)
+    args = parse_mlx_args(parser, argv)
     paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
     args.config = paper.config if paper else "pi05_libero"
     if args.config == "pi05_libero_lerobot":
@@ -224,6 +224,12 @@ def main():
     if args.delays and (not paper or not set(args.delays).issubset(paper.delays)):
         parser.error("--delays must be a subset of the selected literature protocol's delays")
     args.out = args.out.resolve()
+    return args
+
+
+def main():
+    args = parse_args()
+    paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
     args.out.mkdir(parents=True)
     if args.phase == "timing":
         (args.out / "timing.json").write_text(json.dumps(time_policy(args), indent=2) + "\n")
