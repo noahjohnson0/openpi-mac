@@ -36,6 +36,33 @@ reassociation.
 | Stages | `vision.py`, `prefill.py`, `expert.py`, `engine.py` | Record each stage into one program per (cameras, prompt length) |
 | Weights | `weights.py` | Reads `model.safetensors` with NumPy; computes the adaRMS modulations of the fixed time grid |
 
+## Results
+
+M5 Max Mac Studio (40 GPU cores), LIBERO checkpoint, two cameras, horizon 10, ten flow steps, 12 prompt
+tokens, CPU uint8 images, text, state and noise in, raw CPU actions out. Timing: `bench/metal_engine.sh`,
+three interleaved rounds of 30 timed calls after 5 warmups, median of the official round medians
+([records](../results/metal_engine_timing.jsonl)). Error: relative RMS of raw actions against the FP32
+MLX policy over 16 fixed inputs ([records](../results/metal_engine_accuracy.jsonl)).
+
+| Policy | Chunk latency | p90 | Action error vs FP32 |
+|---|---:|---:|---:|
+| Metal engine, BF16 | **67.8 ms** | 67.9 ms | **0.0097** |
+| MLX tuned BF16 (`--tuned --expert-attention split-kv`) | 79.3 ms | 79.4 ms | 0.0105 |
+| MLX tuned INT8 prefix (`... --prefill-quant metal-int8`) | 66.9 ms | 67.0 ms | 0.0210 |
+
+The engine is 14.5% faster than the MLX policy it reproduces and slightly more accurate (its fused
+prefix attention keeps float32 scores). It matches the INT8-prefix MLX policy's latency within 1.3% at
+half its action error. Of the 67.8 ms, 66.9 ms is GPU time in one command buffer; preprocessing and
+tokenization take 0.2 ms and the remaining host work 0.7 ms.
+
+GPU time per stage, each dispatch of the program timed alone (exploratory, same machine):
+
+| Stage | GPU | Dominant kernels |
+|---|---:|---|
+| SigLIP, 2 cameras | 11.5 ms | GEMMs 9.5 ms (fc1 with GELU 3.9 ms) |
+| Gemma prefix, 524 tokens | 38.4 ms | gate/up GEMM 21.6 ms and down GEMM 11.0 ms at ~55 TFLOPS |
+| Action expert, 10 steps x 18 layers | 17.1 ms | few-row GEMMs 10.3 ms, split-KV attention 3.4 ms |
+
 ## Speed
 
 Every stage records into one Metal command buffer per (camera count, prompt length), replayed per chunk;
