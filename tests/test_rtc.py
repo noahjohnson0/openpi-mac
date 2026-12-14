@@ -42,6 +42,42 @@ def test_guidance_matches_analytic_nondiagonal_vjp():
     np.testing.assert_allclose(np.asarray(got), expected, rtol=1e-6)
 
 
+REFERENCE = np.load(Path(__file__).parent / "data/rtc_reference.npz")
+
+
+@pytest.mark.parametrize("case", range(len(REFERENCE["cases"])))
+def test_sampler_matches_the_published_kinetix_implementation(case):
+    """The shipped denoise loop against FlowPolicy.realtime_action on the same field, noise and prefix.
+
+    scripts/dump_rtc_reference.py wrote the arrays. Openpi time is t = 1 - tau and its velocity is the negative.
+    """
+    from types import SimpleNamespace
+
+    from openpi_mac.mlx_pi.runtime import Policy
+
+    horizon, delay, execute, steps, beta = REFERENCE["cases"][case]
+    horizon, delay, execute, steps = int(horizon), int(delay), int(execute), int(steps)
+    q, r, c, p, s = (mx.array(REFERENCE[f"{name}_{horizon}"]) for name in "qrcps")
+
+    def velocity(cache, state, x, tau, mods, **_):
+        return -(p @ mx.tanh(q @ x @ r + tau * c) @ s)
+
+    policy = SimpleNamespace(model=SimpleNamespace(velocity=velocity), _temb=[i / steps for i in range(steps)],
+                             _mods=[None] * steps, cfg=SimpleNamespace(
+                                 num_steps=steps, expert_attention="plain", fused_expert_residual=False))
+    noise = mx.array(REFERENCE[f"noise_{case}"])
+    plain = Policy._denoise_impl(policy, [], None, 0, None, noise)
+    np.testing.assert_allclose(np.asarray(plain), REFERENCE[f"plain_{case}"], atol=2e-5)
+
+    weights = prefix_weights(horizon, horizon - execute, delay)
+    np.testing.assert_allclose(weights, REFERENCE[f"weights_{case}"], atol=2e-7)
+    scales = mx.array([guidance_scale(1.0 - i / steps, beta) for i in range(steps)])
+    guided = Policy._denoise_impl(policy, [], None, 0, None, noise, mx.array(REFERENCE[f"previous_{case}"]),
+                                  mx.array(weights)[None, :, None], scales)
+    np.testing.assert_allclose(np.asarray(guided), REFERENCE[f"guided_{case}"], atol=2e-5)
+    assert np.abs(REFERENCE[f"guided_{case}"] - REFERENCE[f"plain_{case}"]).max() > 0.1
+
+
 def test_lerobot_resize_uses_float_half_pixel_bilinear():
     image = np.repeat(np.array([[0, 64], [128, 255]], dtype=np.uint8)[..., None], 3, axis=-1)
     got = lerobot_pixels(image, size=4)
@@ -146,6 +182,43 @@ def test_futurertc_fixed_handoffs_include_startup(delay):
     np.testing.assert_array_equal(obs[1]["rtc"]["previous_actions"][:, 0], np.arange(25 - delay, 50))
     np.testing.assert_array_equal(obs[2]["rtc"]["previous_actions"][:, 0], np.arange(125, 150))
     assert stats["hold_steps"] == stats["stale_chunks"] == stats["prefix_held"] == 0
+
+
+@pytest.mark.parametrize("horizon", [10, 50])
+def test_chunks_last_until_their_successor_whenever_a_schedule_exists(horizon):
+    """d <= s <= H - d needs d <= H/2. Beyond that every chunk ends in 2d - H holds."""
+    for delay in range(horizon + 1):
+        for stride in {1, horizon // 2, horizon - 1}:
+            actions, obs, stats = run_controller("naive", delay, 12 * horizon, horizon=horizon, stride=stride)
+            starts = [o["step"] for o in obs]
+            steps = set(np.diff(starts[1:]))
+            if 2 * delay <= horizon:
+                assert stats["hold_steps"] == 0
+                assert steps == {max(delay, min(stride, horizon - delay), 1)}
+            elif delay < horizon:
+                assert steps == {max(delay, stride)}
+                steady = actions[starts[2]:starts[-1], 0]  # holds are 0, chunk rows from the second request on are not
+                assert (steady == 0).sum() == (max(delay, stride) + delay - horizon) * (len(starts) - 3)
+
+
+def test_stop_and_wait_holds_for_the_delay_before_every_chunk():
+    actions, obs, stats = run_controller("stop", 2, 14)
+    np.testing.assert_array_equal(actions[:, 0], [0, 1, 2, 3, 4, 0, 0, 100, 101, 102, 103, 104, 0, 0])
+    assert [o["step"] for o in obs] == [0, 5, 12]
+    assert stats["hold_steps"] == 4 and all("rtc" not in o for o in obs)
+
+
+def test_motion_separates_handoffs_from_changes_inside_a_chunk():
+    motion = libero_realtime.Motion()
+    for x, grip, source in ((0.0, -1, 0), (0.1, -1, 0), (0.6, 1, 1), (0.6, 1, 1), (0.0, 1, None), (0.2, 1, 2)):
+        motion.command([x, 0, 0, 0, 0, 0, grip], source)
+    motion.positions = [[0.0, 0, 0], [0.01, 0, 0], [0.03, 0, 0]]
+    out = motion.summary()
+    assert out["boundary"]["count"] == 1 and out["inside"]["count"] == 2 and out["hold"]["count"] == 2
+    np.testing.assert_allclose(out["boundary"]["position_l2_sum"], 0.5)
+    np.testing.assert_allclose(out["inside"]["position_l2_sum"], 0.1)
+    assert out["gripper_flips"] == 1 and out["eef_jerk_rms"] is None
+    np.testing.assert_allclose([out["path_m"], out["eef_accel_rms"]], [0.03, 0.01 / 0.05 ** 2])
 
 
 def test_alignment_and_measured_delay(monkeypatch):
@@ -360,6 +433,21 @@ def test_rtc_eval_reruns_only_the_named_runs_of_a_phase(tmp_path):
     for bad in (["fixed", "--out", out, "--runs", "libero_10-rtc-3"], ["smoke", "--out", out, "--runs", "libero_10-rtc-2"]):
         with pytest.raises(SystemExit):
             rtc_eval.parse_args(bad)
+
+
+def test_rtc_sweep_names_every_setting_it_varies(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+    import rtc_eval
+
+    args = rtc_eval.parse_args(["sweep", "--out", str(tmp_path / "out"), "--config", "pi05_libero_lerobot", "--suites",
+                                "libero_10", "--sweep-delays", "0", "5", "--replan-steps", "25", "d",
+                                "--guidance-weight", "10", "--steps", "5", "--action-noise", "0.1"])
+    runs = rtc_eval.sweep_runs(args)
+    assert [r[1:] for r in runs] == [("naive", 0, 25), ("rtc", 0, 25), ("naive", 0, 1), ("rtc", 0, 1),
+                                     ("naive", 5, 25), ("rtc", 5, 25), ("naive", 5, 5), ("rtc", 5, 5)]
+    assert rtc_eval.sweep_id(args, *runs[-1]) == "libero_10-h50-rtc-d5-s5-b10-n5-noise0.1"
+    with pytest.raises(SystemExit):
+        rtc_eval.parse_args(["sweep", "--out", "x", "--sweep-delays", "wall", "--replan-steps", "d"])
 
 
 def test_rtc_pack_keeps_the_latest_attempt_and_records_the_superseded_one(tmp_path):

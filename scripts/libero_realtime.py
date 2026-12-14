@@ -36,13 +36,55 @@ PAPER_PROTOCOLS = {
 }
 
 
+class Motion:
+    """Sums of command changes between control steps, split at chunk handoffs, and end-effector motion.
+
+    Commands are LIBERO's normalized end-effector deltas, so a jump between two consecutive commands is a
+    velocity step of the arm. `boundary` collects the change into the first action of a new chunk, `inside`
+    every other change between two executed chunk actions. Changes into or out of a hold go to `hold`.
+    """
+
+    KEYS = ("boundary", "inside", "hold")
+
+    def __init__(self):
+        self.sums = {key: [0, 0.0, 0.0, 0.0] for key in self.KEYS}  # count, |d pos|, |d rot|, |d pos|^2
+        self.gripper_flips = 0
+        self.last = None
+        self.positions = []
+
+    def command(self, action, source):
+        """Record an executed command and where it came from: a chunk number, or None for a hold."""
+        action = np.asarray(action, dtype=np.float64)
+        if self.last is not None:
+            previous, previous_source = self.last
+            key = "hold" if source is None or previous_source is None else (
+                "inside" if source == previous_source else "boundary")
+            position, rotation = (float(np.linalg.norm((action - previous)[part])) for part in (slice(3), slice(3, 6)))
+            self.sums[key] = [a + b for a, b in zip(self.sums[key], (1, position, rotation, position ** 2))]
+            self.gripper_flips += bool((action[6] > 0) != (previous[6] > 0))
+        self.last = action, source
+
+    def summary(self):
+        x = np.asarray(self.positions, dtype=np.float64).reshape(-1, 3)
+        acceleration = np.linalg.norm(np.diff(x, n=2, axis=0), axis=1) / CONTROL_PERIOD ** 2
+        jerk = np.linalg.norm(np.diff(x, n=3, axis=0), axis=1) / CONTROL_PERIOD ** 3
+        path = np.linalg.norm(np.diff(x, axis=0), axis=1)
+        return {
+            **{key: dict(zip(("count", "position_l2_sum", "rotation_l2_sum", "position_l2_sq_sum"), values))
+               for key, values in self.sums.items()},
+            "gripper_flips": self.gripper_flips, "path_m": float(path.sum()),
+            "eef_accel_rms": float(np.sqrt(np.mean(acceleration ** 2))) if len(acceleration) else None,
+            "eef_jerk_rms": float(np.sqrt(np.mean(jerk ** 2))) if len(jerk) else None,
+        }
+
+
 def _hold_action(gripper):
     """Hold position in a relative action space while keeping the last gripper command."""
     return [0.0] * 6 + [gripper]
 
 
 def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, stats, guidance_weight=5.0,
-            fixed_handoffs=False):
+            fixed_handoffs=False, motion=None):
     """Run one settled episode. Step returns true at success or the step limit.
 
     A fixed delay advances simulation time while a background request runs. For
@@ -54,6 +96,11 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
     forecast hold rows sent in RTC requests. With fixed handoffs, the first
     request is pulled forward to K-d, so swaps are at K, 2K, ...
     including startup, as in FutureRTC's stale-input baseline timeline.
+
+    The execution horizon is s = max(d, replan_steps), as in Algorithm 1, lowered to H - d if needed so a
+    chunk lasts until its successor arrives. With d > H/2 no s satisfies d <= s <= H - d and every
+    chunk ends in 2d - H holds. The "stop" strategy is the paper's synchronous baseline: the
+    robot holds for the delay while each chunk is computed, then runs the first replan_steps of it.
     """
     def request(obs, started):
         response = infer(obs)
@@ -76,22 +123,33 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
     record(elapsed)
     forecast = deque([len(actions) - replan_steps], maxlen=10)
     cursor = 0
-    launch_at = replan_steps
+    chunk = 0
+
+    def launch_point():
+        predicted = max(forecast) if delay is None else delay
+        if strategy in ("sync", "stop") or 2 * predicted > len(actions):
+            return replan_steps
+        return min(replan_steps, len(actions) - predicted)
+
+    launch_at = launch_point()
     if fixed_handoffs and strategy != "sync":
         if delay is None or not 0 <= delay <= min(replan_steps, len(actions) - replan_steps):
             raise ValueError("fixed handoffs require a fixed d with 0 <= d <= K and K + d <= H")
-        launch_at -= delay
+        launch_at = replan_steps - delay
     last_gripper = -1.0
 
-    def advance():
+    def advance(hold=False):
         nonlocal cursor, last_gripper
-        if cursor < len(actions):
+        held = hold or cursor >= len(actions)
+        if not held:
             action = actions[cursor].tolist()
             last_gripper = action[-1]
         else:
             stats["hold_steps"] += 1
             action = _hold_action(last_gripper)
         cursor += 1
+        if motion is not None:
+            motion.command(action, None if held else chunk)
         return step(action)
 
     while True:
@@ -104,6 +162,15 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
             actions, elapsed = request(obs, time.perf_counter())
             record(elapsed)
             cursor = 0
+            chunk += 1
+            continue
+        if strategy == "stop":
+            incoming, elapsed = request(obs, time.perf_counter())
+            for _ in range(record(elapsed)):
+                if advance(hold=True):
+                    return
+            actions, cursor = incoming, 0
+            chunk += 1
             continue
 
         if strategy == "rtc":
@@ -151,24 +218,28 @@ def rollout(infer, observe, step, executor, *, strategy, delay, replan_steps, st
             d = record(elapsed)
         if terminal:
             return
-        launch_at = replan_steps
         forecast.append(d)
         cursor = d
         actions = incoming
+        chunk += 1
+        launch_at = replan_steps if fixed_handoffs else launch_point()
         if d >= len(incoming):
             stats["stale_chunks"] += 1
 
 
-def evaluate_episode(env, initial_state, description, infer, executor, args, upstream, image_tools):
+def evaluate_episode(env, initial_state, description, infer, executor, args, upstream, image_tools, noise_key=()):
     defaults = upstream["Args"]()
     protocol = PAPER_PROTOCOLS.get(args.protocol)
-    lerobot = protocol is not None and protocol.config == "pi05_libero_lerobot"
-    if protocol is not None:
+    lerobot = args.server_config == "pi05_libero_lerobot"
+    if protocol is not None or lerobot:
         env.seed(args.seed)
     env.reset()
     obs = env.set_init_state(initial_state)
     stats = {"rpc_ms": [], "delays": [], "hold_steps": 0, "stale_chunks": 0, "prefix_held": 0}
     digest = hashlib.sha256()
+    motion = Motion()
+    # The same disturbance sequence for an episode under every strategy.
+    disturbance = np.random.default_rng([args.seed, *noise_key])
     steps = 0
     done = False
 
@@ -201,7 +272,12 @@ def evaluate_episode(env, initial_state, description, infer, executor, args, ups
     def step(action):
         nonlocal obs, steps, done
         digest.update(action_bytes(action))
+        if args.action_noise and steps >= defaults.num_steps_wait:
+            # Imperfect actuation, as in the paper's simulated benchmark. The gripper command is left alone.
+            action = [a + e for a, e in zip(action, args.action_noise * disturbance.standard_normal(6))] + [action[6]]
         obs, _, done, _ = env.step(action)
+        if steps >= defaults.num_steps_wait:
+            motion.positions.append(np.array(obs["robot0_eef_pos"]))
         steps += 1
         return done or steps >= defaults.num_steps_wait + MAX_STEPS[args.suite]
 
@@ -211,13 +287,13 @@ def evaluate_episode(env, initial_state, description, infer, executor, args, ups
             step(upstream["LIBERO_DUMMY_ACTION"])
         rollout(infer, observe, step, executor, strategy=args.strategy, delay=args.delay,
                 replan_steps=args.replan_steps, stats=stats, guidance_weight=args.guidance_weight,
-                fixed_handoffs=protocol is not None)
+                fixed_handoffs=protocol is not None, motion=motion)
     except Exception as exc:
         logging.exception("LIBERO episode failed")
         error = f"{type(exc).__name__}: {exc}"
 
     return {"success": bool(done and error is None), "steps": steps, "error": error,
-            "action_sha256": digest.hexdigest(), **stats}
+            "action_sha256": digest.hexdigest(), **stats, "motion": motion.summary()}
 
 
 def evaluate(args):
@@ -233,6 +309,7 @@ def evaluate(args):
     metadata = client.get_server_metadata()
     if args.strategy == "rtc" and not metadata.get("rtc"):
         raise RuntimeError("server does not advertise RTC support")
+    args.server_config = metadata.get("config")
     protocol = PAPER_PROTOCOLS.get(args.protocol)
     if protocol and (metadata.get("action_horizon"), metadata.get("config")) != (
         protocol.action_horizon, protocol.config
@@ -246,11 +323,13 @@ def evaluate(args):
             states = suite.get_task_init_states(task_id)
             env, description = upstream["_get_libero_env"](task, upstream["LIBERO_ENV_RESOLUTION"], args.seed)
             try:
-                for idx in range(args.trials):
+                for idx in range(args.first_trial, args.first_trial + args.trials):
                     row = {"suite": args.suite, "strategy": args.strategy, "delay": args.delay, "protocol": args.protocol,
+                           "replan_steps": args.replan_steps, "guidance_weight": args.guidance_weight,
+                           "action_noise": args.action_noise,
                            "task": task_id, "episode": idx}
                     row.update(evaluate_episode(env, states[idx], description, client.infer, executor,
-                                                args, upstream, image_tools))
+                                                args, upstream, image_tools, (task_id, idx)))
                     print(json.dumps(row), file=output)
                     logging.info("task=%d episode=%d success=%s steps=%d hold=%d stale=%d prefix_held=%d",
                                  task_id, idx, row["success"], row["steps"], row["hold_steps"], row["stale_chunks"],
@@ -266,11 +345,14 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--suite", choices=MAX_STEPS, default="libero_spatial")
-    parser.add_argument("--strategy", choices=("sync", "naive", "rtc"))
+    parser.add_argument("--strategy", choices=("sync", "stop", "naive", "rtc"))
     parser.add_argument("--protocol", choices=("mac", *PAPER_PROTOCOLS), default="mac")
     parser.add_argument("--delay", type=int, metavar="STEPS", help="fixed delay, omit for measured 20 Hz delay")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--trials", type=int, default=50, help="episodes per task")
+    parser.add_argument("--first-trial", type=int, default=0, help="first initial state of each task")
+    parser.add_argument("--action-noise", type=float, default=0.0,
+                        help="std of Gaussian noise on the six motion commands (the paper's Kinetix tasks use 0.1)")
     parser.add_argument("--max-tasks", type=int, help="evaluate only the first N tasks")
     parser.add_argument("--replan-steps", type=int)
     parser.add_argument("--guidance-weight", type=float, default=5.0)
@@ -286,6 +368,8 @@ def main():
         args.replan_steps = protocol.stride if protocol else 5
     if args.delay is not None and args.delay < 0:
         parser.error("--delay must be nonnegative")
+    if args.first_trial < 0 or args.action_noise < 0:
+        parser.error("--first-trial and --action-noise must be nonnegative")
     if min(args.trials, args.replan_steps, args.max_tasks if args.max_tasks is not None else 1) < 1:
         parser.error("--trials, --replan-steps and --max-tasks must be positive")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")

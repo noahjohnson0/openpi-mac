@@ -118,6 +118,22 @@ def run_id(suite, strategy, delay):
     return f"{suite}-{strategy}-{'wall' if delay is None else delay}"
 
 
+def sweep_runs(args):
+    """Every (suite, strategy, delay, replan) cell of a sweep, strategies adjacent within a condition."""
+    return [(suite, strategy, None if delay == "wall" else int(delay), max(1, int(delay)) if replan == "d" else int(replan))
+            for suite in args.suites for delay in args.sweep_delays for replan in args.replan_steps
+            for strategy in args.strategies]
+
+
+def sweep_id(args, suite, strategy, delay, replan):
+    tag = f"{suite}-h{CONFIGS[args.config].action_horizon}-{strategy}-d{'wall' if delay is None else delay}-s{replan}"
+    if strategy == "rtc" and args.guidance_weight != 5:
+        tag += f"-b{args.guidance_weight:g}"
+    if args.steps != 10:
+        tag += f"-n{args.steps}"
+    return tag + (f"-noise{args.action_noise:g}" if args.action_noise else "")
+
+
 def phase_runs(args):
     """The (suite, strategy, delay) runs a smoke, fixed, real or literature phase evaluates, in order."""
     paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
@@ -133,8 +149,8 @@ def phase_runs(args):
     return [r for r in runs if not args.runs or run_id(*r) in args.runs]
 
 
-def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
-    tag = run_id(suite, strategy, delay)
+def evaluate(args, suite, strategy, delay, *, replan=None, upstream=False, parity=False):
+    tag = run_id(suite, strategy, delay) if replan is None else sweep_id(args, suite, strategy, delay, replan)
     if parity:
         tag += "-upstream" if upstream else "-parity"
     directory = args.out / tag
@@ -158,6 +174,9 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
                "--output", str(directory / "episodes.jsonl")]
         if args.phase == "literature":
             cmd += ["--protocol", args.protocol]
+        if replan is not None:
+            cmd += ["--replan-steps", str(replan), "--first-trial", str(args.first_trial),
+                    "--guidance-weight", str(args.guidance_weight), "--action-noise", str(args.action_noise)]
         if delay is not None:
             cmd += ["--delay", str(delay)]
         if parity or args.max_tasks:
@@ -218,7 +237,7 @@ def check_parity(args, suite):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke", "literature"))
+    parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke", "literature", "sweep"))
     parser.add_argument("--out", type=Path, required=True)
     cache = DATA_HOME
     add_mlx_args(parser)
@@ -229,11 +248,24 @@ def parse_args(argv=None):
     parser.add_argument("--suites", choices=PAPER_SUITES, nargs="+")
     parser.add_argument("--protocol", choices=PAPER_PROTOCOLS, default="futurertc")
     parser.add_argument("--delays", type=int, nargs="+", help="subset of the literature sweep")
+    sweep = parser.add_argument_group("sweep phase", "every combination of these settings, one run each")
+    sweep.add_argument("--config", choices=("pi05_libero", "pi05_libero_lerobot"), default="pi05_libero",
+                       help="horizon 10 (OpenPI) or horizon 50 (LeRobot) checkpoint")
+    sweep.add_argument("--strategies", nargs="+", choices=("sync", "stop", "naive", "rtc"), default=["naive", "rtc"])
+    sweep.add_argument("--sweep-delays", nargs="+", default=["2"], metavar="D", help="delay steps, or wall for measured delay")
+    sweep.add_argument("--replan-steps", nargs="+", default=["5"], metavar="S",
+                       help="minimum execution horizon; d means max(delay, 1), as in the paper's delay sweep")
+    sweep.add_argument("--first-trial", type=int, default=0)
+    sweep.add_argument("--guidance-weight", type=float, default=5.0)
+    sweep.add_argument("--action-noise", type=float, default=0.0)
     parser.add_argument("--runs", nargs="+", metavar="RUN_ID",
                         help="evaluate only these runs of a fixed or real phase, e.g. libero_10-rtc-4 (to repeat contended runs)")
     args = parse_mlx_args(parser, argv)
     paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
-    args.config = paper.config if paper else "pi05_libero"
+    if args.phase != "sweep":
+        args.config = paper.config if paper else "pi05_libero"
+    elif "d" in args.replan_steps and "wall" in args.sweep_delays:
+        parser.error("--replan-steps d needs fixed delays")
     if args.config == "pi05_libero_lerobot":
         args.checkpoint = args.checkpoint or str(cache / "pi05_libero_lerobot_v044")
     else:
@@ -267,6 +299,10 @@ def main():
         raise SystemExit(0 if all(matches) else 1)
     if args.phase == "smoke":
         args.max_tasks, args.trials = 1, 1
+    if args.phase == "sweep":
+        for suite, strategy, delay, replan in sweep_runs(args):
+            evaluate(args, suite, strategy, delay, replan=replan)
+        return
     for suite, strategy, delay in phase_runs(args):
         evaluate(args, suite, strategy, delay)
 

@@ -6,3 +6,4 @@ data/
 .scratch/
 .venv-libero/
 .DS_Store
+!tests/data/
