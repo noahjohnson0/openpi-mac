@@ -275,7 +275,7 @@ def rms_affine(ctx: Context, prog: Program, x: Operand, affine: Operand, out: Op
 
 def layer_norm(ctx: Context, prog: Program, x: Operand, w: Operand, b: Operand, out: Operand, rows: int, width: int,
                eps: float = 1e-6) -> None:
-    pso = ctx.pipeline("pe_layer_norm")
+    pso = ctx.pipeline("pe_layer_norm", {405: ctx.options.vector_norm and width % 8 == 0})
     threads = 32 * -(-(-(-width // 8)) // 32)
     prog.dispatch(pso, {0: x, 1: w, 2: b, 3: out}, grid=(rows, 1, 1), threadgroup=(threads, 1, 1),
                   constants={4: np.float32(eps).tobytes(), 5: np.uint32(width).tobytes()})
@@ -293,9 +293,10 @@ def _attn_params(b, h, d, ql, kl, gqa, scale, bq, bk, q_strides, k_strides, v_st
 
 def attention(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o: Operand, *, heads: int,
               kv_heads: int, q_len: int, k_len: int, head_dim: int, scale: float, q_strides, k_strides, v_strides,
-              o_strides, batch: int = 1, tiling: tuple[int, int, int, int] | None = None) -> None:
+              o_strides, batch: int = 1, tiling: tuple[int, int, int, int] | None = None, output_dims: int = 0) -> None:
     """Full bidirectional attention (MLX NAX kernels): head_dim 96 (one D group) or 256 (D split in two).
-    Strides are (batch, head, row) in elements. `tiling` (BQ, BK, WM, WN) picks another head-dim-256 kernel."""
+    Strides are (batch, head, row) in elements. `tiling` (BQ, BK, WM, WN) picks another head-dim-256 kernel.
+    `output_dims` stores only the leading dims of padded heads (head dim 96, full query tiles)."""
     bq, bk = 64, 32
     if head_dim == 256:
         bq, bk, wm, wn = tiling or (64, 32, 4, 2)
@@ -304,8 +305,10 @@ def attention(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o
         name, wm, wn = "pe_attention_nax_64_32_96_96_4_1", 4, 1
     else:
         raise ValueError(f"no attention kernel for head dim {head_dim}")
+    if output_dims and (head_dim != 96 or q_len % bq):
+        raise ValueError("output_dims needs head dim 96 and full query tiles")
     pso = ctx.pipeline(name, {200: q_len % bq == 0, 201: k_len % bk == 0, 300: False, 301: False, 302: False,
-                              303: False, 304: 0})
+                              303: False, 304: 0, 306: output_dims})
     params = _attn_params(batch, heads, head_dim, q_len, k_len, heads // kv_heads, scale, bq, bk, q_strides,
                           k_strides, v_strides, o_strides)
     prog.dispatch(pso, {0: q, 1: k, 2: v, 3: o}, grid=(-(-q_len // bq), heads, batch), threadgroup=(32, wm, wn),
@@ -429,12 +432,11 @@ def patch_embed(ctx: Context, prog: Program, pixels: Operand, w: Operand, bias: 
                 images: int, size: int = 224, patch: int = 14, channels: int = 3, width: int = 1152) -> None:
     """out[img * P + p] = bf16(conv(pixels)[p] + bias + pos[p]) in float32 (SigLIP patch embedding)."""
     grid_w = size // patch
-    pso = ctx.pipeline("pe_patch_embed")
+    rows = ctx.options.patch_rows
+    pso = ctx.pipeline(f"pe_patch_embed_{rows}")
     dims = np.array([size, patch, channels, width, grid_w], dtype=np.int32).tobytes()
-    if patch * patch * channels > 14 * 14 * 3:
-        raise ValueError("patch larger than the kernel's staging tile")
     prog.dispatch(pso, {0: pixels, 1: w, 2: bias, 3: pos, 4: out},
-                  grid=(-(-width // 128), -(-grid_w * grid_w // 8), images), threadgroup=(128, 1, 1),
+                  grid=(-(-width // 128), -(-grid_w * grid_w // rows), images), threadgroup=(128, 1, 1),
                   constants={5: dims})
 
 

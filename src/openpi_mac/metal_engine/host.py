@@ -69,6 +69,7 @@ def _load(path: Path):
         "pe_wait": (None, [p, i64, i64]),
         "pe_program_set_concurrent": (None, [p, i64, i32]),
         "pe_barrier": (None, [p, i64]),
+        "pe_set_poll": (None, [p, i32]),
         "pe_run": (ctypes.c_int, [p, i64, i32, i32, i32, ctypes.POINTER(_Stats), err, ctypes.c_size_t]),
     }
     for name, (res, args) in sig.items():
@@ -118,6 +119,7 @@ class Context:
         if not self.ptr:
             raise RuntimeError(f"Metal engine: {err.value.decode()}")
         self.device = self.lib.pe_device_name(self.ptr).decode()
+        self.lib.pe_set_poll(self.ptr, options.poll)
         self._buffers: list[Buffer] = []
         self.pipeline_names: dict[int, str] = {}
         # Buffer bytes by origin: uploaded data (weights and derived tables) and working buffers

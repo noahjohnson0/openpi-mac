@@ -1,6 +1,7 @@
 """Compare a shipped MLX policy option set with the plain fp32 policy on identical inputs."""
 
 import argparse
+import dataclasses
 import gc
 import hashlib
 import json
@@ -27,6 +28,14 @@ def evaluate(args, images_and_noise, horizon, discrete):
         return outputs, tokens
     finally:
         policy.close()
+
+
+def engine_options(args) -> dict | None:
+    if getattr(args, "engine", "mlx") != "metal":
+        return None
+    from openpi_mac.metal_engine.options import EngineOptions
+
+    return dataclasses.asdict(EngineOptions.parse(args.engine_option))
 
 
 def main():
@@ -101,7 +110,7 @@ def main():
               "boundary": "CPU uint8 images, text, normalized state and fixed noise to full raw CPU action chunk",
               "inference_argv": inference_arguments(args), "discrete_state_input": args.discrete_state_input,
               "engine": getattr(args, "engine", "mlx"), "prefill_quant": args.prefill_quant,
-              "samples": samples, "mean_rel_rms": float(np.mean([e["rel_rms"] for e in samples])),
+              "engine_options": engine_options(args), "samples": samples, "mean_rel_rms": float(np.mean([e["rel_rms"] for e in samples])),
               "system_before": before, "system_after": after}
     if args.prefill_calibration:
         record["prefill_calibration"] = harness.checkpoint_id(Path(args.prefill_calibration))

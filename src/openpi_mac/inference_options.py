@@ -45,6 +45,8 @@ def add_mlx_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--ane-gemma", type=Path, help="directory of Core ML Gemma MLP channel blocks")
     ap.add_argument("--engine", choices=["mlx", "metal"], default="mlx",
                     help="metal: the standalone Metal engine (BF16 π0.5, numerics of --tuned; native/metal_engine)")
+    ap.add_argument("--engine-option", action="append", metavar="NAME=VALUE",
+                    help="override one Metal engine option for an A/B run (openpi_mac/metal_engine/options.py)")
 
 
 def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Namespace:
@@ -73,7 +75,15 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
                                    or args.expert_linear or args.vision != "mlx" or args.image_keep_ratio != 1.0
                                    or args.dtype != "bfloat16"):
         parser.error("--engine metal runs the BF16 model without quantization, adapters, ANE or token pruning")
+    if args.engine_option and args.engine != "metal":
+        parser.error("--engine-option requires --engine metal")
     if args.engine == "metal":
+        from openpi_mac.metal_engine.options import EngineOptions
+
+        try:
+            EngineOptions.parse(args.engine_option)
+        except ValueError as error:
+            parser.error(str(error))
         if args.hadamard_down or args.fuse or args.kn or args.ane_gemma or args.ane_cameras is not None \
                 or args.expert_attention not in (None, "split-kv"):
             parser.error("--engine metal has one implementation: split-KV expert attention, no --hadamard-down, "
@@ -152,4 +162,6 @@ def inference_arguments(args):
         result.append("--siglip-bf16-gelu")
     if getattr(args, "engine", "mlx") != "mlx":
         result.extend(["--engine", args.engine])
+        for item in getattr(args, "engine_option", None) or ():
+            result.extend(["--engine-option", item])
     return result

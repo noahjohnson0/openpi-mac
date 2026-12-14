@@ -32,6 +32,14 @@ class EngineOptions:
     score_attention: int = 0
     # Project the prefix's q, k and v in one GEMM whose epilogue applies RoPE and writes the KV cache.
     prefix_qkv: bool = False
+    # Drop the zero padding of SigLIP's heads as the attention kernel stores them, not in a separate copy.
+    fused_unpad: bool = False
+    # Layer norm with vector loads and stores.
+    vector_norm: bool = False
+    # Patches per threadgroup of the SigLIP patch embedding (8, 16, 32 or 64).
+    patch_rows: int = 8
+    # Poll the last command buffer for completion instead of sleeping until the driver wakes the thread.
+    poll: bool = False
     # Run SigLIP on one command queue per camera (two queues), so one camera's kernels fill the other's gaps.
     camera_queues: bool = False
     # Prefix layers after whose KV cache the first flow step catches up on a second command queue, joined by

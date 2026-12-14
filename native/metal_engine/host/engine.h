@@ -76,6 +76,8 @@ void pe_wait(PeContext* ctx, int64_t program, int64_t value);
 void pe_program_set_concurrent(PeContext* ctx, int64_t program, int32_t concurrent);
 // Make the next recorded dispatch wait for all earlier ones (concurrent programs).
 void pe_barrier(PeContext* ctx, int64_t program);
+// Busy-wait for completion (lower latency, one CPU core busy) instead of sleeping.
+void pe_set_poll(PeContext* ctx, int32_t poll);
 // Run [first, last) commands of the program `repeat` times back to back (last < 0 means the end). A run of
 // part of the program, or with repeat > 1, uses one queue in recording order.
 int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t repeat, PeRunStats* stats,

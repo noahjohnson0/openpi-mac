@@ -54,6 +54,9 @@ struct PeContext {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queues[2] = {nil, nil};
   id<MTLEvent> event = nil;
+  id<MTLSharedEvent> finished = nil;  // polled by the host when `poll` is set
+  uint64_t finished_value = 0;
+  bool poll = false;
   uint64_t event_base = 0;  // event values below this belong to earlier runs
   id<MTLLibrary> library = nil;
   std::vector<id<MTLBuffer>> buffers;
@@ -76,6 +79,7 @@ PeContext* pe_create(const char* metallib_path, char* error, size_t error_size) 
     }
     for (auto& queue : ctx->queues) queue = [ctx->device newCommandQueueWithMaxCommandBufferCount:64];
     ctx->event = [ctx->device newEvent];
+    ctx->finished = [ctx->device newSharedEvent];
     NSError* err = nil;
     NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
     ctx->library = [ctx->device newLibraryWithURL:url error:&err];
@@ -263,6 +267,8 @@ void pe_split(PeContext* ctx, int64_t program, int32_t after) {
   if (after > 0 && size_t(after) <= commands.size()) commands[after - 1].split_after = true;
 }
 
+void pe_set_poll(PeContext* ctx, int32_t poll) { ctx->poll = poll != 0; }
+
 int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t repeat, PeRunStats* stats,
            char* error, size_t error_size) {
   @autoreleasepool {
@@ -287,9 +293,10 @@ int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t
       if (wait) [cb[q] encodeWaitForEvent:ctx->event value:base + wait];
       enc[q] = [cb[q] computeCommandEncoderWithDispatchType:type];
     };
-    auto close = [&](int q, int64_t signal) {
+    auto close = [&](int q, int64_t signal, bool final_buffer = false) {
       [enc[q] endEncoding];
       if (signal) [cb[q] encodeSignalEvent:ctx->event value:base + signal];
+      if (final_buffer && ctx->poll) [cb[q] encodeSignalEvent:ctx->finished value:++ctx->finished_value];
       [cb[q] commit];
       submitted.push_back(cb[q]);
       cb[q] = nil;
@@ -318,14 +325,20 @@ int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t
       encode += now_ms() - e0;
     }
     for (int q : {0, 1}) {
-      if (enc[q]) close(q, 0);
+      if (enc[q]) close(q, 0, !prog.signals);
     }
     if (submitted.empty()) {
       if (stats) *stats = PeRunStats{0, 0, 0, 0};
       return 0;
     }
-    for (auto& b : submitted) [b waitUntilCompleted];
+    if (ctx->poll && !prog.signals) {
+      while (ctx->finished.signaledValue < ctx->finished_value && submitted.back().status != MTLCommandBufferStatusError) {
+      }
+    } else {
+      for (auto& b : submitted) [b waitUntilCompleted];
+    }
     double t1 = now_ms();
+    for (auto& b : submitted) [b waitUntilCompleted];
     for (auto& b : submitted) {
       if (b.status == MTLCommandBufferStatusError) {
         set_error(error, error_size, b.error ? b.error.localizedDescription.UTF8String : "command buffer failed");

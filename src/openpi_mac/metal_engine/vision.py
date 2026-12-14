@@ -119,11 +119,15 @@ class VisionEncoder:
             ops.matmul(ctx, prog, h, self.qkv[i][0], qkv_pad[0], rows, 3 * wd, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_HEADS, bias=self.qkv[i][1], heads=(self.head_dim, pad))
             prog.role = "vision.attention"
-            ops.attention(ctx, prog, *qkv_pad, att_pad, heads=heads, kv_heads=heads, q_len=self.patches,
-                          k_len=self.patches, head_dim=pad, scale=self.head_dim ** -0.5, q_strides=strides,
-                          k_strides=strides, v_strides=strides, o_strides=strides, batch=self.images)
-            prog.role = "vision.unpad"
-            ops.unpad_heads(ctx, prog, att_pad, att, rows, heads, self.head_dim, pad)
+            fused = ctx.options.fused_unpad
+            ops.attention(ctx, prog, *qkv_pad, att if fused else att_pad, heads=heads, kv_heads=heads,
+                          q_len=self.patches, k_len=self.patches, head_dim=pad, scale=self.head_dim ** -0.5,
+                          q_strides=strides, k_strides=strides, v_strides=strides,
+                          o_strides=(self.patches * wd, self.head_dim, wd) if fused else strides, batch=self.images,
+                          output_dims=self.head_dim if fused else 0)
+            if not fused:
+                prog.role = "vision.unpad"
+                ops.unpad_heads(ctx, prog, att_pad, att, rows, heads, self.head_dim, pad)
             prog.role = "vision.o"
             ops.matmul(ctx, prog, att, self.o[i][0], x, rows, wd, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_RESIDUAL, c=x, bias=self.o[i][1])

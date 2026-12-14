@@ -250,12 +250,14 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
              load_norm_stats(find_norm_stats(stats_path, cfg.asset_id)))
     if getattr(options, "engine", "mlx") == "metal":
         from openpi_mac.metal_engine.engine import MetalPolicy
+        from openpi_mac.metal_engine.options import EngineOptions
 
         if adapter is not None:
             raise ValueError("the Metal engine serves merged checkpoints only")
         pol = MetalPolicy(ckpt, action_horizon=cfg.action_horizon, num_steps=options.steps,
                           discrete_state_input=cfg.discrete_state_input,
-                          lerobot_preprocessing=cfg.lerobot_preprocessing)
+                          lerobot_preprocessing=cfg.lerobot_preprocessing,
+                          options=EngineOptions.parse(getattr(options, "engine_option", None)))
     else:
         model = load_pretrained(ckpt, dtype=options.dtype, action_horizon=cfg.action_horizon)
         pol = policy_from_options(model, options, cfg.discrete_state_input,
