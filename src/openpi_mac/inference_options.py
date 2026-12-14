@@ -79,7 +79,7 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
             parser.error("--engine metal has one implementation: split-KV expert attention, no --hadamard-down, "
                          "--fuse, --kn or ANE options")
         # Run records serialize these arguments: state what the engine computes, not the MLX defaults.
-        args.expert_attention, args.siglip_gelu_fp32 = "split-kv", False
+        args.expert_attention, args.siglip_gelu_fp32, args.bucket = "split-kv", False, 0
     return args
 
 

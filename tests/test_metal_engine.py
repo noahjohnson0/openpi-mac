@@ -130,7 +130,7 @@ def test_thin_gemm_matches_mlx(ctx, n, k, rows, tile):
     prog = ctx.program()
     ops.gemm_thin(ctx, prog, a, b, d, rows, n, k, tile=tile)
     run(prog)
-    # Rare 1-ulp differences in the partial-sum order: see the module docstring.
+    # Partial sums are added in another order than MLX's, so rare elements differ.
     assert_close(read(d, (m, n)), want, exact=0.999, rel=2e-4)
 
 

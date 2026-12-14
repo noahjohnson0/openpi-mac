@@ -26,9 +26,10 @@ bash bench/metal_engine.sh                   # interleaved timing and FP32-refer
 ```
 
 `--engine metal` also works with the policy server (`openpi_mac.serving`) and `bench/policy_accuracy.py`.
-It rejects quantization, adapters, ANE options, token pruning, `--hadamard-down`, `--fuse`, `--kn`, expert
+It rejects quantization, adapters, ANE vision and Gemma offload, token pruning, `--hadamard-down`, `--fuse`, `--kn`, expert
 attention other than split-KV and LeRobot preprocessing, and does not implement RTC guidance. `--bucket`,
-`--evaluation`, `--no-compile`, `--smooth-alpha` and the SigLIP GELU flags have no effect on it.
+`--evaluation`, `--no-compile`, `--smooth-alpha`, `--prefill-calibration`, `--ane-model`, `--siglip-pad-heads`,
+`--fused-vlm-norm`, `--fused-expert-residual` and the SigLIP GELU flags have no effect on it.
 
 `bench/metal_engine.sh` also needs `flock` (`brew install flock`), the converted FP32 checkpoint
 `~/.cache/openpi-mac/pi05_libero` and the INT8 calibration file for its MLX control, at
@@ -99,8 +100,8 @@ cols: - | mean_rel_rms
 -->
 | Policy | Mean relative RMS error |
 |---|---:|
-| Metal engine, BF16<!--row:{inference_argv.17=metal}--> | 0.0097 |
-| MLX tuned BF16<!--row:{inference_argv.18=--tuned}--> | 0.0105 |
+| Metal engine, BF16<!--row:{engine=metal}--> | 0.0097 |
+| MLX tuned BF16<!--row:{engine=mlx,prefill_quant=null}--> | 0.0105 |
 
 ### Closed loop
 
@@ -115,7 +116,7 @@ After `bash scripts/libero_env.sh`:
 ```sh
 uv run --no-sync python bench/libero_eval.py --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 \
     --norm-stats ~/.cache/openpi-mac/pi05_libero_jax/assets --engine metal --suites libero_10 \
-    --trials 50 --tag metal-engine-bf16 --records results/metal_engine_libero.jsonl
+    --trials 50 --tag metal-engine-bf16 --records .scratch/metal_engine_libero.jsonl
 ```
 
 ## Speed
