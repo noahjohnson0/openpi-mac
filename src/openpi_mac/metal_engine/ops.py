@@ -21,12 +21,7 @@ class GemmTile:
     bk: int = 256
     wm: int = 2
     wn: int = 4
-    swizzle_log: int = 2
-    rows: int = 0  # tile rows launched together; 0 means 1 << swizzle_log
-
-    @property
-    def group(self) -> int:
-        return self.rows or 1 << self.swizzle_log
+    group: int = 4  # tile rows launched together, column by column, so they share their reads of B
 
 
 def gemm_tile(m: int, n: int, k: int) -> GemmTile:
@@ -67,11 +62,8 @@ def gemm(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: int
     params = np.array([m, n, k, lda, ldb, ldd, ldc, tiles_m, tiles_n, t.group, k // t.bk], dtype=np.int32)
     name = f"pe_gemm_{t.bm}_{t.bn}_{t.bk}_{t.wm}_{t.wn}_{'true' if transpose_b else 'false'}"
     consts = {200: m % t.bm == 0, 201: n % t.bn == 0, 202: k % t.bk == 0, 300: epilogue}
-    consts.update(_tail_constant(ctx))
     if epilogue == EPI_BIAS_HEADS:
         consts.update({320: heads[0], 321: heads[1]})
-    if epilogue in (EPI_GELU_MUL, EPI_BIAS_GELU) and ctx.options.gelu_table:
-        consts[311] = True
     constants = {4: params.tobytes()}
     if caches is not None:
         if epilogue != EPI_PREFIX_QKV or n % 32 or (t.bn // t.wn) % 32:
@@ -83,15 +75,11 @@ def gemm(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: int
     buffers = {0: a, 1: b, 3: d}
     buffers[2] = c if c is not None else d
     buffers[5] = bias if bias is not None else d
-    if 311 in consts:
+    if epilogue in (EPI_GELU_MUL, EPI_BIAS_GELU):
         buffers[7] = ctx.gelu_table()
     if caches is not None:
         buffers[8], buffers[9] = caches
     prog.dispatch(pso, buffers, grid=grid, threadgroup=(t.wm * t.wn * 32, 1, 1), constants=constants)
-
-
-def _tail_constant(ctx: Context) -> dict[int, bool]:
-    return {330: True} if ctx.options.short_tail else {}
 
 
 def interleave_gate_up(gate: np.ndarray, up: np.ndarray, block: int = 16) -> np.ndarray:
@@ -102,20 +90,18 @@ def interleave_gate_up(gate: np.ndarray, up: np.ndarray, block: int = 16) -> np.
 
 def gemm_splitk(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, partials: Operand, m: int, n: int,
                 k: int, *, transpose_b: bool, partition: int, epilogue: int = EPI_STORE, c: Operand | None = None,
-                tile: GemmTile | None = None, swizzle_log: int | None = None, bias: Operand | None = None) -> None:
+                tile: GemmTile | None = None, bias: Operand | None = None) -> None:
     """Split-K GEMM: fp32 partial products per K partition, then one reduction kernel with the epilogue.
 
     MLX 0.32.5 uses 128x128x512 tiles and 4096-wide partitions for K >= 3 * max(M, N) on this GPU."""
-    t = tile or GemmTile(128, 128, 512, 4, 4, 1)
-    if swizzle_log is not None:
-        t = dataclasses.replace(t, swizzle_log=swizzle_log)
+    t = tile or GemmTile(128, 128, 512, 4, 4, 2)
     parts = -(-k // partition)
     if _room(partials) < parts * m * n * 4 or n % 4:
         raise ValueError("partials buffer too small or N not a multiple of 4")
     tiles_m, tiles_n = -(-m // t.bm), -(-n // t.bn)
     params = np.array([m, n, k, k, k if transpose_b else n, n, n, tiles_m, tiles_n, t.group, 0], dtype=np.int32)
     name = f"pe_gemm_splitk_{t.bm}_{t.bn}_{t.bk}_{t.wm}_{t.wn}_{'true' if transpose_b else 'false'}"
-    pso = ctx.pipeline(name, {200: m % t.bm == 0, 201: n % t.bn == 0, **_tail_constant(ctx)})
+    pso = ctx.pipeline(name, {200: m % t.bm == 0, 201: n % t.bn == 0})
     grid = (tiles_n * t.group * -(-tiles_m // t.group) * parts, 1, 1)
     prog.dispatch(pso, {0: a, 1: b, 2: partials}, grid=grid, threadgroup=(t.wm * t.wn * 32, 1, 1),
                   constants={4: params.tobytes(), 5: np.int32(partition).tobytes()})
@@ -132,37 +118,31 @@ def splitk_plan(m: int, n: int, k: int) -> tuple[GemmTile, int] | None:
     """MLX 0.32.5's NAX split-K choice on M5 Max-class GPUs: (tile, partition size), or None if it does not split."""
     if not (k >= 3 * max(m, n) or (max(m, n) <= 1024 and k > 2 * max(m, n))):
         return None
-    t = GemmTile(128, 128, 512, 4, 4, 0)
+    t = GemmTile(128, 128, 512, 4, 4, 1)
     if (m + n) / 2 < 512 or k <= 4096:
-        t = GemmTile(64, 64, 256, 2, 2, 0)
+        t = GemmTile(64, 64, 256, 2, 2, 1)
     partition = k // 2 if k <= 1024 else 1024 if k <= 2048 else 2048 if k <= 4096 else 4096
     tiles_m = -(-m // t.bm)
-    return dataclasses.replace(t, swizzle_log=0 if tiles_m <= 3 else 1), partition
+    return dataclasses.replace(t, group=1 if tiles_m <= 3 else 2), partition
 
 
 # Output tiles for the prefix and SigLIP GEMMs (M = 512 + prompt tokens), keyed by (N, K, B transposed).
-# The output tile and swizzle only change which threadgroup computes an element, not its K order, so
+# The output tile and group only change which threadgroup computes an element, not its K order, so
 # results match MLX's (tests/test_metal_engine.py::test_tuned_tiles_match_mlx).
 TUNED_TILES = {
-    (32768, 2048, False): GemmTile(64, 64, 256, 2, 2, rows=3),    # Gemma gate|up
-    (2048, 2048, False): GemmTile(48, 128, 256, 3, 4, 2),    # Gemma q, o
-    (2048, 16384, False): GemmTile(64, 64, 256, 2, 2, rows=9),   # Gemma down (split-K)
-    (256, 2048, False): GemmTile(48, 128, 256, 3, 4, 1),     # Gemma k, v (split-K)
-    (3456, 1152, True): GemmTile(64, 64, 256, 2, 2, 2),      # SigLIP q|k|v
-    (1152, 1152, True): GemmTile(64, 64, 256, 2, 2, 2),      # SigLIP o
-    (4304, 1152, True): GemmTile(64, 128, 128, 2, 4, 2),     # SigLIP fc1
-    (1152, 4304, True): GemmTile(64, 64, 256, 2, 2, 1),      # SigLIP fc2 (split-K)
-    (2048, 1152, True): GemmTile(64, 64, 256, 2, 2, 2),      # projector
-}
-
-# Gemma MLP tiles without the `mlp_tiles` option.
-POWER_OF_TWO_TILES = {
-    (32768, 2048, False): GemmTile(64, 64, 256, 2, 2, 2),
-    (2048, 16384, False): GemmTile(64, 128, 256, 2, 4, 0),
+    (32768, 2048, False): GemmTile(64, 64, 256, 2, 2, 3),    # Gemma gate|up
+    (2048, 2048, False): GemmTile(48, 128, 256, 3, 4, 4),    # Gemma q, o
+    (2048, 16384, False): GemmTile(64, 64, 256, 2, 2, 9),   # Gemma down (split-K)
+    (256, 2048, False): GemmTile(48, 128, 256, 3, 4, 2),     # Gemma k, v (split-K)
+    (3456, 1152, True): GemmTile(64, 64, 256, 2, 2, 4),      # SigLIP q|k|v
+    (1152, 1152, True): GemmTile(64, 64, 256, 2, 2, 4),      # SigLIP o
+    (4304, 1152, True): GemmTile(64, 128, 128, 2, 4, 4),     # SigLIP fc1
+    (1152, 4304, True): GemmTile(64, 64, 256, 2, 2, 2),      # SigLIP fc2 (split-K)
+    (2048, 1152, True): GemmTile(64, 64, 256, 2, 2, 4),      # projector
 }
 
 # The prefix's fused q | k | v projection (EPI_PREFIX_QKV).
-PREFIX_QKV_TILE = GemmTile(64, 64, 256, 2, 2, rows=3)
+PREFIX_QKV_TILE = GemmTile(64, 64, 256, 2, 2, 3)
 
 
 def matmul(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: int, n: int, k: int, *,
@@ -174,8 +154,7 @@ def matmul(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: i
     if m <= 64 and transpose_b and epilogue in (EPI_STORE, EPI_GELU_MUL):
         gemm_thin(ctx, prog, a, b, d, m, n, k, epilogue=epilogue)
         return
-    tiles = TUNED_TILES if ctx.options.mlp_tiles else TUNED_TILES | POWER_OF_TWO_TILES
-    tuned_tile = tiles.get((n, k, transpose_b)) if tuned and m > 64 else None
+    tuned_tile = TUNED_TILES.get((n, k, transpose_b)) if tuned and m > 64 else None
     plan = splitk_plan(m, n, k)
     if plan is None:
         gemm(ctx, prog, a, b, d, m, n, k, transpose_b=transpose_b, epilogue=epilogue, c=c, bias=bias, heads=heads,
@@ -190,7 +169,6 @@ def matmul(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: i
 
 
 EPI_QKV_ROPE = 3
-EPI_GATED = 8
 EPI_FLOAT = 10
 
 
@@ -205,13 +183,9 @@ def gemm_thin(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m
               epilogue: int = EPI_STORE, c: Operand | None = None, tile: ThinTile = ThinTile(),
               k_cache: Operand | None = None, v_cache: Operand | None = None, q_cols: int = 0, kv_cols: int = 0,
               head_dim: int = 256, position: int = 0, rope_base: float = 10_000.0, ldd: int | None = None,
-              cache_rows: int | None = None, affine: Operand | None = None, squares: Operand | None = None,
-              gate: Operand | None = None, eps: float = 1e-6) -> None:
+              cache_rows: int | None = None) -> None:
     """Few-row GEMM D = A[m, k] @ B[n, k]^T (B in [N, K] layout) with fused epilogues; see gemm_thin.metal.
-    Rows are independent, so callers may pad M to the tile height; `cache_rows` limits the cache writes.
-
-    EPI_GATED adds bf16(product * `gate` [n]) to D in place and writes row square sums to `squares`
-    [m, 32]; with `affine` ([scale | shift], k each) A is that D, normalized while it is loaded."""
+    Rows are independent, so callers may pad M to the tile height; `cache_rows` limits the cache writes."""
     tsm, tsn = 16 * tile.um, 16 * tile.un
     if epilogue in (EPI_GELU_MUL, EPI_QKV_ROPE) and n % tsn:
         raise ValueError("permuting epilogues need N to be a multiple of the block width")
@@ -223,24 +197,13 @@ def gemm_thin(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m
     params[15] = np.float32(np.log2(rope_base)).view(np.int32)
     params[16] = m if cache_rows is None else cache_rows
     consts = {200: m % tsm == 0, 201: n % tsn == 0, 202: k % 64 == 0, 300: epilogue}
-    if epilogue == EPI_GELU_MUL and ctx.options.gelu_table:
-        consts[311] = True
-    if affine is not None:
-        if k % 64 or k != 1024 or tile.um != 1:
-            raise ValueError("the fused norm reads a 1024-wide state in 16-row tiles")
-        consts[340] = True
-    if epilogue == EPI_GATED and (n != 1024 or tsn != 32):
-        raise ValueError("gated updates write a 1024-wide state in 32-column blocks")
     pso = ctx.pipeline(f"pe_gemm_thin_{tile.um}_{tile.un}_{tile.ks}", consts)
     buffers = {0: a, 1: b, 2: c if c is not None else d, 3: d,
                5: k_cache if k_cache is not None else d, 6: v_cache if v_cache is not None else d}
-    if 311 in consts:
+    if epilogue == EPI_GELU_MUL:
         buffers[7] = ctx.gelu_table()
-    for index, operand in ((8, affine), (9, squares), (10, gate)):
-        if operand is not None:
-            buffers[index] = operand
     prog.dispatch(pso, buffers, grid=(tiles_m * tiles_n, 1, 1), threadgroup=(32 * tile.ks, 1, 1),
-                  constants={4: params.tobytes(), 11: np.float32(eps).tobytes()})
+                  constants={4: params.tobytes()})
 
 
 def rope_permutation(head_dim: int, heads: int, block: int) -> np.ndarray:
@@ -282,7 +245,9 @@ def rms_affine(ctx: Context, prog: Program, x: Operand, affine: Operand, out: Op
 
 def layer_norm(ctx: Context, prog: Program, x: Operand, w: Operand, b: Operand, out: Operand, rows: int, width: int,
                eps: float = 1e-6) -> None:
-    pso = ctx.pipeline("pe_layer_norm", {405: ctx.options.vector_norm and width % 8 == 0})
+    if width % 8:
+        raise ValueError("the layer norm kernel needs a multiple of 8 columns")
+    pso = ctx.pipeline("pe_layer_norm")
     threads = 32 * -(-(-(-width // 8)) // 32)
     prog.dispatch(pso, {0: x, 1: w, 2: b, 3: out}, grid=(rows, 1, 1), threadgroup=(threads, 1, 1),
                   constants={4: np.float32(eps).tobytes(), 5: np.uint32(width).tobytes()})
@@ -322,67 +287,19 @@ def attention(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o
                   constants={4: params})
 
 
-def attention_split(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o: Operand,
-                    scratch: Buffer, *, rows: int, k_len: int, head_dim: int, scale: float,
-                    k_row_stride: int | None = None, split_blocks: int | None = None,
-                    counters: Buffer | None = None, during_split=None) -> None:
-    """Attention of `rows` single-token query rows [rows, head_dim] (contiguous) to one key/value head,
-    split over key blocks as MLX's split kernel (16-row groups, 32-key blocks, 320 target threadgroups),
-    then reduced into o [rows, head_dim]. `split_blocks` overrides MLX's key blocks per split.
-
-    With `counters` (zeroed int32s, one per 16-row group; left zeroed) the last split of each row group
-    performs the reduction in the same dispatch, with the same arithmetic. `during_split` is called after the
-    split kernel is recorded and before the reduction's barrier, to add dispatches that may overlap it."""
-    bk, bq, target = 32, 16, 320
-    nk = -(-k_len // bk)
-    row_groups = -(-rows // bq)
-    blocks = max(1, target // row_groups)
-    split_blocks = -(-nk // blocks) if split_blocks is None else split_blocks
-    blocks = -(-nk // split_blocks)
-    kst = head_dim if k_row_stride is None else k_row_stride
-    params = _attn_params(1, rows, head_dim, 1, k_len, rows, scale, 1, bk, (rows * head_dim, head_dim, head_dim),
-                          (0, 0, kst), (0, 0, kst), (0, 0, 0))
-    # AttnParams uses NQ = 1, NQ_aligned = 0 and qL_rem = qL for the split kernel.
-    head = np.frombuffer(params[:56], dtype=np.int32).copy()
-    head[7], head[9], head[11] = 1, 0, 1
-    params = head.tobytes() + params[56:]
-    need = rows * blocks * (head_dim + 2) * 4
-    if scratch.nbytes < need:
-        raise ValueError("attention scratch buffer too small")
-    partials, sums, maxs = (scratch, 0), (scratch, rows * blocks * head_dim * 4), (scratch, rows * blocks * (head_dim + 1) * 4)
-    fused = counters is not None
-    if fused and counters.nbytes < row_groups * 4:
-        raise ValueError("one counter per 16-row group")
-    pso = ctx.pipeline(f"pe_attention_split_nax_32_{head_dim}_2", {201: k_len % bk == 0, 301: False, 305: fused})
-    buffers = {0: q, 1: k, 2: v, 3: partials, 4: sums, 5: maxs}
-    if fused:
-        buffers.update({8: counters, 9: o})
-    prog.dispatch(pso, buffers, grid=(blocks * row_groups, 1, 1),
-                  threadgroup=(32, 2, 1), constants={6: params, 7: np.int32(split_blocks).tobytes()})
-    if during_split is not None and ctx.options.prefetch_mb:
-        during_split()
-    if fused:
-        return
-    prog.barrier()
-    red = ctx.pipeline(f"pe_split_reduce_{head_dim}")
-    prog.dispatch(red, {0: partials, 1: sums, 2: maxs, 3: o}, grid=(1, rows, 1), threadgroup=(32, 1, 1),
-                  constants={4: np.int32(blocks).tobytes(), 5: np.int32(head_dim).tobytes()})
-
-
 def attention_scores(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o: Operand, scores: Buffer, *,
-                     rows: int, k_len: int, head_dim: int, scale: float, key_groups: int = 9,
-                     tile: ThinTile = ThinTile(1, 2, 4)) -> None:
-    """The attention of `attention_split` in two phases without partial outputs: float32 scores [rows, k_len], then
-    softmax times values in threadgroups of 16 rows by 32 output dims whose `key_groups` simdgroups split
-    the keys."""
+                     rows: int, k_len: int, head_dim: int, scale: float) -> None:
+    """Attention of `rows` single-token query rows [rows, head_dim] (contiguous) to one key/value head, into o [rows,
+    head_dim]: float32 scores [rows, k_len], then softmax times values in threadgroups of 16 rows by 32
+    output dims whose 9 simdgroups split the keys."""
     lds = -(-k_len // 32) * 32
     if scores.nbytes < -(-rows // 16) * 16 * lds * 4:
         raise ValueError("attention scratch buffer too small")
-    gemm_thin(ctx, prog, q, k, scores, rows, k_len, head_dim, epilogue=EPI_FLOAT, ldd=lds, tile=tile)
+    gemm_thin(ctx, prog, q, k, scores, rows, k_len, head_dim, epilogue=EPI_FLOAT, ldd=lds, tile=ThinTile(1, 2, 4))
     prog.barrier()
     params = np.array([rows, k_len, head_dim, lds], np.int32).tobytes() + np.float32(scale).tobytes()
-    prog.dispatch(ctx.pipeline(f"pe_attention_values_2_{key_groups}"), {0: scores, 1: v, 2: o},
-                  grid=(head_dim // 32, -(-rows // 16), 1), threadgroup=(32 * key_groups, 1, 1),
+    prog.dispatch(ctx.pipeline("pe_attention_values_2_9"), {0: scores, 1: v, 2: o},
+                  grid=(head_dim // 32, -(-rows // 16), 1), threadgroup=(32 * 9, 1, 1),
                   constants={3: params})
 
 
@@ -391,13 +308,12 @@ def linear_f32_bias(ctx: Context, prog: Program, x: Operand, w: Operand, bias: O
     """out = bf16(x @ w.T + bias) for float32 x [m, k] and w [n, k], as MLX's TF32 addmm followed by a cast."""
     if splitk_plan(m, n, k) is not None or (m <= 64 and n <= 64):
         raise ValueError("this shape takes another MLX route")
-    t = GemmTile(64, 128, 256, 2, 4, 2)
+    t = GemmTile(64, 128, 256, 2, 4, 4)
     tiles_m, tiles_n = -(-m // t.bm), -(-n // t.bn)
-    params = np.array([m, n, k, k, k, n, n, tiles_m, tiles_n, t.swizzle_log, k // t.bk], dtype=np.int32)
+    params = np.array([m, n, k, k, k, n, n, tiles_m, tiles_n, t.group, k // t.bk], dtype=np.int32)
     pso = ctx.pipeline("pe_gemm_f32_bias_64_128_256_2_4_true", {200: m % t.bm == 0, 201: n % t.bn == 0,
                                                                   202: k % t.bk == 0})
-    tile_count = 1 << t.swizzle_log
-    prog.dispatch(pso, {0: x, 1: w, 2: bias, 3: out}, grid=(tiles_n * tile_count, -(-tiles_m // tile_count), 1),
+    prog.dispatch(pso, {0: x, 1: w, 2: bias, 3: out}, grid=(tiles_n * t.group, -(-tiles_m // t.group), 1),
                   threadgroup=(t.wm * t.wn * 32, 1, 1), constants={4: params.tobytes()})
 
 
@@ -405,14 +321,14 @@ def linear_f32_euler(ctx: Context, prog: Program, h: Operand, w: Operand, bias: 
                      partials: Buffer, m: int, n: int, k: int, dt: float) -> None:
     """x += dt * (h @ w.T + bias) for float32 h [m, k] and w [n, k], with MLX's TF32 split-K route."""
     plan = splitk_plan(m, n, k)
-    if plan is None or plan[0] != GemmTile(64, 64, 256, 2, 2, 0):
+    if plan is None or plan[0] != GemmTile(64, 64, 256, 2, 2, 1):
         raise ValueError("this shape takes another MLX route")
     t, partition = plan
     parts = -(-k // partition)
     if partials.nbytes < parts * m * n * 4:
         raise ValueError("partials buffer too small")
     tiles_m, tiles_n = -(-m // t.bm), -(-n // t.bn)
-    params = np.array([m, n, k, k, k, n, n, tiles_m, tiles_n, t.swizzle_log, 0], dtype=np.int32)
+    params = np.array([m, n, k, k, k, n, n, tiles_m, tiles_n, t.group, 0], dtype=np.int32)
     pso = ctx.pipeline("pe_gemm_splitk_f32_64_64_256_2_2_true", {200: m % t.bm == 0, 201: n % t.bn == 0})
     grid = (tiles_n * tiles_m * parts, 1, 1)
     prog.dispatch(pso, {0: h, 1: w, 2: partials}, grid=grid, threadgroup=(t.wm * t.wn * 32, 1, 1),
@@ -439,28 +355,9 @@ def patch_embed(ctx: Context, prog: Program, pixels: Operand, w: Operand, bias: 
                 images: int, size: int = 224, patch: int = 14, channels: int = 3, width: int = 1152) -> None:
     """out[img * P + p] = bf16(conv(pixels)[p] + bias + pos[p]) in float32 (SigLIP patch embedding)."""
     grid_w = size // patch
-    rows = ctx.options.patch_rows
-    pso = ctx.pipeline(f"pe_patch_embed_{rows}")
+    rows = 32  # patches per threadgroup (PATCHES in vision.metal)
+    pso = ctx.pipeline("pe_patch_embed")
     dims = np.array([size, patch, channels, width, grid_w], dtype=np.int32).tobytes()
     prog.dispatch(pso, {0: pixels, 1: w, 2: bias, 3: pos, 4: out},
                   grid=(-(-width // 128), -(-grid_w * grid_w // rows), images), threadgroup=(128, 1, 1),
                   constants={5: dims})
-
-
-def unpad_heads(ctx: Context, prog: Program, src: Operand, dst: Operand, rows: int, heads: int, head_dim: int,
-                padded: int) -> None:
-    """[rows, heads, padded] -> [rows, heads * head_dim]."""
-    pso = ctx.pipeline("pe_unpad_heads")
-    prog.dispatch(pso, {0: src, 1: dst}, grid=(heads, rows, 1), threadgroup=(head_dim, 1, 1),
-                  constants={2: np.int32(padded).tobytes()})
-
-
-def prefetch(ctx: Context, prog: Program, data: Operand, nbytes: int, *, stride: int = 128, reads: int = 64) -> None:
-    """Read one word per `stride` bytes of data[:nbytes], so the range is in the system-level cache for the next
-    kernel. Writes nothing."""
-    buf, offset = data if isinstance(data, tuple) else (data, 0)
-    nbytes = min(nbytes, buf.nbytes - offset)
-    threads = -(-nbytes // (stride * reads))
-    prog.dispatch(ctx.pipeline("pe_prefetch"), {0: (buf, offset), 1: ctx.sink()}, grid=(-(-threads // 32), 1, 1),
-                  threadgroup=(32, 1, 1), constants={2: np.uint32(nbytes // 4).tobytes(),
-                                                     3: np.uint32(stride // 4).tobytes(), 4: np.uint32(reads).tobytes()})

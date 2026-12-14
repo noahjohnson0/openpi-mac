@@ -13,18 +13,19 @@ import numpy as np
 from openpi_mac.metal_engine import weights as weights_io
 from openpi_mac.metal_engine.expert import ExpertDenoiser
 from openpi_mac.metal_engine.host import Context, Program, RunStats
-from openpi_mac.metal_engine.options import EngineOptions
 from openpi_mac.metal_engine.prefill import PrefixEncoder
 from openpi_mac.metal_engine.vision import VisionEncoder
+
+# Dispatches in the first command buffer, which the GPU starts on while the host encodes the rest.
+FIRST_COMMIT = 30
 
 
 class Pi05Engine:
     def __init__(self, checkpoint: str | Path, *, cameras: int, horizon: int, steps: int, max_text: int = 200,
-                 ctx: Context | None = None, options: EngineOptions = EngineOptions()):
+                 ctx: Context | None = None):
         ck = weights_io.Checkpoint(checkpoint)
         self.ck, self.cameras, self.horizon, self.steps = ck, cameras, horizon, steps
-        self.ctx = ctx or Context(options=options)
-        self.options = self.ctx.options
+        self.ctx = ctx or Context()
         self.patches = (ck.config["vision"]["image_size"] // ck.config["vision"]["patch_size"]) ** 2
         image_tokens = cameras * self.patches
         max_prefix = image_tokens + max_text
@@ -43,36 +44,11 @@ class Pi05Engine:
         key = (cameras, text_tokens)
         if key not in self._programs:
             prefix = cameras * self.patches + text_tokens
-            prog = self.ctx.program(concurrent=self.options.concurrent, ordered=True)
-            if self.options.camera_queues and cameras > 1:
-                rest = cameras // 2
-                with prog.second_queue(wait_for=0):
-                    self.vision.record(prog, images=rest, first=cameras - rest)
-                    joined = prog.signal()
-                self.vision.record(prog, images=cameras - rest)
-                prog.wait(joined)
-            else:
-                self.vision.record(prog, images=cameras)
-            self.expert.set_prefix_len(prefix)
-            done = [(0, -1), None]  # next (flow step, layer) to record; signal of the second queue
-
-            def first_step(layer: int) -> None:
-                """Run the first flow step up to `layer` beside the rest of the prefix pass: that step needs
-                only the caches of the layers it has reached, and it is bound by memory bandwidth while the
-                prefix is bound by arithmetic."""
-                if str(layer) not in self.options.first_step.split("+"):
-                    return
-                with prog.second_queue(wait_for=prog.signal()):
-                    for i in range(done[0][1], layer + 1):
-                        self.expert.record_part(prog, 0, i)
-                    done[:] = (0, layer + 1), prog.signal()
-
-            self.prefix.record(prog, tokens=prefix, cache_rows=prefix + self.horizon, on_cache=first_step)
-            if done[1] is not None:
-                prog.wait(done[1])
-            self.expert.record(prog, start=done[0])
-            if self.options.first_commit:
-                prog.split(self.options.first_commit)
+            prog = self.ctx.program()
+            self.vision.record(prog, images=cameras)
+            self.prefix.record(prog, tokens=prefix, cache_rows=prefix + self.horizon)
+            self.expert.record(prog, prefix_len=prefix)
+            prog.split(FIRST_COMMIT)
             self._programs[key] = prog
         return self._programs[key]
 
@@ -110,8 +86,7 @@ class MetalPolicy:
     backend = "metal-engine"
 
     def __init__(self, checkpoint: str | Path, *, action_horizon: int, num_steps: int = 10, cameras: int = 3,
-                 discrete_state_input: bool | None = None, lerobot_preprocessing: bool = False,
-                 options: EngineOptions = EngineOptions()):
+                 discrete_state_input: bool | None = None, lerobot_preprocessing: bool = False):
         import dataclasses
         import json
 
@@ -134,7 +109,7 @@ class MetalPolicy:
         self.model = _Model(cfg, meta.get("training_config"))
         self.cfg = _PolicyConfig(num_steps)
         self.engine = Pi05Engine(folder, cameras=cameras, horizon=action_horizon, steps=num_steps,
-                                 max_text=cfg.max_token_len, options=options)
+                                 max_text=cfg.max_token_len)
         self.tok = PaligemmaTokenizer(cfg.max_token_len)
         self.discrete_state_input = cfg.pi05 if discrete_state_input is None else discrete_state_input
         self.lerobot_preprocessing = lerobot_preprocessing

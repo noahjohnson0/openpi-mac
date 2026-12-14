@@ -31,8 +31,6 @@ constant bool align_M [[function_constant(200)]];
 constant bool align_N [[function_constant(201)]];
 constant bool align_K [[function_constant(202)]];
 constant int epilogue [[function_constant(300)]];
-constant bool short_tail_c [[function_constant(330)]];
-constant bool short_tail = is_function_constant_defined(short_tail_c) && short_tail_c;
 
 constant int head_dim_c [[function_constant(320)]];
 constant int pad_dim_c [[function_constant(321)]];
@@ -43,6 +41,7 @@ enum : int { EPI_STORE = 0, EPI_RESIDUAL = 1, EPI_GELU_MUL = 2, EPI_BIAS = 4, EP
              EPI_BIAS_GELU = 6, EPI_BIAS_HEADS = 7, EPI_PREFIX_QKV = 9 };
 
 constant bool PREFIX_QKV = epilogue == EPI_PREFIX_QKV;
+constant bool GELU = epilogue == EPI_GELU_MUL || epilogue == EPI_BIAS_GELU;
 
 // Column `col` of a [M, 3W] q | k | v product -> element offset in three [M, W / HEAD_DIM, PAD_DIM] blocks.
 inline size_t padded_head_offset(int row, int col, int M, int width) {
@@ -107,7 +106,7 @@ METAL_FUNC void store_epilogue(thread Tile& acc, device bf16* D, const device bf
           const short2 rc = Frag::get_coord(i);
           const int r = mm * 16 + rc.y, c = j * 16 + rc.x;
           if (r < rows && 2 * j * 16 + rc.x < cols) {
-            D[(row0 + r) * p.ldd + out_col0 + c] = bf16(use_gelu_table ? gelu_lookup(gelu_table, g[i]) * rbf(u[i]) : gelu_mul_bf16(g[i], u[i]));
+            D[(row0 + r) * p.ldd + out_col0 + c] = bf16(gelu_lookup(gelu_table, g[i]) * rbf(u[i]));
           }
         }
       }
@@ -127,7 +126,7 @@ METAL_FUNC void store_epilogue(thread Tile& acc, device bf16* D, const device bf
           const bool biased = epilogue >= EPI_BIAS;
           float v = rbf(biased ? f[i] + float(bias[col0 + c]) : f[i]);
           if (epilogue == EPI_RESIDUAL || epilogue == EPI_BIAS_RESIDUAL) v = float(C[(row0 + r) * p.ldc + col0 + c]) + v;
-          if (epilogue == EPI_BIAS_GELU) v = use_gelu_table ? gelu_lookup(gelu_table, v) : gelu_approx_bf16(v);
+          if (epilogue == EPI_BIAS_GELU) v = gelu_lookup(gelu_table, v);
           if (epilogue == EPI_BIAS_HEADS) {
             D[padded_head_offset(row0 + r, col0 + c, p.M, p.N / 3)] = bf16(v);
           } else {
@@ -139,21 +138,27 @@ METAL_FUNC void store_epilogue(thread Tile& acc, device bf16* D, const device bf
   }
 }
 
-// sum = part == 0 ? x : sum + x
-template <typename Tile>
-METAL_FUNC void add_tile(thread Tile& sum, int part, Tile x) {
-  if (!PREFIX_QKV || part == 0) {
-    sum = x;
-  } else {
-    for (short i = 0; i < Tile::kElemsPerTile; ++i) sum.elems()[i] += x.elems()[i];
-  }
+// A[rows, K] * op(B)[K, cols] on one simdgroup, in blocks of RM rows (RM = 16 for a short last tile).
+template <int RM, int SN, int SK, int BK, bool TB>
+METAL_FUNC NAXTile<float, RM / 16, SN / 16> block_product(const device bf16* A, const device bf16* B, int lda, int ldb, int K,
+                                                          short rows, short cols, bool full_k) {
+  NAXTile<float, RM / 16, SN / 16> acc;
+  dispatch_bool(full_k, [&](auto kAlignedK) {
+    dispatch_bool(rows == RM, [&](auto kAlignedM) {
+      dispatch_bool(cols == SN, [&](auto kAlignedN) {
+        acc = gemm_loop<bf16, RM, SN, SK, BK, false, TB, kAlignedM.value, kAlignedN.value, kAlignedK.value, float>(
+            A, B, lda, ldb, K, K / BK, rows, cols);
+      });
+    });
+  });
+  return acc;
 }
 
 template <int BM, int BN, int BK, int WM, int WN, bool TB>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void pe_gemm(
     const device bf16* A [[buffer(0)]], const device bf16* B [[buffer(1)]], const device bf16* C [[buffer(2)]],
     device bf16* D [[buffer(3)]], constant GemmParams& p [[buffer(4)]], const device bf16* bias [[buffer(5)]],
-    const device bf16* gelu_table [[buffer(7), function_constant(use_gelu_table)]],
+    const device bf16* gelu_table [[buffer(7), function_constant(GELU)]],
     device bf16* k_cache [[buffer(8), function_constant(PREFIX_QKV)]],
     device bf16* v_cache [[buffer(9), function_constant(PREFIX_QKV)]],
     constant float& log2_base [[buffer(10), function_constant(PREFIX_QKV)]],
@@ -171,52 +176,32 @@ template <int BM, int BN, int BK, int WM, int WN, bool TB>
   const short tn = SN * (simd_group_id % WN);
   const short sgp_sm = align_M ? SM : short(min(int(SM), p.M - (c_row + tm)));
   const short sgp_sn = align_N ? SN : short(min(int(SN), p.N - (c_col + tn)));
-  const bool unaligned_sm = !align_M && sgp_sm != SM;
-  const bool unaligned_sn = !align_N && sgp_sn != SN;
   A += tm * p.lda;
   B += TB ? tn * p.ldb : tn;
 
   // MLX projects k and v with split-K (two partial sums over K, then added); their tiles of the fused
   // projection keep that order, so every column rounds as its separate projection does.
-  const int parts = PREFIX_QKV && c_col >= p.N - 2 * HEAD_DIM ? 2 : 1;
-  const int k_part = p.K / parts, iterations = p.k_iterations / parts;
-
-  // A last tile of at most 16 rows runs on 16-row blocks instead of computing padding rows. The condition is
-  // the same for every simdgroup of the threadgroup, so all of them meet the same barriers.
-  if (SM > 16 && short_tail && p.M - c_row <= 16) {
-    NAXTile<float, 1, SN / 16> tail;
-    tail.clear();
-    for (int part = 0; part < parts; ++part) {
-      const device bf16* Ap = A + part * k_part;
-      const device bf16* Bp = B + (TB ? size_t(part * k_part) : size_t(part * k_part) * p.ldb);
-      dispatch_bool(align_K, [&](auto kAlignedK) {
-        dispatch_bool(align_N || !unaligned_sn, [&](auto kAlignedN) {
-          add_tile(tail, part, gemm_loop<bf16, 16, SN, SK, BK, false, TB, false, kAlignedN.value, kAlignedK.value, float>(
-                                   Ap, Bp, p.lda, p.ldb, k_part, iterations, sgp_sm, sgp_sn));
-        });
-      });
+  const bool two_parts = PREFIX_QKV && c_col >= p.N - 2 * HEAD_DIM;
+  const int k_part = two_parts ? p.K / 2 : p.K;
+  const device bf16* A2 = A + k_part;
+  const device bf16* B2 = B + (TB ? size_t(k_part) : size_t(k_part) * p.ldb);
+  auto run = [&](auto block) {
+    constexpr int RM = decltype(block)::value;
+    auto acc = block_product<RM, SN, SK, BK, TB>(A, B, p.lda, p.ldb, k_part, sgp_sm, sgp_sn, align_K);
+    if (two_parts) {
+      auto rest = block_product<RM, SN, SK, BK, TB>(A2, B2, p.lda, p.ldb, k_part, sgp_sm, sgp_sn, align_K);
+      for (short i = 0; i < decltype(acc)::kElemsPerTile; ++i) acc.elems()[i] += rest.elems()[i];
     }
     if (sgp_sm <= 0 || sgp_sn <= 0) return;
-    store_epilogue(tail, D, C, bias, gelu_table, k_cache, v_cache, log2_base, p, c_row + tm, c_col + tn, sgp_sm, sgp_sn);
-    return;
+    store_epilogue(acc, D, C, bias, gelu_table, k_cache, v_cache, log2_base, p, c_row + tm, c_col + tn, sgp_sm, sgp_sn);
+  };
+  // A last tile of at most 16 rows runs on 16-row blocks instead of computing padding rows. The condition is
+  // the same for every simdgroup of the threadgroup, so all of them meet the same barriers.
+  if (SM > 16 && p.M - c_row <= 16) {
+    run(Int<16>{});
+  } else {
+    run(Int<SM>{});
   }
-
-  NAXTile<float, SM / 16, SN / 16> acc;
-  acc.clear();
-  for (int part = 0; part < parts; ++part) {
-    const device bf16* Ap = A + part * k_part;
-    const device bf16* Bp = B + (TB ? size_t(part * k_part) : size_t(part * k_part) * p.ldb);
-    dispatch_bool(align_K, [&](auto kAlignedK) {
-      dispatch_bool(align_M || !unaligned_sm, [&](auto kAlignedM) {
-        dispatch_bool(align_N || !unaligned_sn, [&](auto kAlignedN) {
-          add_tile(acc, part, gemm_loop<bf16, SM, SN, SK, BK, false, TB, kAlignedM.value, kAlignedN.value, kAlignedK.value,
-                                        float>(Ap, Bp, p.lda, p.ldb, k_part, iterations, sgp_sm, sgp_sn));
-        });
-      });
-    });
-  }
-  if (sgp_sm <= 0 || sgp_sn <= 0) return;
-  store_epilogue(acc, D, C, bias, gelu_table, k_cache, v_cache, log2_base, p, c_row + tm, c_col + tn, sgp_sm, sgp_sn);
 }
 
 // Split-K partial products: P[z] = A[:, kz] * op(B)[kz, :] in fp32 for partition z = tid.z.
@@ -245,36 +230,20 @@ template <int BM, int BN, int BK, int WM, int WN, bool TB>
   const short tn = SN * (simd_group_id % WN);
   const short sgp_sm = align_M ? SM : short(min(int(SM), p.M - (c_row + tm)));
   const short sgp_sn = align_N ? SN : short(min(int(SN), p.N - (c_col + tn)));
-  const bool unaligned_sm = !align_M && sgp_sm != SM;
-  const bool unaligned_sn = !align_N && sgp_sn != SN;
   A += tm * p.lda;
   B += TB ? tn * p.ldb : tn;
 
-  if (SM > 16 && short_tail && p.M - c_row <= 16) {  // as in pe_gemm
-    NAXTile<float, 1, SN / 16> tail;
-    dispatch_bool(k_size % BK == 0, [&](auto kAlignedK) {
-      dispatch_bool(align_N || !unaligned_sn, [&](auto kAlignedN) {
-        tail = gemm_loop<bf16, 16, SN, SK, BK, false, TB, false, kAlignedN.value, kAlignedK.value, float>(
-            A, B, p.lda, p.ldb, k_size, k_size / BK, sgp_sm, sgp_sn);
-      });
-    });
+  auto run = [&](auto block) {
+    auto acc = block_product<decltype(block)::value, SN, SK, BK, TB>(A, B, p.lda, p.ldb, k_size, sgp_sm, sgp_sn, k_size % BK == 0);
     if (sgp_sm <= 0 || sgp_sn <= 0) return;
-    tail.store_safe(P + size_t(c_row + tm) * p.N + c_col + tn, p.N, short2(sgp_sn, sgp_sm));
-    return;
+    if (sgp_sm == decltype(block)::value && sgp_sn == SN) acc.store(P + size_t(c_row + tm) * p.N + c_col + tn, p.N);
+    else acc.store_safe(P + size_t(c_row + tm) * p.N + c_col + tn, p.N, short2(sgp_sn, sgp_sm));
+  };
+  if (SM > 16 && p.M - c_row <= 16) {  // as in pe_gemm
+    run(Int<16>{});
+  } else {
+    run(Int<SM>{});
   }
-
-  NAXTile<float, SM / 16, SN / 16> acc;
-  dispatch_bool(k_size % BK == 0, [&](auto kAlignedK) {
-    dispatch_bool(align_M || !unaligned_sm, [&](auto kAlignedM) {
-      dispatch_bool(align_N || !unaligned_sn, [&](auto kAlignedN) {
-        acc = gemm_loop<bf16, SM, SN, SK, BK, false, TB, kAlignedM.value, kAlignedN.value, kAlignedK.value, float>(
-            A, B, p.lda, p.ldb, k_size, k_size / BK, sgp_sm, sgp_sn);
-      });
-    });
-  });
-  if (sgp_sm <= 0 || sgp_sn <= 0) return;
-  if (!unaligned_sm && !unaligned_sn) acc.store(P + size_t(c_row + tm) * p.N + c_col + tn, p.N);
-  else acc.store_safe(P + size_t(c_row + tm) * p.N + c_col + tn, p.N, short2(sgp_sn, sgp_sm));
 }
 
 // Sum split-K partials in partition order, round once, then apply the epilogue (STORE, RESIDUAL, BIAS or

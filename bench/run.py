@@ -39,11 +39,9 @@ def build_policy(args, *, action_horizon=None, discrete_state_input=None):
     src = getattr(args, "checkpoint", None) or (MLX_CKPT if args.dtype == "bfloat16" else CHECKPOINT_DIR)
     if getattr(args, "engine", "mlx") == "metal":
         from openpi_mac.metal_engine.engine import MetalPolicy
-        from openpi_mac.metal_engine.options import EngineOptions
 
         return MetalPolicy(src, action_horizon=action_horizon or 50, num_steps=args.steps,
-                           discrete_state_input=discrete_state_input,
-                           options=EngineOptions.parse(getattr(args, "engine_option", None)))
+                           discrete_state_input=discrete_state_input)
     model = load_pretrained(src, dtype=args.dtype, action_horizon=action_horizon)
     return policy_from_options(model, args, discrete_state_input)
 
@@ -222,7 +220,6 @@ def bench_metal(args) -> tuple[str, dict]:
              "seed": args.seed, "prompt_tokens": len(tokens), "prefix_tokens": image_tokens + len(tokens),
              "image_tokens": image_tokens, "action_dim": pol.model.cfg.action_dim,
              "dispatches": len(pol.engine.program(args.cams, len(tokens))),
-             "engine_options": dataclasses.asdict(pol.engine.options),
              "metal_library": harness.checkpoint_id(pol.engine.ctx.library_path),
              # The work done, under the names the MLX records use, so scripts/check_claims.py can hold
              # the two to the same settings. The engine implements only these values.

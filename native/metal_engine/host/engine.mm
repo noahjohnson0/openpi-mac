@@ -2,7 +2,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -22,18 +21,12 @@ struct Command {
   MTLSize threadgroup{1, 1, 1};
   bool split_after = false;
   bool barrier_before = false;
-  int32_t queue = 0;
-  int64_t wait_before = 0;   // event value to wait for before this command (0: none)
-  int64_t signal_after = 0;  // event value to signal after this command (0: none)
 };
 
 struct Program {
   std::vector<Command> commands;
   bool concurrent = false;
   bool pending_barrier = false;
-  int32_t queue = 0;
-  int64_t pending_wait = 0;
-  int64_t signals = 0;
 };
 
 void set_error(char* error, size_t size, const std::string& message) {
@@ -52,12 +45,7 @@ double now_ms() {
 
 struct PeContext {
   id<MTLDevice> device = nil;
-  id<MTLCommandQueue> queues[2] = {nil, nil};
-  id<MTLEvent> event = nil;
-  id<MTLSharedEvent> finished = nil;  // polled by the host when `poll` is set
-  uint64_t finished_value = 0;
-  bool poll = false;
-  uint64_t event_base = 0;  // event values below this belong to earlier runs
+  id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> library = nil;
   std::vector<id<MTLBuffer>> buffers;
   std::vector<id<MTLComputePipelineState>> pipelines;
@@ -77,9 +65,7 @@ PeContext* pe_create(const char* metallib_path, char* error, size_t error_size) 
       delete ctx;
       return nullptr;
     }
-    for (auto& queue : ctx->queues) queue = [ctx->device newCommandQueueWithMaxCommandBufferCount:64];
-    ctx->event = [ctx->device newEvent];
-    ctx->finished = [ctx->device newSharedEvent];
+    ctx->queue = [ctx->device newCommandQueueWithMaxCommandBufferCount:64];
     NSError* err = nil;
     NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
     ctx->library = [ctx->device newLibraryWithURL:url error:&err];
@@ -98,10 +84,6 @@ void pe_destroy(PeContext* ctx) { delete ctx; }
 const char* pe_device_name(PeContext* ctx) { return ctx->name.c_str(); }
 
 uint64_t pe_device_allocated(PeContext* ctx) { return ctx->device.currentAllocatedSize; }
-
-int32_t pe_device_supports_family(PeContext* ctx, int64_t family) {
-  return [ctx->device supportsFamily:(MTLGPUFamily)family] ? 1 : 0;
-}
 
 uint64_t pe_default_device_allocated(void) {
   @autoreleasepool {
@@ -199,11 +181,7 @@ int64_t pe_program(PeContext* ctx) {
   return int64_t(ctx->programs.size()) - 1;
 }
 
-void pe_program_clear(PeContext* ctx, int64_t program) {
-  const bool concurrent = ctx->programs.at(program).concurrent;
-  ctx->programs[program] = Program{};
-  ctx->programs[program].concurrent = concurrent;
-}
+void pe_program_clear(PeContext* ctx, int64_t program) { ctx->programs.at(program).commands.clear(); }
 
 int32_t pe_program_size(PeContext* ctx, int64_t program) {
   return int32_t(ctx->programs.at(program).commands.size());
@@ -231,9 +209,6 @@ int32_t pe_dispatch(PeContext* ctx, int64_t program, int64_t pipeline, const PeB
   auto& prog = ctx->programs[program];
   cmd.barrier_before = prog.pending_barrier;
   prog.pending_barrier = false;
-  cmd.queue = prog.queue;
-  cmd.wait_before = prog.pending_wait;
-  prog.pending_wait = 0;
   auto& commands = prog.commands;
   commands.push_back(std::move(cmd));
   return int32_t(commands.size()) - 1;
@@ -245,29 +220,10 @@ void pe_program_set_concurrent(PeContext* ctx, int64_t program, int32_t concurre
 
 void pe_barrier(PeContext* ctx, int64_t program) { ctx->programs.at(program).pending_barrier = true; }
 
-void pe_set_queue(PeContext* ctx, int64_t program, int32_t queue) {
-  ctx->programs.at(program).queue = queue ? 1 : 0;
-}
-
-int64_t pe_signal(PeContext* ctx, int64_t program) {
-  auto& prog = ctx->programs.at(program);
-  for (auto it = prog.commands.rbegin(); it != prog.commands.rend(); ++it) {
-    if (it->queue != prog.queue) continue;
-    if (!it->signal_after) it->signal_after = ++prog.signals;
-    return it->signal_after;
-  }
-  return -1;
-}
-
-void pe_wait(PeContext* ctx, int64_t program, int64_t value) { ctx->programs.at(program).pending_wait = value; }
-
 void pe_split(PeContext* ctx, int64_t program, int32_t after) {
   auto& commands = ctx->programs.at(program).commands;
-  if (after < 0) after = int32_t(commands.size());
   if (after > 0 && size_t(after) <= commands.size()) commands[after - 1].split_after = true;
 }
-
-void pe_set_poll(PeContext* ctx, int32_t poll) { ctx->poll = poll != 0; }
 
 int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t repeat, PeRunStats* stats,
            char* error, size_t error_size) {
@@ -280,65 +236,47 @@ int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t
       set_error(error, error_size, "bad command range");
       return -1;
     }
-    // Queues and events apply to whole runs only: part of a program may wait for a signal outside it.
-    const bool queued = prog.signals > 0 && first == 0 && size_t(last) == commands.size() && repeat == 1;
-    const uint64_t base = ctx->event_base;
-    if (queued) ctx->event_base += prog.signals;
     double t0 = now_ms(), encode = 0;
     std::vector<id<MTLCommandBuffer>> submitted;
-    id<MTLCommandBuffer> cb[2] = {nil, nil};
-    id<MTLComputeCommandEncoder> enc[2] = {nil, nil};
-    auto open = [&](int q, int64_t wait) {
-      cb[q] = [ctx->queues[q] commandBufferWithUnretainedReferences];
-      if (wait) [cb[q] encodeWaitForEvent:ctx->event value:base + wait];
-      enc[q] = [cb[q] computeCommandEncoderWithDispatchType:type];
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLComputeCommandEncoder> enc = nil;
+    auto open = [&] {
+      cb = [ctx->queue commandBufferWithUnretainedReferences];
+      enc = [cb computeCommandEncoderWithDispatchType:type];
     };
-    auto close = [&](int q, int64_t signal, bool final_buffer = false) {
-      [enc[q] endEncoding];
-      if (signal) [cb[q] encodeSignalEvent:ctx->event value:base + signal];
-      if (final_buffer && ctx->poll) [cb[q] encodeSignalEvent:ctx->finished value:++ctx->finished_value];
-      [cb[q] commit];
-      submitted.push_back(cb[q]);
-      cb[q] = nil;
-      enc[q] = nil;
+    auto close = [&] {
+      [enc endEncoding];
+      [cb commit];
+      submitted.push_back(cb);
+      cb = nil;
+      enc = nil;
     };
     for (int32_t r = 0; r < repeat; ++r) {
       double e0 = now_ms();
       for (int32_t i = first; i < last; ++i) {
         const Command& c = commands[i];
-        const int q = queued ? c.queue : 0;
-        if (queued && c.wait_before && enc[q]) close(q, 0);
-        if (!enc[q]) open(q, queued ? c.wait_before : 0);
-        else if (c.barrier_before && prog.concurrent) [enc[q] memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        id<MTLComputeCommandEncoder> e = enc[q];
-        [e setComputePipelineState:c.pipeline];
-        for (const auto& [index, buf] : c.buffers) [e setBuffer:buf.first offset:buf.second atIndex:index];
-        for (const auto& [index, data] : c.bytes) [e setBytes:data.data() length:data.size() atIndex:index];
-        if (c.threadgroup_memory) [e setThreadgroupMemoryLength:c.threadgroup_memory atIndex:0];
-        [e dispatchThreadgroups:c.grid threadsPerThreadgroup:c.threadgroup];
-        if (c.split_after || (queued && c.signal_after)) {
+        if (!enc) open();
+        else if (c.barrier_before && prog.concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:c.pipeline];
+        for (const auto& [index, buf] : c.buffers) [enc setBuffer:buf.first offset:buf.second atIndex:index];
+        for (const auto& [index, data] : c.bytes) [enc setBytes:data.data() length:data.size() atIndex:index];
+        if (c.threadgroup_memory) [enc setThreadgroupMemoryLength:c.threadgroup_memory atIndex:0];
+        [enc dispatchThreadgroups:c.grid threadsPerThreadgroup:c.threadgroup];
+        if (c.split_after) {
           encode += now_ms() - e0;
-          close(q, queued ? c.signal_after : 0);
+          close();
           e0 = now_ms();
         }
       }
       encode += now_ms() - e0;
     }
-    for (int q : {0, 1}) {
-      if (enc[q]) close(q, 0, !prog.signals);
-    }
+    if (enc) close();
     if (submitted.empty()) {
       if (stats) *stats = PeRunStats{0, 0, 0, 0};
       return 0;
     }
-    if (ctx->poll && !prog.signals) {
-      while (ctx->finished.signaledValue < ctx->finished_value && submitted.back().status != MTLCommandBufferStatusError) {
-      }
-    } else {
-      for (auto& b : submitted) [b waitUntilCompleted];
-    }
+    [submitted.back() waitUntilCompleted];
     double t1 = now_ms();
-    for (auto& b : submitted) [b waitUntilCompleted];
     for (auto& b : submitted) {
       if (b.status == MTLCommandBufferStatusError) {
         set_error(error, error_size, b.error ? b.error.localizedDescription.UTF8String : "command buffer failed");
@@ -346,12 +284,9 @@ int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t
       }
     }
     if (stats) {
-      double start = submitted.front().GPUStartTime, end = 0;
-      for (auto& b : submitted) {
-        start = std::min(start, double(b.GPUStartTime));
-        end = std::max(end, double(b.GPUEndTime));
-      }
-      stats->gpu_ms = (end - start) * 1e3;
+      // Wait for every buffer's timestamps (completion of the last implies the rest finished).
+      for (auto& b : submitted) [b waitUntilCompleted];
+      stats->gpu_ms = (submitted.back().GPUEndTime - submitted.front().GPUStartTime) * 1e3;
       stats->wall_ms = t1 - t0;
       stats->encode_ms = encode;
       stats->command_buffers = int32_t(submitted.size());

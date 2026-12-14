@@ -82,67 +82,53 @@ class VisionEncoder:
         self.h = ctx.alloc(rows * wd * BF16)
         self.att = ctx.alloc(rows * wd * BF16)
         self.qkv_pad = ctx.alloc(3 * rows * w.heads * self.PAD * BF16)  # pad columns stay zero
-        self.att_pad = ctx.alloc(rows * w.heads * self.PAD * BF16)
         self.act = ctx.alloc(rows * w.mlp_dim * BF16)
         self.scratch = ctx.alloc(2 * rows * wd * 4)
         self.program = self.record() if own_program else None
 
-    def record(self, prog: Program | None = None, images: int | None = None, first: int = 0) -> Program:
-        """Append this stage's dispatches for cameras [first, first + images) to `prog` (a new program if None).
-        Recordings of disjoint cameras share no buffer range, so they may run at the same time."""
+    def record(self, prog: Program | None = None, images: int | None = None) -> Program:
+        """Append this stage's dispatches to `prog` (a new program if None)."""
         if images is not None:
-            if images < 1 or first < 0 or first + images > self.max_images:
-                raise ValueError(f"cameras must lie within the {self.max_images} the buffers were sized for")
+            if not 1 <= images <= self.max_images:
+                raise ValueError(f"between 1 and {self.max_images} cameras")
             self.images = images
         ctx, w = self.ctx, self.w
         rows, wd, heads, pad = self.images * self.patches, w.width, w.heads, self.PAD
         prog = ctx.program() if prog is None else prog
-
-        def at(buf: Buffer, row_bytes: int, extra: int = 0) -> tuple[Buffer, int]:
-            return buf, first * self.patches * row_bytes + extra
-
-        x, h, att = (at(b, wd * BF16) for b in (self.x, self.h, self.att))
-        act, att_pad = at(self.act, w.mlp_dim * BF16), at(self.att_pad, heads * pad * BF16)
-        block = rows * heads * pad * BF16
-        qkv_pad = [at(self.qkv_pad, 3 * heads * pad * BF16, j * block) for j in range(3)]
-        scratch = at(self.scratch, 2 * wd * 4)
         prog.role = "vision.patch_embed"
-        ops.patch_embed(ctx, prog, (self.pixels, first * w.image_size * w.image_size * 3 * 4), self.patch_w, self.patch_b,
-                        self.pos, x, images=self.images, size=w.image_size, patch=w.patch, width=wd)
+        ops.patch_embed(ctx, prog, self.pixels, self.patch_w, self.patch_b, self.pos, self.x, images=self.images,
+                        size=w.image_size, patch=w.patch, width=wd)
+        block = rows * heads * pad * BF16
         per_image = self.patches * heads * pad
         strides = (per_image, pad, heads * pad)
         for i in range(w.depth):
             ln1_w, ln1_b, ln2_w, ln2_b = self.ln[i]
             prog.role = "vision.norm"
-            ops.layer_norm(ctx, prog, x, ln1_w, ln1_b, h, rows, wd, w.eps)
+            ops.layer_norm(ctx, prog, self.x, ln1_w, ln1_b, self.h, rows, wd, w.eps)
             prog.role = "vision.qkv"
-            ops.matmul(ctx, prog, h, self.qkv[i][0], qkv_pad[0], rows, 3 * wd, wd, transpose_b=True,
+            ops.matmul(ctx, prog, self.h, self.qkv[i][0], self.qkv_pad, rows, 3 * wd, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_HEADS, bias=self.qkv[i][1], heads=(self.head_dim, pad))
             prog.role = "vision.attention"
-            fused = ctx.options.fused_unpad
-            ops.attention(ctx, prog, *qkv_pad, att if fused else att_pad, heads=heads, kv_heads=heads,
-                          q_len=self.patches, k_len=self.patches, head_dim=pad, scale=self.head_dim ** -0.5,
-                          q_strides=strides, k_strides=strides, v_strides=strides,
-                          o_strides=(self.patches * wd, self.head_dim, wd) if fused else strides, batch=self.images,
-                          output_dims=self.head_dim if fused else 0)
-            if not fused:
-                prog.role = "vision.unpad"
-                ops.unpad_heads(ctx, prog, att_pad, att, rows, heads, self.head_dim, pad)
+            ops.attention(ctx, prog, (self.qkv_pad, 0), (self.qkv_pad, block), (self.qkv_pad, 2 * block), self.att,
+                          heads=heads, kv_heads=heads, q_len=self.patches, k_len=self.patches, head_dim=pad,
+                          scale=self.head_dim ** -0.5, q_strides=strides, k_strides=strides, v_strides=strides,
+                          o_strides=(self.patches * wd, self.head_dim, wd), batch=self.images,
+                          output_dims=self.head_dim)
             prog.role = "vision.o"
-            ops.matmul(ctx, prog, att, self.o[i][0], x, rows, wd, wd, transpose_b=True,
-                       epilogue=ops.EPI_BIAS_RESIDUAL, c=x, bias=self.o[i][1])
+            ops.matmul(ctx, prog, self.att, self.o[i][0], self.x, rows, wd, wd, transpose_b=True,
+                       epilogue=ops.EPI_BIAS_RESIDUAL, c=self.x, bias=self.o[i][1])
             prog.role = "vision.norm"
-            ops.layer_norm(ctx, prog, x, ln2_w, ln2_b, h, rows, wd, w.eps)
+            ops.layer_norm(ctx, prog, self.x, ln2_w, ln2_b, self.h, rows, wd, w.eps)
             prog.role = "vision.fc1"
-            ops.matmul(ctx, prog, h, self.fc1[i][0], act, rows, w.mlp_dim, wd, transpose_b=True,
+            ops.matmul(ctx, prog, self.h, self.fc1[i][0], self.act, rows, w.mlp_dim, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_GELU, bias=self.fc1[i][1])
             prog.role = "vision.fc2"
-            ops.matmul(ctx, prog, act, self.fc2[i][0], x, rows, wd, w.mlp_dim, transpose_b=True,
-                       scratch=scratch, epilogue=ops.EPI_BIAS_RESIDUAL, c=x, bias=self.fc2[i][1])
+            ops.matmul(ctx, prog, self.act, self.fc2[i][0], self.x, rows, wd, w.mlp_dim, transpose_b=True,
+                       scratch=self.scratch, epilogue=ops.EPI_BIAS_RESIDUAL, c=self.x, bias=self.fc2[i][1])
         prog.role = "vision.norm"
-        ops.layer_norm(ctx, prog, x, *self.post, h, rows, wd, w.eps)
+        ops.layer_norm(ctx, prog, self.x, *self.post, self.h, rows, wd, w.eps)
         prog.role = "vision.projector"
-        ops.matmul(ctx, prog, h, self.proj[0], at(self.out, w.out_width * BF16), rows, w.out_width, wd, transpose_b=True,
+        ops.matmul(ctx, prog, self.h, self.proj[0], self.out, rows, w.out_width, wd, transpose_b=True,
                    epilogue=ops.EPI_BIAS, bias=self.proj[1])
         return prog
 

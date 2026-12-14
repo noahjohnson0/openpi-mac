@@ -6,15 +6,12 @@ different build directory to use another build.
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import dataclasses
 import os
 from pathlib import Path
 
 import numpy as np
-
-from openpi_mac.metal_engine.options import EngineOptions
 
 ROOT = Path(__file__).resolve().parents[3]
 BUILD = Path(os.environ.get("OPENPI_MAC_METAL_ENGINE", ROOT / "native" / "metal_engine" / "build"))
@@ -51,7 +48,6 @@ def _load(path: Path):
         "pe_device_name": (ctypes.c_char_p, [p]),
         "pe_device_allocated": (u64, [p]),
         "pe_default_device_allocated": (u64, []),
-        "pe_device_supports_family": (i32, [p, i64]),
         "pe_alloc": (i64, [p, u64]),
         "pe_contents": (p, [p, i64]),
         "pe_size": (u64, [p, i64]),
@@ -64,12 +60,8 @@ def _load(path: Path):
         "pe_dispatch": (i32, [p, i64, i64, ctypes.POINTER(_Binding), i32, ctypes.POINTER(_Bytes), i32, u32,
                               ctypes.POINTER(u32), ctypes.POINTER(u32)]),
         "pe_split": (None, [p, i64, i32]),
-        "pe_set_queue": (None, [p, i64, i32]),
-        "pe_signal": (i64, [p, i64]),
-        "pe_wait": (None, [p, i64, i64]),
         "pe_program_set_concurrent": (None, [p, i64, i32]),
         "pe_barrier": (None, [p, i64]),
-        "pe_set_poll": (None, [p, i32]),
         "pe_run": (ctypes.c_int, [p, i64, i32, i32, i32, ctypes.POINTER(_Stats), err, ctypes.c_size_t]),
     }
     for name, (res, args) in sig.items():
@@ -109,8 +101,7 @@ class Buffer:
 
 
 class Context:
-    def __init__(self, build: Path | None = None, options: EngineOptions = EngineOptions()):
-        self.options = options
+    def __init__(self, build: Path | None = None):
         build = Path(build or BUILD)
         self.lib = _load(build / "libpi05engine.dylib")
         err = ctypes.create_string_buffer(1024)
@@ -119,7 +110,6 @@ class Context:
         if not self.ptr:
             raise RuntimeError(f"Metal engine: {err.value.decode()}")
         self.device = self.lib.pe_device_name(self.ptr).decode()
-        self.lib.pe_set_poll(self.ptr, options.poll)
         self._buffers: list[Buffer] = []
         self.pipeline_names: dict[int, str] = {}
         # Buffer bytes by origin: uploaded data (weights and derived tables) and working buffers
@@ -127,13 +117,6 @@ class Context:
         self.uploaded_bytes = 0
         self.working_bytes = 0
         self._gelu_table: Buffer | None = None
-        self._sink: Buffer | None = None
-
-    # MTLGPUFamily raw values.
-    APPLE9, APPLE10, METAL4 = 1009, 1010, 5002
-
-    def supports_family(self, family: int) -> bool:
-        return bool(self.lib.pe_device_supports_family(self.ptr, family))
 
     def device_allocated(self) -> int:
         """MTLDevice.currentAllocatedSize: every Metal allocation of this process, in bytes."""
@@ -173,12 +156,6 @@ class Context:
         self.pipeline_names[handle] = function
         return handle
 
-    def sink(self) -> Buffer:
-        """A few bytes that kernels without a result bind as their output."""
-        if self._sink is None:
-            self._sink = self.alloc(16)
-        return self._sink
-
     def gelu_table(self) -> Buffer:
         """gelu_approx of every bf16 bit pattern, computed once by the kernels' own gelu_approx_bf16."""
         if self._gelu_table is None:
@@ -189,11 +166,8 @@ class Context:
             prog.run()
         return self._gelu_table
 
-    def program(self, concurrent: bool = False, ordered: bool = False) -> Program:
-        """`concurrent` dispatches overlap unless a barrier separates them. `ordered` adds a barrier before every
-        dispatch of a concurrent program except those recorded inside `Program.overlap()`."""
+    def program(self, concurrent: bool = False) -> Program:
         prog = Program(self, self.lib.pe_program(self.ptr))
-        prog.ordered = concurrent and ordered
         if concurrent:
             self.lib.pe_program_set_concurrent(self.ptr, prog.handle, 1)
         return prog
@@ -206,20 +180,6 @@ class Program:
         self.labels: list[str] = []  # pipeline function per dispatch, for profiling
         self.role = ""  # set by recorders before each operation; kept per dispatch in `roles`
         self.roles: list[str] = []
-        self.ordered = False
-        self._overlapping = False
-
-    @contextlib.contextmanager
-    def overlap(self):
-        """Let the dispatches recorded inside run at the same time (after everything recorded before)."""
-        if self._overlapping:
-            raise RuntimeError("overlap() does not nest")
-        self.barrier()
-        self._overlapping = True
-        try:
-            yield
-        finally:
-            self._overlapping = False
 
     def __len__(self) -> int:
         return self.ctx.lib.pe_program_size(self.ctx.ptr, self.handle)
@@ -232,8 +192,6 @@ class Program:
 
     def dispatch(self, pipeline: int, buffers: dict[int, Buffer | tuple[Buffer, int]], grid, threadgroup,
                  constants: dict[int, bytes | np.ndarray] | None = None, threadgroup_memory: int = 0) -> int:
-        if self.ordered and not self._overlapping:
-            self.barrier()
         bindings = []
         for index, value in buffers.items():
             buf, offset = value if isinstance(value, tuple) else (value, 0)
@@ -260,30 +218,8 @@ class Program:
         """Order the next dispatch after every earlier one (concurrent programs)."""
         self.ctx.lib.pe_barrier(self.ctx.ptr, self.handle)
 
-    @contextlib.contextmanager
-    def second_queue(self, wait_for: int):
-        """Record the dispatches inside on the second command queue, starting after signal `wait_for`; they may
-        overlap later dispatches of the first queue until that queue waits for a signal of this one."""
-        self.ctx.lib.pe_set_queue(self.ctx.ptr, self.handle, 1)
-        self.wait(wait_for)
-        try:
-            yield
-        finally:
-            self.ctx.lib.pe_set_queue(self.ctx.ptr, self.handle, 0)
-
-    def signal(self) -> int:
-        """End a command buffer after the current queue's last dispatch; returns the value it signals."""
-        value = self.ctx.lib.pe_signal(self.ctx.ptr, self.handle)
-        if value < 0:
-            raise RuntimeError("nothing recorded on this queue")
-        return value
-
-    def wait(self, value: int):
-        """Start the current queue's next dispatch in a new command buffer after `value` is signaled."""
-        self.ctx.lib.pe_wait(self.ctx.ptr, self.handle, value)
-
-    def split(self, after: int = -1):
-        """End a command buffer after dispatch number `after` (1 is the first; -1: the last recorded)."""
+    def split(self, after: int):
+        """End a command buffer after the first `after` dispatches."""
         self.ctx.lib.pe_split(self.ctx.ptr, self.handle, after)
 
     def run(self, repeat: int = 1, first: int = 0, last: int = -1) -> RunStats:

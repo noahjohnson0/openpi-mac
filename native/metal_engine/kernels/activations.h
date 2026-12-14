@@ -17,12 +17,6 @@ inline float gelu_approx_bf16(float x) {
   return rbf(rbf(rbf(0.5f * x) * u) + rbf(rbf(0.5f * t) * rbf(u - u)));
 }
 
-// gelu(bf16(g)) * bf16(u) from float accumulators.
-inline float gelu_mul_bf16(float g, float u) { return rbf(gelu_approx_bf16(rbf(g)) * rbf(u)); }
-
-// The same two functions through a table of gelu_approx_bf16 over all 65536 bf16 inputs
-// (pe_gelu_table), selected by function constant 311. The results are identical by construction.
-constant bool gelu_table_c [[function_constant(311)]];
-constant bool use_gelu_table = is_function_constant_defined(gelu_table_c) && gelu_table_c;
-
+// gelu_approx_bf16 through a table of its value for all 65536 bf16 inputs (pe_gelu_table), so the result is
+// identical by construction.
 inline float gelu_lookup(const device bf16* table, float x) { return float(table[as_type<ushort>(bf16(x))]); }

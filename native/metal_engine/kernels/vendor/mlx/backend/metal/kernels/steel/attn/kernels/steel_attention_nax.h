@@ -19,8 +19,6 @@ constant bool do_causal [[function_constant(301)]];
 constant bool has_sinks [[function_constant(302)]];
 constant bool save_lse [[function_constant(303)]];
 constant int window_size [[function_constant(304)]];
-// Engine addition: the last threadgroup of each row group also performs the split reduction.
-constant bool fused_reduce [[function_constant(305)]];
 // Engine addition: store only the first output_dims columns (heads padded with zero dims); 0 stores all.
 constant int output_dims_c [[function_constant(306)]];
 constant int output_dims = is_function_constant_defined(output_dims_c) ? output_dims_c : 0;
@@ -1067,13 +1065,11 @@ template <
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
     const device T* V [[buffer(2)]],
-    device coherent(device) float* O [[buffer(3)]],
-    device coherent(device) float* sums [[buffer(4)]],
-    device coherent(device) float* maxs [[buffer(5)]],
+    device float* O [[buffer(3)]],
+    device float* sums [[buffer(4)]],
+    device float* maxs [[buffer(5)]],
     const constant AttnParams* params [[buffer(6)]],
     const constant int& split_blocks [[buffer(7)]],
-    device atomic_int* counters [[buffer(8), function_constant(fused_reduce)]],
-    device T* reduced [[buffer(9), function_constant(fused_reduce)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1338,45 +1334,6 @@ template <
     }
   }
 
-  device coherent(device) float* Ob = O + (row0 + tm) * blocks * BD + split * BD + d_group * BDh;
-  Otile.store_rows(Ob, blocks * BD, n_rows - tm);
-
-  if (fused_reduce) {
-    // Count finished splits of this row group; the last one reduces its rows exactly as
-    // pe_split_reduce does (one simdgroup per row) into reduced[row] (rows of BD values).
-    threadgroup bool is_last;
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    threadgroup_barrier(mem_flags::mem_device);
-    device atomic_int* counter = counters + (int64_t(batch) * tpg.y + kv_head) * row_groups + tid.x % row_groups;
-    if (simd_group_id == 0 && simd_lane_id == 0) {
-      is_last = atomic_fetch_add_explicit(counter, 1, memory_order_relaxed) == blocks - 1;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!is_last) return;
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    constexpr int RN = 32;
-    constexpr int per_thread = BD / RN;
-    for (int row = tm + simd_group_id; row < min(tm + int(kU), n_rows); row += WN) {
-      const int64_t r = row0 + row;
-      const device coherent(device) float* part = O + r * blocks * BD + simd_lane_id * per_thread;
-      const device coherent(device) float* rs = sums + r * blocks;
-      const device coherent(device) float* rm = maxs + r * blocks;
-      float max_s = -FLT_MAX;
-      for (int b = simd_lane_id; b < blocks; b += RN) max_s = max(max_s, rm[b]);
-      max_s = simd_max(max_s);
-      float sum_s = 0;
-      for (int b = simd_lane_id; b < blocks; b += RN) sum_s += fast::exp(rm[b] - max_s) * rs[b];
-      sum_s = simd_sum(sum_s);
-      float o[per_thread] = {0};
-      for (int b = 0; b < blocks; b++) {
-        float f = fast::exp(rm[b] - max_s);
-        for (int i = 0; i < per_thread; i++) o[i] += f * part[i];
-        part += BD;
-      }
-      float sc = sum_s == 0 ? 0 : 1 / sum_s;
-      device T* out = reduced + r * BD + simd_lane_id * per_thread;
-      for (int i = 0; i < per_thread; i++) out[i] = T(o[i] * sc);
-    }
-    if (simd_group_id == 0 && simd_lane_id == 0) atomic_store_explicit(counter, 0, memory_order_relaxed);
-  }
+  O += (row0 + tm) * blocks * BD + split * BD + d_group * BDh;
+  Otile.store_rows(O, blocks * BD, n_rows - tm);
 }

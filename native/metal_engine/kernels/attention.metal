@@ -1,5 +1,5 @@
-// Attention: MLX's NAX attention kernels (vendored, MIT) instantiated for the engine's shapes, and a split
-// reduction (same arithmetic as MLX's sdpa_split_reduce) that writes rows in the engine's layout.
+// Attention: MLX's NAX attention kernels (vendored, MIT) instantiated for the engine's shapes, and the softmax
+// phase of the action expert's few-query attention.
 #include "common.h"
 
 // The numeric limits MLX's attention kernels use (from MLX utils.h).
@@ -31,49 +31,10 @@ PE_DSPLIT(32, 64, 2, 2)
 PE_DSPLIT(64, 64, 4, 2)
 PE_DSPLIT(32, 32, 2, 4)
 PE_DSPLIT(64, 32, 4, 4)
-// Few-query attention split over key blocks (action expert: horizon x heads query rows, one KV head).
-template [[host_name("pe_attention_split_nax_32_256_2")]] [[kernel]] decltype(attention_split_nax<bf16, 32, 256, 2, float>)
-    attention_split_nax<bf16, 32, 256, 2, float>;
-
-// out[row] = sum_b exp(max_b - max) * partial_b / sum_b exp(max_b - max) * sum_b, for row = head * qL + q.
-// The output goes to out + q * out_row_stride + head * D (tokens-major, heads contiguous).
-template <int D>
-[[kernel]] void pe_split_reduce(const device float* partials [[buffer(0)]], const device float* sums [[buffer(1)]],
-                                const device float* maxs [[buffer(2)]], device bf16* out [[buffer(3)]],
-                                constant int& blocks [[buffer(4)]], constant int& out_row_stride [[buffer(5)]],
-                                uint3 tid [[threadgroup_position_in_grid]], uint3 tpg [[threadgroups_per_grid]],
-                                uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BN = 32;
-  constexpr int elem_per_thread = D / BN;
-  const int q_seq_idx = tid.x, head_idx = tid.y;
-  const int64_t row = int64_t(head_idx) * tpg.x + q_seq_idx;
-  partials += row * blocks * D + simd_lid * elem_per_thread;
-  sums += row * blocks;
-  maxs += row * blocks;
-  out += int64_t(q_seq_idx) * out_row_stride + head_idx * D + simd_lid * elem_per_thread;
-
-  float max_score = -FLT_MAX;
-  for (int b = simd_lid; b < blocks; b += BN) max_score = max(max_score, maxs[b]);
-  max_score = simd_max(max_score);
-  float sum_exp_score = 0;
-  for (int b = simd_lid; b < blocks; b += BN) sum_exp_score += fast::exp(maxs[b] - max_score) * sums[b];
-  sum_exp_score = simd_sum(sum_exp_score);
-  float o[elem_per_thread] = {0};
-  for (int b = 0; b < blocks; b++) {
-    float factor = fast::exp(maxs[b] - max_score);
-    for (int i = 0; i < elem_per_thread; i++) o[i] += factor * partials[i];
-    partials += D;
-  }
-  float scale = sum_exp_score == 0 ? 0 : 1 / sum_exp_score;
-  for (int i = 0; i < elem_per_thread; i++) out[i] = bf16(o[i] * scale);
-}
-
-template [[host_name("pe_split_reduce_256")]] [[kernel]] decltype(pe_split_reduce<256>) pe_split_reduce<256>;
-
-// Second phase of the two-phase few-query attention. The first phase (gemm_thin with EPI_FLOAT) writes the
+// Second phase of the few-query attention (action expert: horizon x heads query rows, one KV head). The first phase (gemm_thin with EPI_FLOAT) writes the
 // float32 scores S = Q K^T [rows, ldS]; here each threadgroup computes 16 rows by 16 * TD output dims of
-// softmax(scale * S) V. Its KS simdgroups take interleaved 32-key blocks with the running maximum of the
-// vendored split kernel, and the first one merges them in threadgroup memory, so no partial result is stored.
+// softmax(scale * S) V. Its KS simdgroups take interleaved 32-key blocks with the running maximum of MLX's split
+// attention kernel (attention_split_nax), and the first one merges them in threadgroup memory.
 struct AttnValuesParams {
   int rows, keys, dims, ld_scores;
   float scale;
@@ -144,10 +105,10 @@ template <int TD, int KS>
       }
     }
   }
-  if (KS > 1) {
+  {
     constexpr short kElems = otile_t::kElemsPerTile;
-    threadgroup float part_o[(KS > 1 ? KS - 1 : 1) * kElems * 32];
-    threadgroup float part_s[(KS > 1 ? KS - 1 : 1) * 2 * kRowsPT * 32];
+    threadgroup float part_o[(KS - 1) * kElems * 32];
+    threadgroup float part_s[(KS - 1) * 2 * kRowsPT * 32];
     if (group > 0) {
       threadgroup float* po = part_o + (group - 1) * kElems * 32 + lane;
       threadgroup float* ps = part_s + (group - 1) * 2 * kRowsPT * 32 + lane;
@@ -191,13 +152,4 @@ template <int TD, int KS>
   }
 }
 
-#define PE_VALUES(TD, KS)                                                                                  \
-  template [[host_name("pe_attention_values_" #TD "_" #KS)]] [[kernel]] void pe_attention_values<TD, KS>(  \
-      const device float*, const device bf16*, device bf16*, constant AttnValuesParams&, uint, uint, uint3);
-PE_VALUES(2, 1)
-PE_VALUES(2, 3)
-PE_VALUES(2, 4)
-PE_VALUES(2, 6)
-PE_VALUES(2, 9)
-PE_VALUES(4, 4)
-PE_VALUES(4, 6)
+template [[host_name("pe_attention_values_2_9")]] [[kernel]] decltype(pe_attention_values<2, 9>) pe_attention_values<2, 9>;

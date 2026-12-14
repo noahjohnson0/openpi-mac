@@ -9,7 +9,6 @@ kernel. The adaRMS modulations depend only on the fixed time grid and are inputs
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 
 import numpy as np
@@ -75,8 +74,7 @@ class ExpertDenoiser:
         self.thin = ops.ThinTile(1, 2, 4) if self.rows == 16 else ops.ThinTile()
         r = self.rows
         self.x_t = ctx.alloc(h * self.action_dim * 4)
-        self.x = ctx.alloc(r * wd * BF16)  # rows past the horizon stay zero
-        self.squares = ctx.alloc(r * 32 * 4)
+        self.x = ctx.alloc(h * wd * BF16)
         self.h = ctx.alloc(r * wd * BF16)
         self.h_f32 = ctx.alloc(h * wd * 4)
         self.partials = ctx.alloc(4 * h * self.action_dim * 4)
@@ -84,9 +82,7 @@ class ExpertDenoiser:
         self.att = ctx.alloc(r * heads * hd * BF16)
         self.y = ctx.alloc(r * wd * BF16)
         self.act = ctx.alloc(r * w.mlp_dim * BF16)
-        blocks = 64  # upper bound of the split-KV block count for up to 128 query rows
-        self.scratch = ctx.alloc(h * heads * blocks * (hd + 2) * 4)
-        self.counters = ctx.array(np.zeros(-(-h * heads // 16), np.int32)) if ctx.options.fused_reduce else None
+        self.scores = ctx.alloc(-(-h * heads // 16) * 16 * -(-keys // 32) * 32 * 4)
         self.program = self.record() if own_program else None
 
     # ------------------------------------------------------------------ layout helpers
@@ -100,10 +96,6 @@ class ExpertDenoiser:
         per_step = (2 * self.w.depth + 1) * 3 * self.w.width * 4
         return self.mods, step * per_step + index * 3 * self.w.width * 4
 
-    def _gate(self, step: int, index: int) -> tuple[Buffer, int]:
-        buf, offset = self._mod(step, index)
-        return buf, offset + 2 * self.w.width * 4
-
     def set_prefix(self, kv: list[tuple[np.ndarray, np.ndarray]]) -> None:
         """Copy prefix keys (post-RoPE) and values, [prefix_len, head_dim] bf16 bits per layer."""
         hd = self.w.head_dim
@@ -111,114 +103,68 @@ class ExpertDenoiser:
             self.kv.write(np.ascontiguousarray(k).reshape(self.prefix_len, hd), self._k(i)[1])
             self.kv.write(np.ascontiguousarray(v).reshape(self.prefix_len, hd), self._v(i)[1])
 
-    def _prefetch(self, prog: Program, layer: int) -> None:
-        """Read the weights the kernels after this layer's attention need into the system-level cache."""
-        budget = int(self.ctx.options.prefetch_mb * 1e6)
-        prog.role = "denoise.prefetch"
-        for weight in (self.o[layer], self.gate_up[layer], self.down[layer]):
-            if budget > 0:
-                ops.prefetch(self.ctx, prog, weight, min(budget, weight.nbytes))
-                budget -= weight.nbytes
-        prog.role = "denoise.attention"
-
     # ------------------------------------------------------------------ program
-    def set_prefix_len(self, prefix_len: int) -> None:
-        """Lay out the cache for this prefix length; applies to programs recorded afterwards."""
-        if prefix_len + self.horizon > self.kv.nbytes // (2 * self.w.depth * self.w.head_dim * BF16):
-            raise ValueError("prefix longer than the cache was sized for")
-        self.prefix_len, self.cache_rows = prefix_len, prefix_len + self.horizon
-
     def record(self, prog: Program | None = None, prefix_len: int | None = None,
-               skip: frozenset[str] = frozenset(), start: tuple[int, int] | None = None) -> Program:
-        """Append this stage's dispatches to `prog` (a new program if None), from part `start` (step, layer; see
-        record_part) if the caller recorded the earlier ones.
+               skip: frozenset[str] = frozenset()) -> Program:
+        """Append this stage's dispatches to `prog` (a new program if None).
 
         `skip` leaves out kernel classes (qkv, attention, o, norm, gate_up, down, head) to time the rest;
         such a program computes nothing meaningful."""
         if prefix_len is not None:
-            self.set_prefix_len(prefix_len)
-        w = self.w
-        prog = self.ctx.program() if prog is None else prog
-        for s in range(self.steps):
-            for i in range(-1, w.depth + 1):
-                if (s, i) >= (start or (0, -1)):
-                    self.record_part(prog, s, i, skip)
-        return prog
-
-    def record_part(self, prog: Program, s: int, i: int, skip: frozenset[str] = frozenset()) -> None:
-        """Flow step `s`: its input projection (i = -1), layer i, or its output projection (i = depth)."""
+            if prefix_len + self.horizon > self.kv.nbytes // (2 * self.w.depth * self.w.head_dim * BF16):
+                raise ValueError("prefix longer than the cache was sized for")
+            self.prefix_len, self.cache_rows = prefix_len, prefix_len + self.horizon
         ctx, w = self.ctx, self.w
+        prog = ctx.program() if prog is None else prog
         h, wd, hd, heads = self.horizon, w.width, w.head_dim, w.heads
         r, thin = self.rows, self.thin
-
+        dt = -1.0 / self.steps
         def want(kind):
             return kind not in skip
 
-        if i < 0:
+        for s in range(self.steps):
             if want("head"):
                 prog.role = "denoise.action_in"
                 ops.linear_f32_bias(ctx, prog, self.x_t, *self.action_in, self.x, h, wd, self.action_dim)
             if want("norm"):
                 prog.role = "denoise.norm"
                 ops.rms_affine(ctx, prog, self.x, self._mod(s, 0), self.h, h, wd, eps=w.eps, adaptive=True)
-        elif i < w.depth:
-            last = i + 1 == w.depth
-            fused = ctx.options.fused_norm and r == 16
-            # Norms folded into the projections; the first norm of a step and the one before the action
-            # head stay separate (the state comes from, or goes to, a float32 projection).
-            norm_in = {"affine": self._mod(s, 2 * i), "squares": self.squares, "eps": w.eps} if fused and i else {}
-            if want("qkv"):
-                prog.role = "denoise.qkv"
-                ops.gemm_thin(ctx, prog, self.x if norm_in else self.h, self.qkv[i], self.q, r, (heads + 2) * hd, wd,
-                              epilogue=ops.EPI_QKV_ROPE, k_cache=self._k(i), v_cache=self._v(i),
-                              q_cols=heads * hd, kv_cols=hd, head_dim=hd, position=self.prefix_len,
-                              rope_base=w.rope_base, tile=thin, cache_rows=h, **norm_in)
-            if want("attention"):
-                prog.role = "denoise.attention"
-                if ctx.options.score_attention:
-                    ops.attention_scores(ctx, prog, self.q, self._k(i), self._v(i), self.att, self.scratch,
-                                         rows=h * heads, k_len=self.cache_rows, head_dim=hd, scale=hd ** -0.5,
-                                         key_groups=ctx.options.score_attention)
-                else:
-                    with prog.overlap() if ctx.options.prefetch_mb else contextlib.nullcontext():
-                        ops.attention_split(ctx, prog, self.q, self._k(i), self._v(i), self.att, self.scratch,
-                                            rows=h * heads, k_len=self.cache_rows, head_dim=hd, scale=hd ** -0.5,
-                                            counters=self.counters, during_split=lambda i=i: self._prefetch(prog, i))
-            if want("o"):
-                prog.role = "denoise.o"
-                if fused:
-                    ops.gemm_thin(ctx, prog, self.att, self.o[i], self.x, r, wd, heads * hd, tile=thin,
-                                  epilogue=ops.EPI_GATED, gate=self._gate(s, 2 * i), squares=self.squares, cache_rows=h)
-                else:
+            for i in range(w.depth):
+                if want("qkv"):
+                    prog.role = "denoise.qkv"
+                    ops.gemm_thin(ctx, prog, self.h, self.qkv[i], self.q, r, (heads + 2) * hd, wd,
+                                  epilogue=ops.EPI_QKV_ROPE, k_cache=self._k(i), v_cache=self._v(i),
+                                  q_cols=heads * hd, kv_cols=hd, head_dim=hd, position=self.prefix_len,
+                                  rope_base=w.rope_base, tile=thin, cache_rows=h)
+                if want("attention"):
+                    prog.role = "denoise.attention"
+                    ops.attention_scores(ctx, prog, self.q, self._k(i), self._v(i), self.att, self.scores,
+                                         rows=h * heads, k_len=self.cache_rows, head_dim=hd, scale=hd ** -0.5)
+                if want("o"):
+                    prog.role = "denoise.o"
                     ops.gemm_thin(ctx, prog, self.att, self.o[i], self.y, r, wd, heads * hd, tile=thin)
-            if want("norm") and not fused:
-                prog.role = "denoise.norm"
-                ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * i + 1), self.h, h, wd, eps=w.eps,
-                               adaptive=True, branch=self.y, previous=self._mod(s, 2 * i), state=self.x)
-            if want("gate_up"):
-                prog.role = "denoise.gate_up"
-                norm_mid = {"affine": self._mod(s, 2 * i + 1), "squares": self.squares, "eps": w.eps,
-                            "cache_rows": h} if fused else {}
-                ops.gemm_thin(ctx, prog, self.x if fused else self.h, self.gate_up[i], self.act, r, 2 * w.mlp_dim, wd,
-                              epilogue=ops.EPI_GELU_MUL, tile=thin, **norm_mid)
-            if want("down"):
-                prog.role = "denoise.down"
-                if fused and not last:
-                    ops.gemm_thin(ctx, prog, self.act, self.down[i], self.x, r, wd, w.mlp_dim, tile=thin,
-                                  epilogue=ops.EPI_GATED, gate=self._gate(s, 2 * i + 1), squares=self.squares,
-                                  cache_rows=h)
-                else:
+                if want("norm"):
+                    prog.role = "denoise.norm"
+                    ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * i + 1), self.h, h, wd, eps=w.eps,
+                                   adaptive=True, branch=self.y, previous=self._mod(s, 2 * i), state=self.x)
+                if want("gate_up"):
+                    prog.role = "denoise.gate_up"
+                    ops.gemm_thin(ctx, prog, self.h, self.gate_up[i], self.act, r, 2 * w.mlp_dim, wd,
+                                  epilogue=ops.EPI_GELU_MUL, tile=thin)
+                if want("down"):
+                    prog.role = "denoise.down"
                     ops.gemm_thin(ctx, prog, self.act, self.down[i], self.y, r, wd, w.mlp_dim, tile=thin)
-            if want("norm") and (last or not fused):
-                prog.role = "denoise.norm"
-                ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * w.depth if last else 2 * i + 2), self.h, h,
-                               wd, eps=w.eps, adaptive=True, branch=self.y, previous=self._mod(s, 2 * i + 1),
-                               state=self.x, out_f32=self.h_f32 if last else None)
-        else:
+                last = i + 1 == w.depth
+                if want("norm"):
+                    prog.role = "denoise.norm"
+                    ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * w.depth if last else 2 * i + 2), self.h, h,
+                                   wd, eps=w.eps, adaptive=True, branch=self.y, previous=self._mod(s, 2 * i + 1),
+                                   state=self.x, out_f32=self.h_f32 if last else None)
             if want("head"):
                 prog.role = "denoise.action_out"
                 ops.linear_f32_euler(ctx, prog, self.h_f32, *self.action_out, self.x_t, self.partials, h,
-                                     self.action_dim, wd, -1.0 / self.steps)
+                                     self.action_dim, wd, dt)
+        return prog
 
     def __call__(self, noise: np.ndarray):
         """noise [horizon, action_dim] float32 -> actions, with run statistics."""

@@ -61,9 +61,8 @@ class PrefixEncoder:
         self.input_norm = [up(a.astype(np.float32)) for a in w.input_norm]
         self.post_norm = [up(a.astype(np.float32)) for a in w.post_norm]
         # The last layer only provides keys and values, so it keeps separate k and v projections.
-        self.fused = w.depth - 1 if ctx.options.prefix_qkv else 0
-        self.qkv = [up(ops.pack_qkv(w.q[i].T, w.k[i].T, w.v[i].T, hd).T) for i in range(self.fused)]
-        self.q, self.k, self.v = ([None] * self.fused + [up(a) for a in x[self.fused:]] for x in (w.q, w.k, w.v))
+        self.qkv = [up(ops.pack_qkv(w.q[i].T, w.k[i].T, w.v[i].T, hd).T) for i in range(w.depth - 1)]
+        self.last_k, self.last_v = up(w.k[-1]), up(w.v[-1])
         self.o = list(map(up, w.o))
         self.gate_up = [up(ops.interleave_gate_up(g.T, u.T).T) for g, u in zip(w.gate, w.up, strict=True)]
         self.down = list(map(up, w.down))
@@ -81,10 +80,8 @@ class PrefixEncoder:
     def _v(self, layer: int) -> tuple[Buffer, int]:
         return self.kv, (2 * layer + 1) * self.cache_rows * self.w.head_dim * BF16
 
-    def record(self, prog: Program | None = None, tokens: int | None = None, cache_rows: int | None = None,
-               on_cache=None) -> Program:
-        """Append this stage's dispatches to `prog` (a new program if None). `on_cache(layer)` is called after the
-        dispatches that complete a layer's keys and values."""
+    def record(self, prog: Program | None = None, tokens: int | None = None, cache_rows: int | None = None) -> Program:
+        """Append this stage's dispatches to `prog` (a new program if None)."""
         if tokens is not None:
             if tokens > self.max_tokens:
                 raise ValueError("more prefix tokens than the buffers were sized for")
@@ -95,52 +92,34 @@ class PrefixEncoder:
         for i in range(w.depth):
             prog.role = "prefill.norm"
             ops.rms_affine(ctx, prog, self.x, self.input_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)
-            if i < self.fused:
-                prog.role = "prefill.qkv"
-                ops.gemm(ctx, prog, self.h, self.qkv[i], self.qb, t, (heads + 2) * hd, wd, transpose_b=False,
-                         epilogue=ops.EPI_PREFIX_QKV, heads=(hd, hd), ldd=heads * hd, rope_base=w.rope_base,
-                         caches=(self._k(i), self._v(i)), tile=ops.PREFIX_QKV_TILE)
-                if on_cache is not None:
-                    on_cache(i)
-                self._record_rest(prog, i)
-                continue
-            for weight, dest in ((self.k[i], self._k(i)), (self.v[i], self._v(i))):
-                prog.role = "prefill.kv"
-                ops.matmul(ctx, prog, self.h, weight, dest, t, hd, wd, transpose_b=False, scratch=self.scratch)
-            prog.role = "prefill.rope"
-            ops.rope(ctx, prog, self._k(i), t, 1, hd, base=w.rope_base)
-            if on_cache is not None:
-                on_cache(i)
-            if i + 1 == w.depth:
-                break  # The last layer only provides keys and values.
-            prog.role = "prefill.q"
-            ops.matmul(ctx, prog, self.h, self.q[i], self.qb, t, heads * hd, wd, transpose_b=False,
-                       scratch=self.scratch)
-            prog.role = "prefill.rope"
-            ops.rope(ctx, prog, self.qb, t, heads, hd, base=w.rope_base)
-            self._record_rest(prog, i)
+            if i + 1 == w.depth:  # The last layer only provides keys and values.
+                for weight, dest in ((self.last_k, self._k(i)), (self.last_v, self._v(i))):
+                    prog.role = "prefill.kv"
+                    ops.matmul(ctx, prog, self.h, weight, dest, t, hd, wd, transpose_b=False, scratch=self.scratch)
+                prog.role = "prefill.rope"
+                ops.rope(ctx, prog, self._k(i), t, 1, hd, base=w.rope_base)
+                break
+            prog.role = "prefill.qkv"
+            ops.gemm(ctx, prog, self.h, self.qkv[i], self.qb, t, (heads + 2) * hd, wd, transpose_b=False,
+                     epilogue=ops.EPI_PREFIX_QKV, heads=(hd, hd), ldd=heads * hd, rope_base=w.rope_base,
+                     caches=(self._k(i), self._v(i)), tile=ops.PREFIX_QKV_TILE)
+            prog.role = "prefill.attention"
+            ops.attention(ctx, prog, self.qb, self._k(i), self._v(i), self.att, heads=heads, kv_heads=1, q_len=t,
+                          k_len=t, head_dim=hd, scale=hd ** -0.5, q_strides=(0, hd, heads * hd),
+                          k_strides=(0, 0, hd), v_strides=(0, 0, hd), o_strides=(0, hd, heads * hd),
+                          tiling=(16, 32, 1, 2))  # 16-query blocks instead of 64
+            prog.role = "prefill.o"
+            ops.matmul(ctx, prog, self.att, self.o[i], self.x, t, wd, heads * hd, transpose_b=False,
+                       scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
+            prog.role = "prefill.norm"
+            ops.rms_affine(ctx, prog, self.x, self.post_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)
+            prog.role = "prefill.gate_up"
+            ops.matmul(ctx, prog, self.h, self.gate_up[i], self.act, t, 2 * w.mlp_dim, wd, transpose_b=False,
+                       scratch=self.scratch, epilogue=ops.EPI_GELU_MUL)
+            prog.role = "prefill.down"
+            ops.matmul(ctx, prog, self.act, self.down[i], self.x, t, wd, w.mlp_dim, transpose_b=False,
+                       scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
         return prog
-
-    def _record_rest(self, prog: Program, i: int) -> None:
-        """Layer i after its q, k and v: attention, output projection and MLP."""
-        ctx, w, t = self.ctx, self.w, self.tokens
-        wd, hd, heads = w.width, w.head_dim, w.heads
-        prog.role = "prefill.attention"
-        ops.attention(ctx, prog, self.qb, self._k(i), self._v(i), self.att, heads=heads, kv_heads=1, q_len=t,
-                      k_len=t, head_dim=hd, scale=hd ** -0.5, q_strides=(0, hd, heads * hd),
-                      k_strides=(0, 0, hd), v_strides=(0, 0, hd), o_strides=(0, hd, heads * hd),
-                      tiling=(16, 32, 1, 2))  # 16-query blocks instead of 64
-        prog.role = "prefill.o"
-        ops.matmul(ctx, prog, self.att, self.o[i], self.x, t, wd, heads * hd, transpose_b=False,
-                   scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
-        prog.role = "prefill.norm"
-        ops.rms_affine(ctx, prog, self.x, self.post_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)
-        prog.role = "prefill.gate_up"
-        ops.matmul(ctx, prog, self.h, self.gate_up[i], self.act, t, 2 * w.mlp_dim, wd, transpose_b=False,
-                   scratch=self.scratch, epilogue=ops.EPI_GELU_MUL)
-        prog.role = "prefill.down"
-        ops.matmul(ctx, prog, self.act, self.down[i], self.x, t, wd, w.mlp_dim, transpose_b=False,
-                   scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
 
     def __call__(self, x: np.ndarray):
         """x: [tokens, width] bf16 bits. Returns run statistics; the cache holds the result."""
