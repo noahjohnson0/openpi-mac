@@ -144,7 +144,8 @@ class ServedPolicy:
                     or (cfg.use_quantile_norm and np.any(hi < lo))):
                 raise ValueError(f"invalid {key} normalization stats for {dims} dimensions")
         self._state_dims = cfg.state_dims if cfg.state_dims is not None else norm_stats["state"].mean.size
-        self._supports_rtc = cfg.outputs is None or cfg.previous_actions_to_model is not None
+        self._supports_rtc = (getattr(policy, "backend", "mlx") != "metal-engine"
+                              and (cfg.outputs is None or cfg.previous_actions_to_model is not None))
         self._noise_shape = (1, m.action_horizon, m.action_dim)
 
     def close(self):

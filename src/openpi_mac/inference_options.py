@@ -73,6 +73,13 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
                                    or args.expert_linear or args.vision != "mlx" or args.image_keep_ratio != 1.0
                                    or args.dtype != "bfloat16"):
         parser.error("--engine metal runs the BF16 model without quantization, adapters, ANE or token pruning")
+    if args.engine == "metal":
+        if args.hadamard_down or args.fuse or args.kn or args.ane_gemma or args.ane_cameras is not None \
+                or args.expert_attention not in (None, "split-kv"):
+            parser.error("--engine metal has one implementation: split-KV expert attention, no --hadamard-down, "
+                         "--fuse, --kn or ANE options")
+        # Run records serialize these arguments: state what the engine computes, not the MLX defaults.
+        args.expert_attention, args.siglip_gelu_fp32 = "split-kv", False
     return args
 
 

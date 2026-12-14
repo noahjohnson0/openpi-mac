@@ -2,7 +2,7 @@
 
 Needs an M5-class GPU (tensor units) and a build from native/metal_engine/build.sh. BF16 kernels that use
 MLX's loops and rounding sequence must match bit for bit; the tolerance in `assert_close` covers the
-documented exceptions (thin GEMM partial sums, 1 bf16 ulp on rare elements).
+documented exceptions (thin GEMM partial sums, prefix attention, the patch convolution).
 """
 
 from __future__ import annotations
@@ -112,20 +112,30 @@ def test_splitk_residual_matches_mlx(ctx):
 
 
 # ----------------------------------------------------------------------------------------------- thin GEMMs
+# (rows the engine runs, tile): the default, and the action expert's layout at horizon 10 (10 rows padded to 16).
+THIN = pytest.mark.parametrize("rows,tile", [(10, ops.ThinTile()), (16, ops.ThinTile(1, 2, 4))])
+
+
+def padded(x, rows):
+    return np.pad(x, ((0, rows - x.shape[0]), (0, 0)))
+
+
+@THIN
 @pytest.mark.parametrize("n,k", [(2560, 1024), (1024, 2048), (1024, 4096), (8192, 1024)])
-def test_thin_gemm_matches_mlx(ctx, n, k):
+def test_thin_gemm_matches_mlx(ctx, n, k, rows, tile):
     m = 10
     x, w = bf16_bits((m, k)), bf16_bits((n, k), k ** -0.5)
     want = as_np(mlx_bf16(x) @ mlx_bf16(w).T)
-    a, b, d = ctx.array(x), ctx.array(w), ctx.alloc(m * n * 2)
+    a, b, d = ctx.array(padded(x, rows)), ctx.array(w), ctx.alloc(rows * n * 2)
     prog = ctx.program()
-    ops.gemm_thin(ctx, prog, a, b, d, m, n, k)
+    ops.gemm_thin(ctx, prog, a, b, d, rows, n, k, tile=tile)
     run(prog)
     # Rare 1-ulp differences in the partial-sum order: see the module docstring.
     assert_close(read(d, (m, n)), want, exact=0.999, rel=2e-4)
 
 
-def test_thin_qkv_rope_cache_matches_mlx(ctx):
+@THIN
+def test_thin_qkv_rope_cache_matches_mlx(ctx, rows, tile):
     m, k, p, hd = 10, 1024, 524, 256
     x, w = bf16_bits((m, k)), bf16_bits((2560, k), k ** -0.5)
     qkv = mlx_bf16(x) @ mlx_bf16(w).T
@@ -133,26 +143,27 @@ def test_thin_qkv_rope_cache_matches_mlx(ctx):
                      scale=1.0, offset=p)
     kk = mx.fast.rope(qkv[:, 2048:2304].reshape(1, m, 1, hd).transpose(0, 2, 1, 3), hd, traditional=False,
                       base=1e4, scale=1.0, offset=p)
-    a = ctx.array(x)
+    a = ctx.array(padded(x, rows))
     b = ctx.array(ops.pack_qkv(w[:2048], w[2048:2304], w[2304:], hd))
-    d, kc, vc = ctx.alloc(m * 2048 * 2), ctx.alloc((p + m) * hd * 2), ctx.alloc((p + m) * hd * 2)
+    d, kc, vc = ctx.alloc(rows * 2048 * 2), ctx.alloc((p + m) * hd * 2), ctx.alloc((p + m) * hd * 2)
     prog = ctx.program()
-    ops.gemm_thin(ctx, prog, a, b, d, m, 2560, k, epilogue=ops.EPI_QKV_ROPE, k_cache=kc, v_cache=vc, q_cols=2048,
-                  kv_cols=256, position=p)
+    ops.gemm_thin(ctx, prog, a, b, d, rows, 2560, k, epilogue=ops.EPI_QKV_ROPE, k_cache=kc, v_cache=vc, q_cols=2048,
+                  kv_cols=256, position=p, tile=tile, cache_rows=m)
     run(prog)
     assert_close(read(d, (m, 2048)), as_np(q.transpose(0, 2, 1, 3).reshape(m, 2048)), exact=0.999, rel=2e-4)
     assert_close(read(kc, (p + m, hd))[p:], as_np(kk.reshape(m, hd)), exact=0.999, rel=2e-4)
     assert_close(read(vc, (p + m, hd))[p:], as_np(qkv[:, 2304:]), exact=0.999, rel=2e-4)
 
 
-def test_thin_gelu_mul_matches_mlx(ctx):
+@THIN
+def test_thin_gelu_mul_matches_mlx(ctx, rows, tile):
     m, k, n = 10, 1024, 4096
     x, w = bf16_bits((m, k)), bf16_bits((2 * n, k), k ** -0.5)
     gu = mlx_bf16(x) @ mlx_bf16(w).T
     want = as_np(nn.gelu_approx(gu[:, :n]) * gu[:, n:])
-    a, b, d = ctx.array(x), ctx.array(ops.interleave_gate_up(w[:n], w[n:])), ctx.alloc(m * n * 2)
+    a, b, d = ctx.array(padded(x, rows)), ctx.array(ops.interleave_gate_up(w[:n], w[n:])), ctx.alloc(rows * n * 2)
     prog = ctx.program()
-    ops.gemm_thin(ctx, prog, a, b, d, m, 2 * n, k, epilogue=ops.EPI_GELU_MUL)
+    ops.gemm_thin(ctx, prog, a, b, d, rows, 2 * n, k, epilogue=ops.EPI_GELU_MUL, tile=tile)
     run(prog)
     assert_close(read(d, (m, n)), want, exact=0.999, rel=2e-4)
 
@@ -360,6 +371,73 @@ def test_qkv_heads_epilogue_matches_mlx(ctx):
     got = read(out, (3, m, heads, pad))
     assert_close(got[..., :hd], want)
     assert not got[..., hd:].any()
+
+
+@pytest.mark.parametrize("key", list(ops.TUNED_TILES), ids=lambda key: f"{key[0]}x{key[1]}")
+def test_tuned_tiles_match_mlx(ctx, key):
+    n, k, transpose_b = key
+    m = 512 if transpose_b else 524
+    x, w = bf16_bits((m, k)), bf16_bits((n, k) if transpose_b else (k, n), k ** -0.5)
+    W = mlx_bf16(w)
+    want = as_np(mlx_bf16(x) @ (W.T if transpose_b else W))
+    d = ctx.alloc(m * n * 2)
+    prog = ctx.program(concurrent=True)
+    ops.matmul(ctx, prog, ctx.array(x), ctx.array(w), d, m, n, k, transpose_b=transpose_b,
+               scratch=ctx.alloc(8 * m * n * 4))
+    run(prog)
+    assert_close(read(d, (m, n)), want)
+
+
+def test_tuned_gate_up_gelu_matches_mlx(ctx):
+    m, k, n = 524, 2048, 16384
+    x, g, u = bf16_bits((m, k)), bf16_bits((n, k), k ** -0.5), bf16_bits((n, k), k ** -0.5)
+    X = mlx_bf16(x)
+    want = as_np(nn.gelu_approx(X @ mlx_bf16(g).T) * (X @ mlx_bf16(u).T))
+    d = ctx.alloc(m * n * 2)
+    b = ctx.array(np.ascontiguousarray(ops.interleave_gate_up(g, u).T))
+    prog = ctx.program()
+    ops.matmul(ctx, prog, ctx.array(x), b, d, m, 2 * n, k, transpose_b=False, epilogue=ops.EPI_GELU_MUL)
+    run(prog)
+    assert_close(read(d, (m, n)), want)
+
+
+def test_projector_bias_matches_mlx(ctx):
+    m, k, n = 512, 1152, 2048
+    x, w, b = bf16_bits((m, k)), bf16_bits((n, k), k ** -0.5), bf16_bits(n)
+    want = as_np(_addmm(x, w, b))
+    d = ctx.alloc(m * n * 2)
+    prog = ctx.program()
+    ops.matmul(ctx, prog, ctx.array(x), ctx.array(w), d, m, n, k, transpose_b=True, epilogue=ops.EPI_BIAS,
+               bias=ctx.array(b))
+    run(prog)
+    assert_close(read(d, (m, n)), want)
+
+
+def test_unpad_heads(ctx):
+    rows, heads, hd, pad = 512, 16, 72, 96
+    x = bf16_bits((rows, heads, pad))
+    out = ctx.alloc(rows * heads * hd * 2)
+    prog = ctx.program()
+    ops.unpad_heads(ctx, prog, ctx.array(x), out, rows, heads, hd, pad)
+    run(prog)
+    np.testing.assert_array_equal(out.view(np.uint16, (rows, heads, hd)), x[..., :hd])
+
+
+def test_patch_embed_is_close_to_mlx(ctx):
+    """A float32 convolution summed in another order than MLX's, so close but not bit for bit."""
+    images, size, patch, width = 2, 224, 14, 1152
+    patches = (size // patch) ** 2
+    pixels = (RNG.random((images, size, size, 3)) * 2 - 1).astype(np.float32)
+    w = (RNG.standard_normal((width, patch, patch, 3)) / patch).astype(np.float32)
+    bias, pos = RNG.standard_normal(width).astype(np.float32), RNG.standard_normal((patches, width)).astype(np.float32)
+    conv = mx.conv2d(mx.array(pixels), mx.array(w), stride=patch).reshape(images, patches, width)
+    want = as_np((conv + mx.array(bias) + mx.array(pos)).astype(mx.bfloat16))
+    out = ctx.alloc(images * patches * width * 2)
+    prog = ctx.program()
+    ops.patch_embed(ctx, prog, ctx.array(pixels), ctx.array(np.ascontiguousarray(w.reshape(width, -1).T)),
+                    ctx.array(bias), ctx.array(pos), out, images=images, width=width)
+    run(prog)
+    assert_close(read(out, (images, patches, width)), want, exact=0.9, rel=2e-3)
 
 
 def test_context_accounts_memory(ctx):

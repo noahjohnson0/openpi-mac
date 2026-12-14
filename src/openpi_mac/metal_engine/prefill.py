@@ -99,7 +99,7 @@ class PrefixEncoder:
             ops.attention(ctx, prog, self.qb, self._k(i), self._v(i), self.att, heads=heads, kv_heads=1, q_len=t,
                           k_len=t, head_dim=hd, scale=hd ** -0.5, q_strides=(0, hd, heads * hd),
                           k_strides=(0, 0, hd), v_strides=(0, 0, hd), o_strides=(0, hd, heads * hd),
-                          tiling=(16, 32, 1, 2))  # 16-query blocks: twice MLX's 64-query tiling here
+                          tiling=(16, 32, 1, 2))  # 16-query blocks instead of 64
             ops.matmul(ctx, prog, self.att, self.o[i], self.x, t, wd, heads * hd, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
             ops.rms_affine(ctx, prog, self.x, self.post_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)

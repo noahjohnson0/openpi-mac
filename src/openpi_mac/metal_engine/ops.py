@@ -111,10 +111,9 @@ def splitk_plan(m: int, n: int, k: int) -> tuple[GemmTile, int] | None:
     return dataclasses.replace(t, swizzle_log=0 if tiles_m <= 3 else 1), partition
 
 
-# Faster tiles for the prefix and SigLIP GEMMs (M = 512 + prompt tokens), keyed by (N, K, B transposed).
+# Output tiles for the prefix and SigLIP GEMMs (M = 512 + prompt tokens), keyed by (N, K, B transposed).
 # The output tile and swizzle only change which threadgroup computes an element, not its K order, so
-# results stay identical to MLX's choice (tests/test_metal_engine.py; per-shape timings in
-# docs/METAL_ENGINE.md).
+# results match MLX's (tests/test_metal_engine.py::test_tuned_tiles_match_mlx).
 TUNED_TILES = {
     (32768, 2048, False): GemmTile(64, 64, 256, 2, 2, 2),    # Gemma gate|up
     (2048, 2048, False): GemmTile(48, 128, 256, 3, 4, 2),    # Gemma q, o
@@ -133,20 +132,20 @@ def matmul(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: i
            c: Operand | None = None, bias: Operand | None = None, heads: tuple[int, int] | None = None,
            tuned: bool = True) -> None:
     """D = A @ B routed like MLX's matmul (thin, split-K or regular NAX GEMM), so results match it bit for bit.
-    `tuned` swaps in a faster output tile from TUNED_TILES where one is known."""
+    `tuned` swaps in the output tile listed in TUNED_TILES, if any."""
     if m <= 64 and transpose_b and epilogue in (EPI_STORE, EPI_GELU_MUL):
         gemm_thin(ctx, prog, a, b, d, m, n, k, epilogue=epilogue)
         return
-    faster = TUNED_TILES.get((n, k, transpose_b)) if tuned and m > 64 else None
+    tuned_tile = TUNED_TILES.get((n, k, transpose_b)) if tuned and m > 64 else None
     plan = splitk_plan(m, n, k)
     if plan is None:
         gemm(ctx, prog, a, b, d, m, n, k, transpose_b=transpose_b, epilogue=epilogue, c=c, bias=bias, heads=heads,
-             tile=faster)
+             tile=tuned_tile)
         return
     if scratch is None:
         raise ValueError("split-K needs a scratch buffer for the partial products")
     tile, partition = plan
-    tile = faster or tile
+    tile = tuned_tile or tile
     gemm_splitk(ctx, prog, a, b, d, scratch, m, n, k, transpose_b=transpose_b, partition=partition, tile=tile,
                 epilogue=epilogue, c=c, bias=bias)
 

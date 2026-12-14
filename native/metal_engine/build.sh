@@ -4,7 +4,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:-$here/build}"
 # Fast math stays off: fused activations reproduce the rounding of MLX's bf16 graph bit for bit only
-# without reassociation (checked over every finite bf16 input).
+# without reassociation.
 mkdir -p "$out/air"
 flags=(-std=metal4.0 -O3 -fno-fast-math ${PE_METAL_FLAGS:-} -I "$here/kernels" -I "$here/kernels/vendor")
 airs=()

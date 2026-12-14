@@ -89,6 +89,9 @@ class MetalPolicy:
         from openpi_mac.mlx_pi.config import GemmaConfig, Pi0Config, SiglipConfig
         from openpi_mac.tokenizer import PaligemmaTokenizer
 
+        if lerobot_preprocessing:
+            # LeRobot scales the language embeddings in float32; the engine only has openpi's bf16 scaling.
+            raise NotImplementedError("LeRobot preprocessing is not implemented on the Metal engine")
         path = Path(checkpoint).expanduser()
         folder = path if path.is_dir() else path.parent
         meta = json.loads((folder / "openpi_mac_config.json").read_text())
