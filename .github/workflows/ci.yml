@@ -33,6 +33,19 @@ jobs:
       - run: uv run --no-sync pytest tests/test_artifacts.py -q
       - run: uv run --locked --extra ane python -c 'import coremltools; from openpi_mac.ane import export, gemma'
 
+  claims:
+    name: Claims match committed records
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check README.md and docs against results/
+        run: python3 scripts/check_claims.py --rev HEAD
+      - name: Require a review for changed claims
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/check_claims.py --rev HEAD --base "origin/${{ github.base_ref }}"
+
   metal:
     if: github.event_name == 'workflow_dispatch' && inputs.metal
     runs-on: [self-hosted, macOS, ARM64, openpi-metal]
