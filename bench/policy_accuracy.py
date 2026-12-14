@@ -100,6 +100,7 @@ def main():
               "reference_steps": reference.steps,
               "boundary": "CPU uint8 images, text, normalized state and fixed noise to full raw CPU action chunk",
               "inference_argv": inference_arguments(args), "discrete_state_input": args.discrete_state_input,
+              "engine": getattr(args, "engine", "mlx"), "prefill_quant": args.prefill_quant,
               "samples": samples, "mean_rel_rms": float(np.mean([e["rel_rms"] for e in samples])),
               "system_before": before, "system_after": after}
     if args.prefill_calibration:
