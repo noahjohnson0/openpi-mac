@@ -264,6 +264,7 @@ def test_rtc_current_records_are_official_and_replay_the_summary(tmp_path, monke
         assert "/Users/" not in path.read_text() and "top_processes" not in path.read_text(), path.name
     assert all(r["parity"]["match"] for r in runs if r["phase"] == "parity")
     assert timing["measurement_status"] == "official"
+    assert timing["peak_mem_gb"] >= timing["active_mem_gb"] > 0 and timing["memory"]["weight_gb"] > 0
     stats = summarize_timing(timing)
     assert 0 < stats["plain"]["infer_ms"] < stats["rtc"]["infer_ms"]
 
