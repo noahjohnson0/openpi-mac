@@ -1,10 +1,11 @@
-"""Summarize rtc_eval sweep records: success, motion and paired naive-vs-RTC comparisons.
+"""Summarize rtc_eval sweep records: success, motion and paired comparisons between strategies.
 
     python bench/rtc_sweep.py results/rtc-diagnosis/sweep_confirm.jsonl --out results/rtc-diagnosis/confirm.csv
 
 Episodes are paired by suite, task and initial state. The success comparison is the exact McNemar test on the
 discordant pairs. Motion differences are per-episode means with a paired bootstrap interval. Motion is averaged over
-control steps, so episodes that run to the step limit count as they ran.
+control steps, so episodes that run to the step limit count as they ran. `steps_both_succeed` compares episode length,
+holds included, on the pairs where both strategies succeed.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import numpy as np
 from rtc_report import wilson
 
 SETTLE = 10  # control steps before the policy starts
+PAIRS = (("naive", "rtc"), ("stop", "naive"), ("stop", "rtc"))
 
 
 def settings(row):
@@ -81,7 +83,7 @@ def compare(a, b, seed=0):
     picks = rng.integers(0, len(keys), (10000, len(keys)))
     diff = np.array([right[k]["success"] - left[k]["success"] for k in keys], dtype=float)
     interval = lambda x: [float(v) for v in np.percentile(x[picks].mean(axis=1), [2.5, 97.5])]
-    out = {"a": a["run_id"], "b": b["run_id"], "pairs": len(keys), "gained": gained, "lost": lost,
+    out = {"stage": a["stage"], "git_commit": b["env"]["git_commit"], "machine": b["machine"], "a": a["run_id"], "b": b["run_id"], "pairs": len(keys), "gained": gained, "lost": lost,
            "difference": float(diff.mean()), "difference_ci95": interval(diff), "mcnemar_p": mcnemar(gained, lost)}
     for key in ("boundary_jump", "eef_accel_rms", "eef_jerk_rms", "task_steps"):
         pairs = [(motion(left[k])[key], motion(right[k])[key]) for k in keys]
@@ -89,6 +91,12 @@ def compare(a, b, seed=0):
         if not np.isnan(x).any():
             out[key] = {"a": float(np.mean([p for p, _ in pairs])), "b": float(np.mean([q for _, q in pairs])),
                         "difference_ci95": interval(x)}
+    both = np.array([(left[k]["steps"], right[k]["steps"]) for k in keys if left[k]["success"] and right[k]["success"]])
+    if len(both):
+        picks = rng.integers(0, len(both), (10000, len(both)))
+        out["steps_both_succeed"] = {"pairs": len(both), "a": float(both[:, 0].mean() - SETTLE),
+                                     "b": float(both[:, 1].mean() - SETTLE),
+                                     "difference_ci95": interval((both[:, 1] - both[:, 0]).astype(float))}
     return out
 
 
@@ -108,7 +116,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("records", type=Path, nargs="+")
     parser.add_argument("--out", type=Path, help="per-run summary CSV")
-    parser.add_argument("--pairs-out", type=Path, help="paired naive-vs-RTC comparisons as JSONL")
+    parser.add_argument("--pairs-out", type=Path, help="paired comparisons as JSONL")
     args = parser.parse_args()
     rows = [json.loads(line) for path in args.records for line in path.read_text().splitlines()]
     table = [summarize(row) for row in rows]
@@ -123,12 +131,14 @@ def main():
               f" hold {row['hold_fraction']:.2f} jump {fmt(row['boundary_jump'])} inside {fmt(row['inside_change'])}"
               f" acc {row['eef_accel_rms']:.2f} jerk {row['eef_jerk_rms']:.1f} steps {row['task_steps']:.0f}"
               f" ok-steps {row['task_steps_when_successful'] or 0:.0f} rpc {row['rpc_p50_ms']:.0f}")
-    results = [compare(a, b) for a, b in pairs(rows)]
+    results = [compare(a, b) for left, right in PAIRS for a, b in pairs(rows, left, right)]
     for r in results:
-        print(f"{r['b']:44s} vs naive: {100 * r['difference']:+.0f} pp [{100 * r['difference_ci95'][0]:+.0f},"
+        print(f"{r['b']:44s} vs {r['a'].split('-')[2]}: {100 * r['difference']:+.0f} pp [{100 * r['difference_ci95'][0]:+.0f},"
               f"{100 * r['difference_ci95'][1]:+.0f}] +{r['gained']}/-{r['lost']} p={r['mcnemar_p']:.3f}"
               + (f"  jump {r['boundary_jump']['a']:.3f}->{r['boundary_jump']['b']:.3f}" if "boundary_jump" in r else "")
-              + (f"  jerk {r['eef_jerk_rms']['a']:.1f}->{r['eef_jerk_rms']['b']:.1f}" if "eef_jerk_rms" in r else ""))
+              + (f"  jerk {r['eef_jerk_rms']['a']:.1f}->{r['eef_jerk_rms']['b']:.1f}" if "eef_jerk_rms" in r else "")
+              + (f"  ok-steps {r['steps_both_succeed']['a']:.0f}->{r['steps_both_succeed']['b']:.0f}"
+                 if "steps_both_succeed" in r else ""))
     if args.pairs_out:
         args.pairs_out.write_text("".join(json.dumps(r) + "\n" for r in results))
 

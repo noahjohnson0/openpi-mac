@@ -17,7 +17,8 @@ realtime_runs_superseded.jsonl with `superseded_by` naming the attempt that repl
         --machine m5-max --out results/rtc-diagnosis
 
 packs `bench/rtc_eval.py sweep` output instead: each directory is a stage holding one output directory per
-rtc_eval call. It writes sweep_<stage>.jsonl with one row per run, and no run is left out.
+rtc_eval call. It writes sweep_<stage>.jsonl with one row per run, and no run is left out. A stage of
+`bench/rtc_eval.py guidance` output is written to <stage>.jsonl, one row per call.
 """
 
 from __future__ import annotations
@@ -111,6 +112,16 @@ def pack_sweep(stage, machine):
     return rows
 
 
+def pack_guidance(stage, machine):
+    """One row per rtc_eval guidance call under a stage directory."""
+    rows = []
+    for path in sorted(stage.glob("*/guidance.json")):
+        record = json.loads(path.read_text())
+        rows.append({"env": record.pop("environment"), "machine": machine, "phase": "guidance", "stage": stage.name,
+                     "attempt": path.parent.name, **record})
+    return rows
+
+
 def write(path, rows):
     with path.open("w") as out:
         out.writelines(harness.redact(json.dumps(row, separators=(",", ":"))) + "\n" for row in rows)
@@ -127,6 +138,10 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     if args.sweeps:
         for stage in args.sweeps:
+            if guidance := pack_guidance(stage, args.machine):
+                write(args.out / f"{stage.name}.jsonl", guidance)
+                print(f"packed {len(guidance)} timing record(s) of {stage.name}")
+                continue
             rows = pack_sweep(stage, args.machine)
             write(args.out / f"sweep_{stage.name}.jsonl", rows)
             print(f"packed {len(rows)} runs, {sum(len(r['episodes']) for r in rows)} episodes of {stage.name}")

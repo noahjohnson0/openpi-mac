@@ -44,6 +44,7 @@ def test_sweep_pairs_episodes_and_counts_discordant_outcomes(tmp_path):
     np.testing.assert_allclose(out["difference"], 0.5)
     np.testing.assert_allclose(out["mcnemar_p"], 2 * (1 + 7) / 2**7)
     assert out["boundary_jump"]["a"] == 1.0 and out["boundary_jump"]["difference_ci95"] == [-0.75, -0.75]
+    assert out["steps_both_succeed"]["pairs"] == 3 and out["steps_both_succeed"]["a"] == 100
     summary = rtc_sweep.summarize(rows[0])
     assert summary["successes"] == 4 and summary["hold_fraction"] == 0.1 and summary["task_steps"] == 100
     with pytest.raises(ValueError, match="different episodes"):
@@ -60,6 +61,14 @@ def test_sweep_refuses_unfinished_and_duplicate_runs(tmp_path):
     (duplicate / "run.json").write_text("{}")
     with pytest.raises(ValueError, match="run id twice"):
         rtc_pack.pack_sweep(root, "m5-max")
+
+
+def test_guidance_calls_pack_one_row_each(tmp_path):
+    call = tmp_path / "guidance" / "h10"
+    call.mkdir(parents=True)
+    (call / "guidance.json").write_text(json.dumps({"environment": {"git_commit": "0" * 40}, "calls": {"rtc": []}}))
+    (row,) = rtc_pack.pack_guidance(tmp_path / "guidance", "m5-max")
+    assert (row["attempt"], row["env"]["git_commit"], row["calls"]) == ("h10", "0" * 40, {"rtc": []})
 
 
 def test_mcnemar_is_the_exact_binomial_tail():
