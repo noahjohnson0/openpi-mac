@@ -18,8 +18,8 @@ revision, and found no correctness bug in the kernels or the host. It reported t
 | R5 | Numerics | "Attention kernels match MLX's choice except in the prefix" was false for the action expert | medium | Corrected |
 | R6 | Speed | One command buffer per chunk was stated; there are two | medium | Corrected |
 | R7 | per-change table | The MLP tile row named only the launch grouping; the option also changed the down projection's tile | medium | Both named |
-| R8 | indirect command buffers | Engine time beyond GPU time is not all the host time, because encoding overlaps the GPU | medium | Reworded without the bound |
-| R9 | memory, GELU table | The table and some buffers are created while the first chunk is recorded, not at load | low | Corrected |
+| R8 | indirect command buffers | Engine time beyond GPU time is not all the host time, because encoding overlaps the GPU | medium | Only the measured difference is given, with no conclusion drawn from it |
+| R9 | memory, GELU table | The GELU table is created while the first chunk is recorded, not at load | low | Corrected |
 | R10 | tile groups | Groups divide the prefix evenly only at two cameras | low | Stated |
 | R11 | description | Did not say that some kept changes are not resolved alone, nor that the Neural Engine and CPU ideas were timed separately | low | Added |
 | R12 | per-change table | Settings not given, and each change has one recorded setting | low | Settings added and the limit stated |
@@ -29,3 +29,15 @@ revision, and found no correctness bug in the kernels or the host. It reported t
 | R16 | `gemm.metal` | The comment on split-K order fails above 1023 prefix tokens | low | Qualified |
 | R17 | results/README.md | The first closed-loop record's `libero_commit` holds the openpi commit | low | Stated |
 | R18 | commits | Three work-in-progress commits enter the history | low | Kept, because records name later commits of the branch; merged with a merge commit |
+
+## Second pass, on the fixes
+
+The reviewer confirmed the resolutions above and the new official profiles, and reported five low-severity points.
+
+| id | where | finding | severity | resolution |
+|---|---|---|---|---|
+| S1 | `bench/ane_vision.py`, its records | Memory figures now include the MLX model loaded for the export check, but the source text did not say so | low | Stated in the script and results/README.md |
+| S2 | indirect command buffers | The conclusion drawn from the time difference was still unsupported | low | Removed |
+| S3 | time per stage | The cache explanation was given as fact without a measurement | low | Marked as probable |
+| S4 | R9 in this file | Overstated which buffers are created late | low | Corrected |
+| S5 | expert attention test | Docstring named an fp32 reference; the test uses float64 | low | Corrected |

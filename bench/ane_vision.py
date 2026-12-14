@@ -63,7 +63,8 @@ def main():
               "warmup": args.warmup, "iters": args.iters, "boundary": "host wall time of the SigLIP stage alone",
               "peak_mem_gb": round(engine.ctx.device_allocated() / 1e9, 2),
               "active_mem_gb": round(engine.ctx.device_allocated() / 1e9, 2),
-              "memory": {"source": "metal-engine device allocation; Core ML memory is only in the footprint",
+              "memory": {"source": "Metal allocations of this process, MLX model of the export check included; Core ML memory is only in "
+                                   "the footprint",
                          **(harness.process_footprint() or {})},
               **{k: harness.timing_stats(v[args.warmup:], args.warmup) for k, v in times.items()}}
     harness.record("ane_siglip_vs_engine", result, before, after, args.out)

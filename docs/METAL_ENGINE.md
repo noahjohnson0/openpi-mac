@@ -183,7 +183,7 @@ Other ideas:
   cameras and the text, so it cannot start before both cameras are encoded. The per-camera queues and the early
   first flow step in the table are the overlaps that were tried instead.
 - **Indirect command buffers.** Not built. The engine call takes 0.26 ms<!--rec:H:median(result.engine_median_ms)-median(result.gpu_median_ms)--> beyond its GPU time (difference of the
-  medians), so there is little host time left to remove. <!--src H=results/metal_engine_timing.jsonl{label=official,env.git_commit=f4a420b,result.framework=metal-engine}-->
+  medians). <!--src H=results/metal_engine_timing.jsonl{label=official,env.git_commit=f4a420b,result.framework=metal-engine}-->
 - **SigLIP on the Neural Engine, concurrent with the GPU** (`bench/ane_vision.py`). One camera in fp16 Core ML, allowed
   the CPU and the Neural Engine, has a median of 27.23 ms<!--rec:N:median(result.ane_1_camera.median_ms)--> ([records](../results/metal_engine_ane_vision.jsonl)). The
   prefix would wait for it longer than for the whole SigLIP stage in the table below. <!--src N=results/metal_engine_ane_vision.jsonl{label=official,env.git_commit=2fdfc71}-->
@@ -196,8 +196,8 @@ Other ideas:
 
 `bench/roofline.py` sets each stage's GPU time against a reference: its arithmetic at the best GEMM rate measured on the
 machine, or its weight reads at the best measured bandwidth, whichever takes longer. The bandwidth is measured on data
-larger than the caches. An expert projection repeated alone reads its weights from the system cache and can run
-below its reference; the records hold those times as well. Each cell is the median of three official profiles, each with 30
+larger than the caches. An expert projection repeated alone can run below its reference, probably because its weights
+stay in the system cache; the records hold those times as well. Each cell is the median of three official profiles, each with 30
 runs per stage ([records](../results/metal_engine_roofline.jsonl); the `floor` fields are the reference).
 
 <!--src RF=results/metal_engine_roofline.jsonl{label=official}-->

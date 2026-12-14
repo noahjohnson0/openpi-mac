@@ -4,8 +4,8 @@ Measures the GPU's attainable bf16 matmul rate and memory bandwidth, then the en
 stage (vision, prefill, denoise) and per kernel, and sets each against the stage's arithmetic (FLOPs counted
 from the model shapes) and its weight traffic (every weight read once per use; denoise reads the expert
 weights once per flow step). The `floor` fields divide those by the measured rates. Bandwidth is measured on
-data larger than the caches, so a kernel whose weights stay in the system cache, such as an expert
-projection repeated alone, can run below its memory floor. Writes one record per run.
+data larger than the caches, so a kernel that rereads a small weight, such as an expert projection
+repeated alone, can run below its memory floor, probably because the weight stays in the system cache. Writes one record per run.
 
     python bench/roofline.py --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 --out results/x.jsonl
 """
