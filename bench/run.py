@@ -220,7 +220,12 @@ def bench_metal(args) -> tuple[str, dict]:
              "seed": args.seed, "prompt_tokens": len(tokens), "prefix_tokens": image_tokens + len(tokens),
              "image_tokens": image_tokens, "action_dim": pol.model.cfg.action_dim,
              "dispatches": len(pol.engine.program(args.cams, len(tokens))),
-             "metal_library": harness.checkpoint_id(pol.engine.ctx.library_path)})
+             "metal_library": harness.checkpoint_id(pol.engine.ctx.library_path),
+             # The work done, under the names the MLX records use, so scripts/check_claims.py can hold
+             # the two to the same settings. The engine implements only these values.
+             "num_steps": args.steps, "expert_attention": "split-kv", "expert_linear": None,
+             "prefill_quant": None, "quant": None, "token_bucket": 0, "image_keep_ratio": 1.0,
+             "discrete_state_input": args.discrete_state_input})
         return f"metal_engine_pi05_bf16_s{args.steps}_c{args.cams}", res
 
 
