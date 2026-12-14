@@ -104,7 +104,7 @@ def gpu_ms(fn, reps: int = 20) -> float:
 
 
 def measure_peaks(ctx) -> dict:
-    """Best measured bf16 GEMM rate (engine NAX kernel and MLX) and memory bandwidth (MLX read and
+    """Best measured bf16 GEMM rate (the engine's kernel and MLX) and memory bandwidth (MLX read and
     copy, and the engine's few-row GEMM streaming a large weight)."""
     import mlx.core as mx
 
@@ -119,14 +119,18 @@ def measure_peaks(ctx) -> dict:
 
     out = {}
     m = n = k = 4096
-    a, b = ctx.array(random_bf16(m, k)), ctx.array(random_bf16(n, k))
+    a, b = ctx.array(random_bf16(m, k)), ops.weight(ctx, random_bf16(n, k), transpose_b=True)
     d = ctx.alloc(m * n * BF16)
     best = 0.0
-    for tile in (ops.GemmTile(64, 128, 256, 2, 4, 4), ops.GemmTile(128, 128, 512, 4, 4, 4),
-                 ops.GemmTile(128, 256, 256, 4, 4, 4), ops.GemmTile(64, 256, 256, 2, 4, 4)):
+    tiles = [None] if ctx.simd else [ops.GemmTile(64, 128, 256, 2, 4, 4), ops.GemmTile(128, 128, 512, 4, 4, 4),
+                                     ops.GemmTile(128, 256, 256, 4, 4, 4), ops.GemmTile(64, 256, 256, 2, 4, 4)]
+    for tile in tiles:
         prog = ctx.program()
         for _ in range(10):
-            ops.gemm(ctx, prog, a, b, d, m, n, k, transpose_b=True, tile=tile)
+            if ctx.simd:
+                ops.matmul(ctx, prog, a, b, d, m, n, k, transpose_b=True)
+            else:
+                ops.gemm(ctx, prog, a, b, d, m, n, k, transpose_b=True, tile=tile)
         ms = gpu_ms(lambda: prog.run().gpu_ms) / 10
         best = max(best, 2 * m * n * k / ms / 1e9)
     out["engine_gemm_tflops"] = round(best, 1)
@@ -153,7 +157,7 @@ def measure_peaks(ctx) -> dict:
 
     # Few-row GEMM over a 256 MiB weight: the access pattern of the denoise projections.
     rows, n, k = 16, 16384, 8192
-    w, xa = ctx.array(random_bf16(n, k)), ctx.array(random_bf16(rows, k))
+    w, xa = ops.weight(ctx, random_bf16(n, k), transpose_b=True), ctx.array(random_bf16(rows, k))
     yd = ctx.alloc(rows * n * BF16)
     prog = ctx.program()
     for _ in range(4):
@@ -261,7 +265,7 @@ def main():
               "warmup": WARMUP, "iters": args.reps,
               "boundary": "GPU time of the recorded engine program (no host work)", "peaks": peaks,
               "floor_ms": round(floor_total, 3), **prof,
-              "metal_library": harness.checkpoint_id(engine.ctx.library_path)}
+              "kernels": engine.ctx.kernels, "metal_library": harness.checkpoint_id(engine.ctx.library_path)}
     harness.record("metal_engine_roofline", result, before, harness.system_snapshot(), args.out)
 
 

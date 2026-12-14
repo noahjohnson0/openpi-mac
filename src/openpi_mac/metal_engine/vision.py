@@ -58,30 +58,35 @@ class VisionEncoder:
     [0, images * patches) of a [*, out_width] bf16 buffer. Buffers hold up to `images` cameras; `record`
     fixes the camera count of one program."""
 
-    PAD = 96
+    PAD = 96  # heads padded for the tensor-unit attention kernel
 
     def __init__(self, ctx: Context, w: VisionWeights, *, images: int, out: Buffer,
                  own_program: bool = True):
         self.ctx, self.w, self.images, self.max_images, self.out = ctx, w, images, images, out
+        self.pad = w.width // w.heads if ctx.simd else self.PAD
         self.patches = (w.image_size // w.patch) ** 2
         rows, wd = images * self.patches, w.width
         self.head_dim = wd // w.heads
         up = lambda a: ctx.array(np.ascontiguousarray(a))  # noqa: E731
+
+        def linear(rows, bias):
+            return ops.weight(ctx, rows, transpose_b=True), up(bias)
+
         # Patch weights [width, 14, 14, 3] -> [14 * 14 * 3, width] for coalesced reads.
         self.patch_w = up(w.patch_w.reshape(w.width, -1).T)
         self.patch_b, self.pos = up(w.patch_b), up(w.pos)
         self.ln = [(up(a), up(b), up(c), up(d)) for a, b, c, d in zip(w.ln1_w, w.ln1_b, w.ln2_w, w.ln2_b, strict=True)]
-        self.qkv = [(up(a), up(b)) for a, b in zip(w.qkv_w, w.qkv_b, strict=True)]
-        self.o = [(up(a), up(b)) for a, b in zip(w.o_w, w.o_b, strict=True)]
-        self.fc1 = [(up(a), up(b)) for a, b in zip(w.fc1_w, w.fc1_b, strict=True)]
-        self.fc2 = [(up(a), up(b)) for a, b in zip(w.fc2_w, w.fc2_b, strict=True)]
+        self.qkv = [linear(a, b) for a, b in zip(w.qkv_w, w.qkv_b, strict=True)]
+        self.o = [linear(a, b) for a, b in zip(w.o_w, w.o_b, strict=True)]
+        self.fc1 = [linear(a, b) for a, b in zip(w.fc1_w, w.fc1_b, strict=True)]
+        self.fc2 = [linear(a, b) for a, b in zip(w.fc2_w, w.fc2_b, strict=True)]
         self.post = (up(w.post_w), up(w.post_b))
-        self.proj = (up(w.proj_w), up(w.proj_b))
+        self.proj = linear(w.proj_w, w.proj_b)
         self.pixels = ctx.alloc(images * w.image_size * w.image_size * 3 * 4)
         self.x = ctx.alloc(rows * wd * BF16)
         self.h = ctx.alloc(rows * wd * BF16)
         self.att = ctx.alloc(rows * wd * BF16)
-        self.qkv_pad = ctx.alloc(3 * rows * w.heads * self.PAD * BF16)  # pad columns stay zero
+        self.qkv_pad = ctx.alloc(3 * rows * w.heads * self.pad * BF16)  # pad columns stay zero
         self.act = ctx.alloc(rows * w.mlp_dim * BF16)
         self.scratch = ctx.alloc(2 * rows * wd * 4)
         self.program = self.record() if own_program else None
@@ -93,7 +98,7 @@ class VisionEncoder:
                 raise ValueError(f"between 1 and {self.max_images} cameras")
             self.images = images
         ctx, w = self.ctx, self.w
-        rows, wd, heads, pad = self.images * self.patches, w.width, w.heads, self.PAD
+        rows, wd, heads, pad = self.images * self.patches, w.width, w.heads, self.pad
         prog = ctx.program() if prog is None else prog
         prog.role = "vision.patch_embed"
         ops.patch_embed(ctx, prog, self.pixels, self.patch_w, self.patch_b, self.pos, self.x, images=self.images,
@@ -113,7 +118,7 @@ class VisionEncoder:
                           heads=heads, kv_heads=heads, q_len=self.patches, k_len=self.patches, head_dim=pad,
                           scale=self.head_dim ** -0.5, q_strides=strides, k_strides=strides, v_strides=strides,
                           o_strides=(self.patches * wd, self.head_dim, wd), batch=self.images,
-                          output_dims=self.head_dim)
+                          output_dims=0 if ctx.simd else self.head_dim)
             prog.role = "vision.o"
             ops.matmul(ctx, prog, self.att, self.o[i][0], self.x, rows, wd, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_RESIDUAL, c=self.x, bias=self.o[i][1])

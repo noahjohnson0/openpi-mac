@@ -1,4 +1,7 @@
-"""Kernel launch helpers: each function records one dispatch into a program."""
+"""Kernel launch helpers: each function records one dispatch into a program.
+
+These launch the tensor-unit kernels. On a context with the simdgroup_matrix kernels, the operations the engine's
+stages use hand over to `simd`; their weights must come from `weight`, which stores the layout each set reads."""
 
 from __future__ import annotations
 
@@ -6,6 +9,7 @@ import dataclasses
 
 import numpy as np
 
+from openpi_mac.metal_engine import simd
 from openpi_mac.metal_engine.host import Buffer, Context, Program
 
 EPI_STORE, EPI_RESIDUAL, EPI_GELU_MUL = 0, 1, 2
@@ -30,6 +34,13 @@ def gemm_tile(m: int, n: int, k: int) -> GemmTile:
 
 
 Operand = Buffer | tuple[Buffer, int]
+
+
+def weight(ctx: Context, w: np.ndarray, *, transpose_b: bool) -> Buffer:
+    """Upload a projection given as rows [n, k], for GEMMs called with the same `transpose_b`."""
+    if ctx.simd:
+        return ctx.array(simd.pack_panels(w))
+    return ctx.array(np.ascontiguousarray(w if transpose_b else w.T))
 
 
 def _room(x: Operand) -> int:
@@ -151,6 +162,13 @@ def matmul(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: i
            tuned: bool = True) -> None:
     """D = A @ B routed like MLX's matmul (thin, split-K or regular NAX GEMM), so results match it bit for bit.
     `tuned` swaps in the output tile listed in TUNED_TILES, if any."""
+    if ctx.simd:
+        # q, k and v are separate projections in MLX, so a fused one takes the split-K plan of one third.
+        plan = simd.splitk(m, n // 3 if epilogue == EPI_BIAS_HEADS else n, k)
+        if epilogue == EPI_BIAS_HEADS and heads[0] != heads[1]:
+            raise ValueError("the simdgroup_matrix kernels do not pad heads")
+        simd.gemm(ctx, prog, a, b, d, m, n, k, epilogue=epilogue, c=c, bias=bias, split=plan)
+        return
     if m <= 64 and transpose_b and epilogue in (EPI_STORE, EPI_GELU_MUL):
         gemm_thin(ctx, prog, a, b, d, m, n, k, epilogue=epilogue)
         return
@@ -166,6 +184,19 @@ def matmul(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: i
     tile = tuned_tile or tile
     gemm_splitk(ctx, prog, a, b, d, scratch, m, n, k, transpose_b=transpose_b, partition=partition, tile=tile,
                 epilogue=epilogue, c=c, bias=bias)
+
+
+def prefix_qkv(ctx: Context, prog: Program, h: Operand, w: Operand, q: Operand, m: int, heads: int, head_dim: int,
+               width: int, *, caches: tuple[Operand, Operand], rope_base: float = 10_000.0) -> None:
+    """The prefix's q | k | v projection (weights from `pack_qkv`) with RoPE at position = row: q [m, heads *
+    head_dim], k and v [m, head_dim] into `caches`."""
+    n = (heads + 2) * head_dim
+    if ctx.simd:
+        simd.gemm(ctx, prog, h, w, q, m, n, width, epilogue=simd.EPI_QKV, split=simd.splitk(m, head_dim, width),
+                  ldd=heads * head_dim, caches=caches, q_cols=heads * head_dim, head_dim=head_dim, rope_base=rope_base)
+        return
+    gemm(ctx, prog, h, w, q, m, n, width, transpose_b=False, epilogue=EPI_PREFIX_QKV, heads=(head_dim, head_dim),
+         ldd=heads * head_dim, rope_base=rope_base, caches=caches, tile=PREFIX_QKV_TILE)
 
 
 EPI_QKV_ROPE = 3
@@ -186,6 +217,11 @@ def gemm_thin(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m
               cache_rows: int | None = None) -> None:
     """Few-row GEMM D = A[m, k] @ B[n, k]^T (B in [N, K] layout) with fused epilogues; see gemm_thin.metal.
     Rows are independent, so callers may pad M to the tile height; `cache_rows` limits the cache writes."""
+    if ctx.simd:
+        simd.gemm(ctx, prog, a, b, d, m, n, k, epilogue=epilogue, simdgroups=simd.FEW_ROW_SIMDGROUPS.get(n, 4),
+                  ldd=q_cols if epilogue == EPI_QKV_ROPE else None, caches=(k_cache, v_cache), q_cols=q_cols,
+                  head_dim=head_dim, position=position, cache_rows=cache_rows, rope_base=rope_base)
+        return
     tsm, tsn = 16 * tile.um, 16 * tile.un
     if epilogue in (EPI_GELU_MUL, EPI_QKV_ROPE) and n % tsn:
         raise ValueError("permuting epilogues need N to be a multiple of the block width")
@@ -268,7 +304,18 @@ def attention(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o
               o_strides, batch: int = 1, tiling: tuple[int, int, int, int] | None = None, output_dims: int = 0) -> None:
     """Full bidirectional attention (MLX NAX kernels): head_dim 96 (one D group) or 256 (D split in two).
     Strides are (batch, head, row) in elements. `tiling` (BQ, BK, WM, WN) picks another head-dim-256 kernel.
-    `output_dims` stores only the leading dims of padded heads (head dim 96, full query tiles)."""
+    `output_dims` stores only the leading dims of padded heads (head dim 96, full query tiles).
+    The simdgroup_matrix kernel takes head dim 72 (not padded); see `prefix_attention` for 256."""
+    if ctx.simd:
+        if head_dim != 72:
+            raise ValueError(f"no attention kernel for head dim {head_dim}")
+        params = _attn_params(batch, heads, head_dim, q_len, k_len, heads // kv_heads, scale, 32, 32, q_strides,
+                              k_strides, v_strides, o_strides)
+        pso = ctx.pipeline(f"pe_simd_attention_{head_dim}", {200: q_len % 32 == 0, 201: k_len % 32 == 0, 300: False,
+                                                             301: False, 302: False, 303: False, 304: 0})
+        prog.dispatch(pso, {0: q, 1: k, 2: v, 3: o}, grid=(-(-q_len // 32), heads, batch),
+                      threadgroup=(32, 4, 1), constants={4: params})
+        return
     bq, bk = 64, 32
     if head_dim == 256:
         bq, bk, wm, wn = tiling or (64, 32, 4, 2)
@@ -287,6 +334,20 @@ def attention(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o
                   constants={4: params})
 
 
+def prefix_attention(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o: Operand, scratch: Buffer, *,
+                     tokens: int, heads: int, head_dim: int) -> None:
+    """Bidirectional attention of the prefix: q and o [tokens, heads * head_dim], one key/value head [tokens, head_dim]."""
+    scale = head_dim ** -0.5
+    if ctx.simd:  # every (token, head) is a query row
+        attention_scores(ctx, prog, q, k, v, o, scratch, rows=tokens * heads, k_len=tokens, head_dim=head_dim,
+                         scale=scale)
+        return
+    row = heads * head_dim
+    attention(ctx, prog, q, k, v, o, heads=heads, kv_heads=1, q_len=tokens, k_len=tokens, head_dim=head_dim,
+              scale=scale, q_strides=(0, head_dim, row), k_strides=(0, 0, head_dim), v_strides=(0, 0, head_dim),
+              o_strides=(0, head_dim, row), tiling=(16, 32, 1, 2))  # 16-query blocks instead of 64
+
+
 def attention_scores(ctx: Context, prog: Program, q: Operand, k: Operand, v: Operand, o: Operand, scores: Buffer, *,
                      rows: int, k_len: int, head_dim: int, scale: float) -> None:
     """Attention of `rows` single-token query rows [rows, head_dim] (contiguous) to one key/value head, into o [rows,
@@ -295,6 +356,9 @@ def attention_scores(ctx: Context, prog: Program, q: Operand, k: Operand, v: Ope
     lds = -(-k_len // 32) * 32
     if scores.nbytes < -(-rows // 16) * 16 * lds * 4:
         raise ValueError("attention scratch buffer too small")
+    if ctx.simd:
+        simd.attention_scores(ctx, prog, q, k, v, o, scores, rows=rows, k_len=k_len, head_dim=head_dim, scale=scale)
+        return
     gemm_thin(ctx, prog, q, k, scores, rows, k_len, head_dim, epilogue=EPI_FLOAT, ldd=lds, tile=ThinTile(1, 2, 4))
     prog.barrier()
     params = np.array([rows, k_len, head_dim, lds], np.int32).tobytes() + np.float32(scale).tobytes()
@@ -306,6 +370,9 @@ def attention_scores(ctx: Context, prog: Program, q: Operand, k: Operand, v: Ope
 def linear_f32_bias(ctx: Context, prog: Program, x: Operand, w: Operand, bias: Operand, out: Operand, m: int, n: int,
                     k: int) -> None:
     """out = bf16(x @ w.T + bias) for float32 x [m, k] and w [n, k], as MLX's TF32 addmm followed by a cast."""
+    if ctx.simd:  # in fp32: MLX has no TF32 without tensor units
+        simd.linear_f32_bias(ctx, prog, x, w, bias, out, m, n, k)
+        return
     if splitk_plan(m, n, k) is not None or (m <= 64 and n <= 64):
         raise ValueError("this shape takes another MLX route")
     t = GemmTile(64, 128, 256, 2, 4, 4)
@@ -320,6 +387,9 @@ def linear_f32_bias(ctx: Context, prog: Program, x: Operand, w: Operand, bias: O
 def linear_f32_euler(ctx: Context, prog: Program, h: Operand, w: Operand, bias: Operand, x: Operand,
                      partials: Buffer, m: int, n: int, k: int, dt: float) -> None:
     """x += dt * (h @ w.T + bias) for float32 h [m, k] and w [n, k], with MLX's TF32 split-K route."""
+    if ctx.simd:
+        simd.linear_f32_euler(ctx, prog, h, w, bias, x, m, n, k, dt)
+        return
     plan = splitk_plan(m, n, k)
     if plan is None or plan[0] != GemmTile(64, 64, 256, 2, 2, 1):
         raise ValueError("this shape takes another MLX route")

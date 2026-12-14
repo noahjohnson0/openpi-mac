@@ -85,6 +85,13 @@ const char* pe_device_name(PeContext* ctx) { return ctx->name.c_str(); }
 
 uint64_t pe_device_allocated(PeContext* ctx) { return ctx->device.currentAllocatedSize; }
 
+int32_t pe_default_device_supports_family(int32_t family) {
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    return device && [device supportsFamily:static_cast<MTLGPUFamily>(family)];
+  }
+}
+
 uint64_t pe_default_device_allocated(void) {
   @autoreleasepool {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();

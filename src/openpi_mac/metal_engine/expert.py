@@ -55,13 +55,16 @@ class ExpertDenoiser:
         self.action_dim = w.action_in_w.shape[1]
         d, hd, heads, wd = w.depth, w.head_dim, w.heads, w.width
         keys = max(prefix_len, max_prefix or 0) + horizon
-        self.qkv = [ctx.array(ops.pack_qkv(q[: heads * hd], q[heads * hd: (heads + 1) * hd], q[(heads + 1) * hd:], hd))
+        def up(a):
+            return ops.weight(ctx, a, transpose_b=True)
+
+        self.qkv = [up(ops.pack_qkv(q[: heads * hd], q[heads * hd: (heads + 1) * hd], q[(heads + 1) * hd:], hd))
                     for q in w.qkv]
-        self.o = [ctx.array(x) for x in w.o]
-        self.gate_up = [ctx.array(ops.interleave_gate_up(g[: w.mlp_dim], g[w.mlp_dim:])) for g in w.gate_up]
-        self.down = [ctx.array(x) for x in w.down]
-        self.action_in = (ctx.array(w.action_in_w), ctx.array(w.action_in_b))
-        self.action_out = (ctx.array(w.action_out_w), ctx.array(w.action_out_b))
+        self.o = [up(x) for x in w.o]
+        self.gate_up = [up(ops.interleave_gate_up(g[: w.mlp_dim], g[w.mlp_dim:])) for g in w.gate_up]
+        self.down = [up(x) for x in w.down]
+        self.action_in = (up(w.action_in_w), ctx.array(w.action_in_b))
+        self.action_out = (up(w.action_out_w), ctx.array(w.action_out_b))
         if w.modulations.shape[0] < steps:
             raise ValueError("modulations for fewer flow steps than requested")
         self.mods = ctx.array(np.ascontiguousarray(w.modulations[:steps], dtype=np.float32))

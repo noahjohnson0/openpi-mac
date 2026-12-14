@@ -1,7 +1,8 @@
 """ctypes binding of the engine host library (native/metal_engine/host/engine.h).
 
-The library and kernel archive are built by native/metal_engine/build.sh. Set OPENPI_MAC_METAL_ENGINE to a
-different build directory to use another build.
+The libraries are built by native/metal_engine/build.sh. Set OPENPI_MAC_METAL_ENGINE to a different build
+directory to use another build. A context picks its kernels by GPU family: tensor-unit kernels on Apple family 10
+(M5), simdgroup_matrix kernels on earlier GPUs. OPENPI_MAC_METAL_KERNELS=simd forces the second set.
 """
 
 from __future__ import annotations
@@ -15,6 +16,11 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 BUILD = Path(os.environ.get("OPENPI_MAC_METAL_ENGINE", ROOT / "native" / "metal_engine" / "build"))
+
+
+# MTLGPUFamilyApple10, the first GPU family with tensor units (Metal 4 tensor operations).
+FAMILY_TENSOR_UNITS = 1010
+LIBRARIES = {"tensor": "pi05.metallib", "simd": "pi05_simd.metallib"}
 
 
 class _Binding(ctypes.Structure):
@@ -46,6 +52,7 @@ def _load(path: Path):
         "pe_create": (p, [ctypes.c_char_p, err, ctypes.c_size_t]),
         "pe_destroy": (None, [p]),
         "pe_device_name": (ctypes.c_char_p, [p]),
+        "pe_default_device_supports_family": (i32, [i32]),
         "pe_device_allocated": (u64, [p]),
         "pe_default_device_allocated": (u64, []),
         "pe_alloc": (i64, [p, u64]),
@@ -101,11 +108,19 @@ class Buffer:
 
 
 class Context:
-    def __init__(self, build: Path | None = None):
+    """A device with one of the two kernel libraries: `kernels` is "tensor" or "simd" (default: by GPU family)."""
+
+    def __init__(self, build: Path | None = None, kernels: str | None = None):
         build = Path(build or BUILD)
         self.lib = _load(build / "libpi05engine.dylib")
         err = ctypes.create_string_buffer(1024)
-        self.library_path = build / "pi05.metallib"
+        tensor_units = bool(self.lib.pe_default_device_supports_family(FAMILY_TENSOR_UNITS))
+        self.kernels = kernels or os.environ.get("OPENPI_MAC_METAL_KERNELS") or ("tensor" if tensor_units else "simd")
+        if self.kernels not in LIBRARIES:
+            raise ValueError(f"unknown kernel set {self.kernels!r}; choose from {', '.join(LIBRARIES)}")
+        if self.kernels == "tensor" and not tensor_units:
+            raise RuntimeError("Metal engine: the tensor-unit kernels need an Apple family 10 GPU (M5)")
+        self.library_path = build / LIBRARIES[self.kernels]
         self.ptr = self.lib.pe_create(str(self.library_path).encode(), err, 1024)
         if not self.ptr:
             raise RuntimeError(f"Metal engine: {err.value.decode()}")
@@ -117,10 +132,15 @@ class Context:
         self.uploaded_bytes = 0
         self.working_bytes = 0
         self._gelu_table: Buffer | None = None
+        self.tables: dict[tuple, Buffer] = {}  # other derived tables, by shape
 
     def device_allocated(self) -> int:
         """MTLDevice.currentAllocatedSize: every Metal allocation of this process, in bytes."""
         return int(self.lib.pe_device_allocated(self.ptr))
+
+    @property
+    def simd(self) -> bool:
+        return self.kernels == "simd"
 
     def close(self):
         if self.ptr:

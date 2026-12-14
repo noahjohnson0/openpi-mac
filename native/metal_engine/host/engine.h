@@ -37,6 +37,8 @@ typedef struct PeRunStats {
 PeContext* pe_create(const char* metallib_path, char* error, size_t error_size);
 void pe_destroy(PeContext* ctx);
 const char* pe_device_name(PeContext* ctx);
+// Whether the default Metal device belongs to an MTLGPUFamily (1010: Apple 10, the first with tensor units).
+int32_t pe_default_device_supports_family(int32_t family);
 // Bytes the process's Metal device holds in allocations (MTLDevice.currentAllocatedSize). The device is
 // shared by every Metal user in the process, so the second form also measures MLX's allocations.
 uint64_t pe_device_allocated(PeContext* ctx);
