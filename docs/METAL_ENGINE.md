@@ -138,13 +138,13 @@ uv run --no-sync python bench/libero_eval.py --checkpoint ~/.cache/openpi-mac/pi
 ## Other Macs
 
 `bench/metal_engine.sh` ran the same workload on each Mac below: three interleaved official rounds of 30 timed calls after 5 warmups
-for each policy, then the action error over the same 16 inputs against the same saved FP32 reference. The columns are
-those of the tables above. Records: [timing](../results/metal_engine_timing.jsonl), contended attempts included,
+for each policy, and scored the action error over the same 16 inputs against the FP32 reference computed on the M5 Max. The
+columns are those of the tables above. Records: [timing](../results/metal_engine_timing.jsonl), contended attempts included,
 [action error](../results/metal_engine_accuracy.jsonl) and [time per stage](../results/metal_engine_roofline.jsonl).
 
 ### M4 Pro
 
-MacBook Pro, 20 GPU cores, High Power mode. The engine ran its `simdgroup_matrix` kernels.
+20 GPU cores. The engine ran its `simdgroup_matrix` kernels.
 
 <!--table results/metal_engine_timing.jsonl{label=official,env.machine=Apple M4 Pro,env.git_commit=5dd8c35}
 cols: - | median(result.median_ms) | median(result.p90_ms) | median(result.memory.peak_phys_footprint_gb)
@@ -186,15 +186,14 @@ Beyond reproducing MLX's kernels, the engine:
   patches per threadgroup so the patch weights are read fewer times;
 - commits the first dispatches while the host still encodes the rest.
 
-The `simdgroup_matrix` kernels keep the fused epilogues, the GELU table and the early commit. The list's tile, padding and split-KV items
-are specific to the tensor kernels. In their place, the second set:
+The output tiles, the 16-query prefix attention blocks, the short last tile, the grouped tile rows and the SigLIP head padding in this list
+belong to the tensor kernels. The rest applies to both kernel sets. The `simdgroup_matrix` set also:
 
 - stores weights as 32-column panels, so each threadgroup reads its part of the weights in order;
 - computes 16 rows by 32 columns per threadgroup with a float32 accumulator and bf16 inputs;
-- spreads K over several simdgroups in the action expert's few-row GEMMs, which otherwise have too few threadgroups to
-  fill the GPU;
+- spreads K over several simdgroups in the action expert's few-row GEMMs, to give the GPU more parallel work;
 - reads RoPE's sines and cosines from a table filled on the GPU when the first chunk is recorded;
-- computes prefix and expert attention in two dispatches, float32 scores and then softmax times values.
+- computes prefix attention in two dispatches like the expert's.
 
 ### Each change alone
 
@@ -299,7 +298,8 @@ Known differences from MLX:
 `tests/test_metal_engine_simd.py` makes the same checks for the second kernel set. On an M5 it runs them with MLX set
 to take its route for an M4 Pro. The GEMMs follow the steel GEMM that MLX 0.32.5 runs on Pro and Max GPUs, including
 its split of K into partitions, and the prefix and SigLIP GEMMs are bit-exact there. MLX picks other tiles or split limits on
-base and Ultra GPUs, so some SigLIP products differ in rare elements, within the test's tolerance. The other exceptions:
+base and Ultra GPUs, so some SigLIP products differ in rare elements, within the test's tolerance. The adaRMS modulations and the patch
+embedding differ from MLX as listed above. The other exceptions:
 
 - the expert's few-row GEMMs, held to the same tolerance, because MLX sends them to a matrix-vector kernel with another summation order;
 - prefix and expert attention, which keep scores in float32. The test bounds their error against a float64 reference.

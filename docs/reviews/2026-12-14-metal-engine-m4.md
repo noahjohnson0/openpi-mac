@@ -19,6 +19,24 @@ with the same library. It had no GPU without tensor units and no checkpoint. It 
 | R7 | `bench/policy_accuracy.py` | Accuracy records did not name the kernel set, and the bench script did not clear the variable that forces one | medium | Records carry `kernels` and `metal_library`; the script clears the variable |
 | R8 | `simd.py` | K not divisible over the simdgroups would read past K | low | Raises `ValueError` |
 | R9 | `bench/metal_engine.sh` | Any failure of the tensor-unit check dropped the INT8 control silently | low | A failure now stops the script |
-| R10 | engine page | Two tables selected rows by label only and would have mixed machines | low | Filtered by commit |
+| R10 | engine page | Two tables selected rows by label only and would mix machines if their files gained rows from others | low | Roofline table filtered by commit; no rows were added to the options file |
 | R11 | build section | Running needs macOS 26.2, which was not stated | low | Stated |
 | R12 | `host.py` | A library built before the change failed with `AttributeError` | low | The error names the build script |
+
+## Second pass, on the fixes and the records
+
+The reviewer confirmed the other resolutions, ran the tests with MLX on its base, Ultra and M1 to M3 routes, and checked
+the new rows: earlier rows unchanged, commits and digests valid, both policies of each pair at the same settings, rounds
+interleaved, contended attempts kept.
+
+| id | where | finding | severity | resolution |
+|---|---|---|---|---|
+| S1 | `tests/test_measurements.py` | The new RTX 4090 rows broke the test of that file | high | The test checks each host's rows separately |
+| S2 | Speed | The page named the wrong items as specific to the tensor kernels | medium | Corrected |
+| S3 | Other Macs | The power mode and the Mac model are not in the records | medium | Removed |
+| S4 | results/README.md, Other Macs | Stage profiles of the M4 Macs were announced before they existed | medium | Published with this change; the text matches the rows |
+| S5 | Other Macs | Wrong order of timing and scoring, and the reference's machine was not named | low | Corrected |
+| S6 | results/README.md | The linked host manifest describes only the first RTX 4090 machine | low | Second manifest added |
+| S7 | Numerics | The modulations and the patch embedding also differ from MLX without tensor units | low | Stated |
+| S8 | tests | The expected skip count also matched larger counts | low | Matched exactly |
+| S9 | Speed | A reason was worded as a measured effect | low | Reworded as the design reason |

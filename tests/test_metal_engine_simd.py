@@ -338,7 +338,7 @@ def test_mlx_comparisons_on_tensor_gpus():
     done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", __file__],
                           env=os.environ | {"MLX_METAL_GPU_ARCH": "applegpu_g16s"}, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout[-3000:]
-    assert "2 skipped" in done.stdout, done.stdout[-3000:]
+    assert " passed, 2 skipped in" in done.stdout, done.stdout[-3000:]
 
 
 def test_context_selects_kernels_by_gpu_family(any_ctx):
