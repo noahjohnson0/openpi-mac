@@ -24,7 +24,10 @@ def evaluate(args, images_and_noise, horizon, discrete):
         outputs = [policy(images, PROMPT, state, noise) for images, state, noise in images_and_noise]
         tokens = [int(policy.tok.tokenize(PROMPT, state if discrete else None)[1].sum())
                   for _, state, _ in images_and_noise]
-        return outputs, tokens
+        engine = getattr(policy, "engine", None)
+        kernels = engine and {"kernels": engine.ctx.kernels,
+                              "metal_library": harness.checkpoint_id(engine.ctx.library_path)}
+        return outputs, tokens, kernels or {}
     finally:
         policy.close()
 
@@ -63,7 +66,7 @@ def main():
                 "cams": args.cams, "horizon": args.horizon, "discrete_state_input": args.discrete_state_input,
                 "reference_steps": args.reference_steps, "seeds": args.seeds}
     if args.reference is None:
-        truth, reference_tokens = evaluate(reference, inputs, args.horizon, args.discrete_state_input)
+        truth, reference_tokens, _ = evaluate(reference, inputs, args.horizon, args.discrete_state_input)
         if args.save_reference:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             np.savez(args.out, actions=truth, prompt_tokens=reference_tokens, geometry=json.dumps(geometry),
@@ -82,7 +85,7 @@ def main():
     gc.collect()
     if args.candidate_checkpoint is not None:
         args.checkpoint = args.candidate_checkpoint
-    candidate, prompt_tokens = evaluate(args, inputs, args.horizon, args.discrete_state_input)
+    candidate, prompt_tokens, kernels = evaluate(args, inputs, args.horizon, args.discrete_state_input)
     after = harness.system_snapshot()
     if prompt_tokens != reference_tokens:
         raise ValueError("token counts differ between candidate and reference")
@@ -100,7 +103,7 @@ def main():
               "reference_steps": reference.steps,
               "boundary": "CPU uint8 images, text, normalized state and fixed noise to full raw CPU action chunk",
               "inference_argv": inference_arguments(args), "discrete_state_input": args.discrete_state_input,
-              "engine": getattr(args, "engine", "mlx"), "prefill_quant": args.prefill_quant,
+              "engine": getattr(args, "engine", "mlx"), **kernels, "prefill_quant": args.prefill_quant,
               "samples": samples, "mean_rel_rms": float(np.mean([e["rel_rms"] for e in samples])),
               "system_before": before, "system_after": after}
     if args.prefill_calibration:

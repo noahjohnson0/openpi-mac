@@ -8,7 +8,8 @@ GELU(gate) * up runs in the gate/up GEMM epilogue, and the residual add in the o
 
 The one deliberate difference is attention: MLX runs maskless head-dim-256 attention unfused (bf16
 scores, softmax, matmul); the engine uses the fused NAX kernel, which keeps scores in float32 and is
-closer to a float32 reference (tests/test_metal_engine.py::test_prefix_attention_matches_mlx).
+closer to a float32 reference (tests/test_metal_engine.py::test_prefix_attention_matches_mlx). Without tensor
+units it runs two dispatches that also keep scores in float32 (kernels/simd/shared_kv_attention.metal).
 """
 
 from __future__ import annotations
@@ -58,15 +59,18 @@ class PrefixEncoder:
         self.kv, self.cache_rows = kv, cache_rows
         t, wd, hd = max(tokens, max_tokens or 0), w.width, w.head_dim
         self.max_tokens = t
-        up = lambda a: ctx.array(np.ascontiguousarray(a))  # noqa: E731
-        self.input_norm = [up(a.astype(np.float32)) for a in w.input_norm]
-        self.post_norm = [up(a.astype(np.float32)) for a in w.post_norm]
+
+        def up(rows):  # projection rows [out, in]
+            return ops.weight(ctx, rows, transpose_b=False)
+
+        self.input_norm = [ctx.array(a.astype(np.float32)) for a in w.input_norm]
+        self.post_norm = [ctx.array(a.astype(np.float32)) for a in w.post_norm]
         # The last layer only provides keys and values, so it keeps separate k and v projections.
-        self.qkv = [up(ops.pack_qkv(w.q[i].T, w.k[i].T, w.v[i].T, hd).T) for i in range(w.depth - 1)]
-        self.last_k, self.last_v = up(w.k[-1]), up(w.v[-1])
-        self.o = list(map(up, w.o))
-        self.gate_up = [up(ops.interleave_gate_up(g.T, u.T).T) for g, u in zip(w.gate, w.up, strict=True)]
-        self.down = list(map(up, w.down))
+        self.qkv = [up(ops.pack_qkv(w.q[i].T, w.k[i].T, w.v[i].T, hd)) for i in range(w.depth - 1)]
+        self.last_k, self.last_v = up(w.k[-1].T), up(w.v[-1].T)
+        self.o = [up(a.T) for a in w.o]
+        self.gate_up = [up(ops.interleave_gate_up(g.T, u.T)) for g, u in zip(w.gate, w.up, strict=True)]
+        self.down = [up(a.T) for a in w.down]
         self.x = ctx.alloc(t * wd * BF16)
         self.h = ctx.alloc(t * wd * BF16)
         self.qb = ctx.alloc(t * w.heads * hd * BF16)
@@ -101,14 +105,11 @@ class PrefixEncoder:
                 ops.rope(ctx, prog, self._k(i), t, 1, hd, base=w.rope_base)
                 break
             prog.role = "prefill.qkv"
-            ops.gemm(ctx, prog, self.h, self.qkv[i], self.qb, t, (heads + 2) * hd, wd, transpose_b=False,
-                     epilogue=ops.EPI_PREFIX_QKV, heads=(hd, hd), ldd=heads * hd, rope_base=w.rope_base,
-                     caches=(self._k(i), self._v(i)), tile=ops.PREFIX_QKV_TILE)
+            ops.prefix_qkv(ctx, prog, self.h, self.qkv[i], self.qb, t, heads, hd, wd, rope_base=w.rope_base,
+                           caches=(self._k(i), self._v(i)))
             prog.role = "prefill.attention"
-            ops.attention(ctx, prog, self.qb, self._k(i), self._v(i), self.att, heads=heads, kv_heads=1, q_len=t,
-                          k_len=t, head_dim=hd, scale=hd ** -0.5, q_strides=(0, hd, heads * hd),
-                          k_strides=(0, 0, hd), v_strides=(0, 0, hd), o_strides=(0, hd, heads * hd),
-                          tiling=(16, 32, 1, 2))  # 16-query blocks instead of 64
+            ops.prefix_attention(ctx, prog, self.qb, self._k(i), self._v(i), self.att, self.scratch, tokens=t,
+                                 heads=heads, head_dim=hd)
             prog.role = "prefill.o"
             ops.matmul(ctx, prog, self.att, self.o[i], self.x, t, wd, heads * hd, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)

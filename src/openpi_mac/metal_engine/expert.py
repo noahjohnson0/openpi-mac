@@ -2,8 +2,8 @@
 
 Per flow step: action_in_proj, 18 Gemma-300M layers with adaptive RMSNorm, action_out_proj and the Euler
 update, all recorded once and replayed each call. Arithmetic follows the tuned MLX path
-(`--tuned --expert-attention split-kv`): fused qkv and gate/up projections on MLX's thin NAX GEMM,
-RoPE at the prefix length, and the fused residual + adaRMS kernel. Attention over prefix + suffix keys differs
+(`--tuned --expert-attention split-kv`): fused qkv and gate/up projections on MLX's thin NAX GEMM
+(without tensor units, `simd.py`'s GEMM with K split over a threadgroup's simdgroups), RoPE at the prefix length, and the fused residual + adaRMS kernel. Attention over prefix + suffix keys differs
 from MLX's split-KV kernel: a thin GEMM writes float32 scores, then one kernel applies softmax times values, so
 partial sums are added in another order. The adaRMS modulations depend only on the fixed time grid and are inputs computed at load time.
 """
@@ -55,13 +55,16 @@ class ExpertDenoiser:
         self.action_dim = w.action_in_w.shape[1]
         d, hd, heads, wd = w.depth, w.head_dim, w.heads, w.width
         keys = max(prefix_len, max_prefix or 0) + horizon
-        self.qkv = [ctx.array(ops.pack_qkv(q[: heads * hd], q[heads * hd: (heads + 1) * hd], q[(heads + 1) * hd:], hd))
+        def up(a):
+            return ops.weight(ctx, a, transpose_b=True)
+
+        self.qkv = [up(ops.pack_qkv(q[: heads * hd], q[heads * hd: (heads + 1) * hd], q[(heads + 1) * hd:], hd))
                     for q in w.qkv]
-        self.o = [ctx.array(x) for x in w.o]
-        self.gate_up = [ctx.array(ops.interleave_gate_up(g[: w.mlp_dim], g[w.mlp_dim:])) for g in w.gate_up]
-        self.down = [ctx.array(x) for x in w.down]
-        self.action_in = (ctx.array(w.action_in_w), ctx.array(w.action_in_b))
-        self.action_out = (ctx.array(w.action_out_w), ctx.array(w.action_out_b))
+        self.o = [up(x) for x in w.o]
+        self.gate_up = [up(ops.interleave_gate_up(g[: w.mlp_dim], g[w.mlp_dim:])) for g in w.gate_up]
+        self.down = [up(x) for x in w.down]
+        self.action_in = (up(w.action_in_w), ctx.array(w.action_in_b))
+        self.action_out = (up(w.action_out_w), ctx.array(w.action_out_b))
         if w.modulations.shape[0] < steps:
             raise ValueError("modulations for fewer flow steps than requested")
         self.mods = ctx.array(np.ascontiguousarray(w.modulations[:steps], dtype=np.float32))

@@ -8,6 +8,8 @@ from pathlib import Path
 import statistics
 import subprocess
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -353,17 +355,22 @@ def test_rtx4090_training_records():
     assert all(r["env"]["host_manifest"] == manifest for r in runs)
 
 
-def test_rtx4090_inference_records():
+@pytest.mark.parametrize("host,label", [("rtx4090_inference", "official"), ("rtx4090_inference_memory", "contended")])
+def test_rtx4090_inference_records(host, label):
     # The RTX 4090 section was cut from docs/PERF.md (different text positions, call counts
     # and checkpoints from the Mac rows); the records stay and must stay consistent.
     import hashlib
 
-    runs = records("cuda_4090_inference.jsonl")
-    manifest = json.loads((ROOT / "results/hosts/rtx4090_inference.json").read_text())
-    assert len(runs) == 6 and all(r["label"] == "official" and not r["label_reasons"] for r in runs)
+    manifest = json.loads((ROOT / f"results/hosts/{host}.json").read_text())
+    runs = [r for r in records("cuda_4090_inference.jsonl") if r["env"]["host_manifest"] == manifest]
+    assert len(records("cuda_4090_inference.jsonl")) == 12 and len(runs) == 6
+    assert all(r["label"] == label and bool(r["label_reasons"]) == (label == "contended") for r in runs)
+    if label == "contended":  # the rows that record JAX's memory without the preallocated pool
+        assert all(r["result"]["xla_preallocate"] == "false" for r in runs)
+        assert all(r["result"]["peak_mem_gb"] >= r["result"]["active_mem_gb"] > 0 for r in runs)
     for record in runs:
         result, env = record["result"], record["env"]
-        assert env["host_manifest"] == manifest and env["openpi_git_commit"].startswith("215abfb")
+        assert env["openpi_git_commit"].startswith("215abfb")
         script = subprocess.check_output(
             ["git", "show", f'{env["git_commit"]}:bench/openpi_cuda/infer_openpi.py'], cwd=ROOT)
         assert hashlib.sha256(script).hexdigest() == env["script_sha256"]

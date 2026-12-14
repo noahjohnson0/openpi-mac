@@ -1,0 +1,17 @@
+{
+  "provider": "vast.ai",
+  "gpu_name": "RTX 4090",
+  "num_gpus": 1,
+  "gpu_ram": 24564,
+  "gpu_mem_bw": 879.0,
+  "driver_version": "595.112.07",
+  "cpu_name": "AMD EPYC 7V13 64-Core Processor",
+  "cpu_cores_effective": 32.0,
+  "cpu_ram": 1031832,
+  "pcie_bw": 19.5,
+  "pci_gen": 4.0,
+  "gpu_lanes": 16,
+  "os_version": "22.04",
+  "dph_total": 0.505,
+  "container_image": "nvidia/cuda:12.8.1-devel-ubuntu24.04"
+}
