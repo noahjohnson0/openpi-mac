@@ -1,12 +1,18 @@
 """Recompute the published table entries from their committed records."""
 
 import json
+import re
 from pathlib import Path
 import statistics
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 
+
+
+def _doc(path: str) -> str:
+    """A doc as rendered: claim markers (HTML comments) removed."""
+    return re.sub(r"<!--.*?-->", "", (ROOT / path).read_text(), flags=re.S)
 
 def records(name):
     return [json.loads(line) for line in (ROOT / "results" / name).read_text().splitlines() if line]
@@ -49,7 +55,7 @@ def test_readme_rollouts(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "bench"))
     from libero_eval import wilson95
 
-    readme = (ROOT / "README.md").read_text()
+    readme = _doc("README.md")
     labels = {"libero_spatial": "Spatial", "libero_object": "Object", "libero_goal": "Goal", "libero_10": "LIBERO-10"}
     suites = [r for r in records("libero.jsonl") if r["result"]["episodes"] == 500 and r.get("original_layout_commit") == "d40bcbb"]
     assert {r["result"]["suite"] for r in suites} == labels.keys()
@@ -70,7 +76,7 @@ def test_readme_rollouts(monkeypatch):
 
 
 def test_plain_latency_table():
-    perf = (ROOT / "docs/PERF.md").read_text()
+    perf = _doc("docs/PERF.md")
     runs = records("mlx_m5_max.jsonl")
     for cams, horizon in ((2, 10), (2, 50), (3, 50)):
         group = [r["result"] for r in runs if r["label"] == "official" and r["name"].endswith("_ab-base")
@@ -86,7 +92,7 @@ def test_readme_int8_claims(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "bench"))
     from libero_eval import wilson95
 
-    readme = (ROOT / "README.md").read_text()
+    readme = _doc("README.md")
     reserved, = [r for r in records("mlx_int8_accuracy.jsonl") if r["name"] == "libero-reserved-grouped"]
     assert reserved["dims"] == 7 and reserved["env"]["machine"] == "Apple M5 Max"
     assert f'{len(reserved["sample_ids"])} reserved observations' in readme
@@ -104,8 +110,8 @@ def test_readme_int8_claims(monkeypatch):
 
 
 def test_fast_preset_claims():
-    readme = (ROOT / "README.md").read_text()
-    perf = (ROOT / "docs/PERF.md").read_text()
+    readme = _doc("README.md")
+    perf = _doc("docs/PERF.md")
     timing = records("fast_head_timing.jsonl")
     assert {r["env"]["machine"] for r in timing} == {"Apple M5 Max"}
     medians = []
@@ -148,7 +154,7 @@ def test_fast_preset_claims():
 
 
 def test_matched_flashrt_and_corrected_int8_controls():
-    perf = (ROOT / "docs/PERF.md").read_text()
+    perf = _doc("docs/PERF.md")
     runs = [r for r in records("flashrt_int8_matched.jsonl") if r["label"] == "official"]
     assert {r["env"]["mlx"] for r in runs} == {"0.32.5"}
     assert len({r["env"]["git_commit"] for r in runs}) == 1
@@ -207,7 +213,7 @@ def test_rtc_archive_replays_reported_results(tmp_path, monkeypatch):
 
 
 def test_towel_training_smoke_table():
-    guide = (ROOT / "docs/TRAINING.md").read_text()
+    guide = _doc("docs/TRAINING.md")
     for record in records("towel_lora_m4.jsonl"):
         result = record["result"]
         header, = [event for event in result["events"] if "fit_args" in event]
@@ -228,7 +234,7 @@ def test_towel_training_smoke_table():
 
 
 def test_rtx4090_training_table():
-    guide = (ROOT / "docs/TRAINING.md").read_text()
+    guide = _doc("docs/TRAINING.md")
     runs = records("train_4090.jsonl")
     for record in runs:
         result = record["result"]
@@ -258,7 +264,7 @@ def test_rtx4090_training_table():
 def test_rtx4090_inference_table():
     import hashlib
 
-    perf = (ROOT / "docs/PERF.md").read_text()
+    perf = _doc("docs/PERF.md")
     runs = records("cuda_4090_inference.jsonl")
     manifest = json.loads((ROOT / "results/hosts/rtx4090_inference.json").read_text())
     assert len(runs) == 6 and all(r["label"] == "official" and not r["label_reasons"] for r in runs)
