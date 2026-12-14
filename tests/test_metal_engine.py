@@ -207,7 +207,7 @@ def test_layer_norm_matches_mlx(ctx):
 @pytest.mark.parametrize("tokens,keys", [(10, 534), (10, 524), (10, 37), (50, 866)])
 def test_expert_attention_is_as_accurate_as_mlx(ctx, tokens, keys):
     """The expert's two-phase attention merges its key blocks in another order than MLX's split kernel, so it is
-    held to an float64 reference: no further from it than MLX, up to 2%."""
+    held to a float64 reference: no further from it than MLX, up to 2%."""
     heads, hd = 8, 256
     q, k, v = bf16_bits((tokens, heads * hd)), bf16_bits((keys, hd)), bf16_bits((keys, hd))
     Q, K, V = mlx_bf16(q).reshape(1, tokens * heads, 1, hd), mlx_bf16(k)[None, None], mlx_bf16(v)[None, None]
