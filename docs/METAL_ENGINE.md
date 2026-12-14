@@ -135,6 +135,34 @@ uv run --no-sync python bench/libero_eval.py --checkpoint ~/.cache/openpi-mac/pi
     --trials 50 --tag metal-engine-bf16 --records .scratch/metal_engine_libero.jsonl
 ```
 
+## Other Macs
+
+`bench/metal_engine.sh` ran the same workload on each Mac below: three interleaved official rounds of 30 timed calls after 5 warmups
+for each policy, then the action error over the same 16 inputs against the same saved FP32 reference. The columns are
+those of the tables above. Records: [timing](../results/metal_engine_timing.jsonl), contended attempts included,
+[action error](../results/metal_engine_accuracy.jsonl) and [time per stage](../results/metal_engine_roofline.jsonl).
+
+### M4 Pro
+
+MacBook Pro, 20 GPU cores, High Power mode. The engine ran its `simdgroup_matrix` kernels.
+
+<!--table results/metal_engine_timing.jsonl{label=official,env.machine=Apple M4 Pro,env.git_commit=5dd8c35}
+cols: - | median(result.median_ms) | median(result.p90_ms) | median(result.memory.peak_phys_footprint_gb)
+cmp: vary=result.framework
+-->
+| Policy | Median latency (ms) | p90 (ms) | Peak footprint (GB) |
+|---|---:|---:|---:|
+| Metal engine, BF16<!--row:{result.framework=metal-engine}--> | 382.6 | 382.9 | 10.69 |
+| MLX tuned BF16<!--row:{result.framework=mlx}--> | 430.7 | 431.0 | 9.12 |
+
+<!--table results/metal_engine_accuracy.jsonl{env.machine=Apple M4 Pro,env.git_commit=5dd8c35}
+cols: - | mean_rel_rms
+-->
+| Policy | Mean relative RMS error |
+|---|---:|
+| Metal engine, BF16<!--row:{engine=metal}--> | 0.0100 |
+| MLX tuned BF16<!--row:{engine=mlx}--> | 0.0096 |
+
 ## Speed
 
 Every stage records into one list of dispatches per (camera count, prompt length). Each chunk encodes that
