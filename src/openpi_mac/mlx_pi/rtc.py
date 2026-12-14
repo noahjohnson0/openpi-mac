@@ -47,7 +47,7 @@ def guided_velocity(velocity, x, t, target, weights, scale):
 class TransposedBackward(nn.Module):
     """A bias-free float projection whose input gradient multiplies by a stored transpose.
 
-    Autodiff forms ct @ W, which MLX runs about half as fast as x @ W.T for the expert's short
+    Autodiff forms ct @ W, which MLX runs more slowly than x @ W.T for the expert's short
     sequences on M5. Keeping both layouts makes the two directions the same kind of product.
     """
 
@@ -71,7 +71,8 @@ class TransposedBackward(nn.Module):
 def guided_expert(expert):
     """The action expert with both layouts of every bias-free float projection, for the guided sampler only.
 
-    Returns the module and the arrays it adds to the model's own. Other projections, such as quantized ones, keep MLX's own gradient. The rest of the expert is shared.
+    Returns the module and the arrays it adds to the model's own. Other projections, such as quantized
+    ones, keep MLX's own gradient. The rest of the expert is shared.
     """
     from openpi_mac.mlx_pi.runtime import KNLinear  # noqa: PLC0415
 

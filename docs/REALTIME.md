@@ -44,6 +44,13 @@ when the forecast equals the measured delay. An empty overlap or zero guidance b
 After a stale reply, the next request has an empty overlap and samples a plain chunk. This gives
 RTC a way to recover usable actions if the plain sampler fits within the prediction horizon.
 
+The backward pass of a linear layer multiplies the cotangent by the weight where the forward pass multiplies
+by its transpose. MLX runs the first product more slowly for the expert's short sequences, so the guided
+sampler keeps both layouts of the expert's float projections and uses the same kind of product in both
+directions. The second layout is built by the first guided request. `PolicyConfig(guided_transposes=False)`
+differentiates the unguided expert with MLX's autodiff and needs no extra memory. Both are timed
+[below](#guidance-cost).
+
 The server advertises `rtc: true` in its openpi WebSocket metadata. On the first call send the
 usual observation. On a subsequent call the optional `rtc` mapping takes `previous_actions`
 (a two-dimensional suffix of the previous reply, starting at the current observation),
@@ -94,7 +101,10 @@ overlap, and give later rows zero weight. The Kinetix evaluator uses `end = H - 
 `start = d`, clipping at $\beta=5$, and five flow steps. Its correction adds the full
 endpoint VJP in time $\tau$. MLX subtracts that correction in openpi time $t=1-\tau$
 and uses ten flow steps for LIBERO. The MLX return path additionally copies the committed
-rows exactly. [Kinetix sampler](https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/9296f31d62d5bfeb5779dcb2f9bcf71ca37f448b/src/model.py),
+rows exactly. [A test](../tests/test_rtc.py) runs the published Kinetix sampler's saved outputs, made by
+[this script](../scripts/dump_rtc_reference.py), against the MLX denoising loop on the same velocity field, noise and
+prefix, for horizons 10 and 50 and several delays, execution horizons, step counts and clips.
+[Kinetix sampler](https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/9296f31d62d5bfeb5779dcb2f9bcf71ca37f448b/src/model.py),
 [Kinetix evaluation defaults](https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/9296f31d62d5bfeb5779dcb2f9bcf71ca37f448b/src/eval_flow.py),
 [Kinetix license](https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/9296f31d62d5bfeb5779dcb2f9bcf71ca37f448b/LICENSE)
 
@@ -108,6 +118,19 @@ and leaves RTC disabled, so the published RTC row's specific guidance settings a
 [LeRobot docs](https://huggingface.co/docs/lerobot/en/rtc),
 [LeRobot guided sampler](https://github.com/huggingface/lerobot/blob/09227cf4ec76287a2a3858645b532418b799cdf1/src/lerobot/policies/rtc/modeling_rtc.py),
 [FutureRTC runtime](https://github.com/JianghaiSCU/FutureRTC/blob/57310be57b13cb2284d25c9ab7f636e9cf77fa90/common/runtime.py)
+
+### Execution horizon
+
+As in Algorithm 1, the client starts a request once it has executed $s=\max(d,s_{min})$ actions of a chunk, with
+$s_{min}$ set by `--replan-steps`. The chunk must also last until the reply arrives, so $d\le s\le H-d$. The client
+lowers $s$ to $H-d$ when that interval is not empty. When $d>H/2$ it is empty: every cycle of $d$ control steps
+has at least $2d-H$ steps with no action to execute, whatever the schedule and whatever the sampler.
+
+The `stop` strategy is the paper's synchronous baseline. The robot holds its position for the delay while each chunk is
+computed. The `sync` strategy pauses the simulation instead, which no real robot can do.
+
+Each episode records the change in commanded end-effector motion at chunk handoffs (`boundary`) and between other
+consecutive actions (`inside`), and the acceleration and jerk of the simulated end effector.
 
 ### Paper-aligned scheduling
 
