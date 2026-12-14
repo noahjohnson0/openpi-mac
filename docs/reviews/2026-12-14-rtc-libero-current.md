@@ -20,3 +20,5 @@ records, and no unequal comparison was found. The findings and their resolutions
 | 9 | The definition of an official run was incomplete. | Lists the tree, power, GPU and CPU conditions and when they are sampled. |
 | 10 | A repeated timing phase was not covered, and the example pack command overwrote the committed records. | Both documented; the example packs into `.scratch/`. |
 | 11 | The records give the chip, cores and memory, not the enclosure name "Mac Studio". | Kept: it is the name used for this machine throughout the repository. Every measurement is tied to the recorded chip. |
+| 12 | Second pass: the timing record carried no peak or active memory, which AGENTS.md now requires of latency records. | The timing phase records both, with the weight bytes and process footprint, and was rerun at `ef086e4`. The published medians are from that run; the earlier sample without memory is replaced. A test requires the fields. |
+| 13 | Second pass: the text mentions process names that the published rows do not carry. | The text says they are not published. |

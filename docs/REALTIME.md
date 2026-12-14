@@ -149,8 +149,11 @@ action materialization.
 -->
 | Sampler | Prefill median (ms) | Denoise median (ms) | Inference median (ms) |
 | --- | --- | --- | --- |
-| Plain | 57.73<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.prefill_ms)--> | 26.91<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.denoise_ms)--> | 85.08<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.infer_ms)--> |
-| RTC guided | 57.71<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.prefill_ms)--> | 82.81<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.denoise_ms)--> | 140.99<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.infer_ms)--> |
+| Plain | 57.73<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.prefill_ms)--> | 27.03<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.denoise_ms)--> | 85.16<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.infer_ms)--> |
+| RTC guided | 57.69<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.prefill_ms)--> | 82.74<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.denoise_ms)--> | 140.88<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.infer_ms)--> |
+
+The timing process, which served both samplers, had a peak device memory of 7.46 GB<!--rec:results/rtc-current/realtime_inference.jsonl:peak_mem_gb--> and
+6.95 GB<!--rec:results/rtc-current/realtime_inference.jsonl:active_mem_gb--> active after the timed calls, with 6.95 GB<!--rec:results/rtc-current/realtime_inference.jsonl:memory.weight_gb--> of model weights.
 
 #### LIBERO rollouts
 
@@ -222,14 +225,15 @@ GPU use was at most 5%<!--spec:bench/harness.py--> before the run, and other pro
 10%<!--spec:bench/harness.py--> CPU both before and after it. These are samples at the start and end of
 a run. Each row above comes from the last attempt of its run, and every row is official. Runs that were
 first recorded on a busy machine were repeated until official, then repeated again with a harness that
-also notes which processes use the CPU. Parity was repeated whole until all its runs were official. All
+also notes which processes use the CPU (those names are not published). Parity was repeated whole until all its runs were official. All
 earlier attempts are kept, official or not: each has the success count of the reported run, and each
 fixed-delay and parity attempt has the same action digests. Measured-delay actions depend on wall-clock
 timing. The first `libero_10` RTC measured-delay attempt, on a busy machine, held for
 38<!--rec:results/rtc-current/realtime_runs_superseded.jsonl{run_id=libero_10-rtc-wall,attempt=real}:sum(episodes.hold_steps)-->
 control steps after the second reply of its first episode took 41 control steps; no later attempt of
 that run held. The runs were made at `92259a6`, `096b0c5` and `9449695`; the commits between them leave
-`src/` and `scripts/libero_realtime.py` unchanged.
+`src/` and `scripts/libero_realtime.py` unchanged. The latency samples
+were taken at `ef086e4`.
 [Reported runs](../results/rtc-current/realtime_runs.jsonl) · [Earlier attempts](../results/rtc-current/realtime_runs_superseded.jsonl) ·
 [Timing samples](../results/rtc-current/realtime_inference.jsonl) ·
 [Environment](../results/rtc-current/realtime_environment.jsonl) ·

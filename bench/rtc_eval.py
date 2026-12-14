@@ -21,6 +21,7 @@ from libero_eval import MAC
 from libero_eval import OPENPI
 from libero_eval import WRAPPER
 from libero_eval import _wait_server
+import mlx.core as mx
 import numpy as np
 from openpi_mac.config import DATA_HOME
 from openpi_mac.config import TOKENIZER_PATH
@@ -87,6 +88,8 @@ def measurement_status(before, after, environment):
 
 
 def time_policy(args):
+    from run import mlx_memory
+
     env = run_environment(args)
     before = harness.system_snapshot()
     policy = load_served_policy("pi05_libero", args.checkpoint, args.norm_stats, seed=0, options=args)
@@ -97,6 +100,7 @@ def time_policy(args):
     env["input_shape"]["prompt_tokens"] = int(policy.policy.tok.tokenize(obs["prompt"])[1].sum())
     guided = {**obs, "rtc": {"previous_actions": prior, "delay": 2}}
     calls = {"plain": [], "rtc": []}
+    mx.reset_peak_memory()
     for i in range(35):
         order = ("plain", "rtc") if i % 2 == 0 else ("rtc", "plain")
         for name in order:
@@ -107,8 +111,10 @@ def time_policy(args):
                     raise ValueError("nonfinite guided action")
             if i >= 5:
                 calls[name].append(out["policy_timing"])
+    memory = {"peak_mem_gb": round(mx.get_peak_memory() / 1e9, 2),
+              "active_mem_gb": round(mx.get_active_memory() / 1e9, 2), "memory": mlx_memory(policy.policy)}
     after = harness.system_snapshot()
-    return {"calls": calls, "warmup_pairs": 5, "environment": env, "system_before": before,
+    return {**memory, "calls": calls, "warmup_pairs": 5, "environment": env, "system_before": before,
             "system_after": after, "measurement_status": measurement_status(before, after, env),
             "timing_boundary": "ServedPolicy.infer policy_timing.infer_ms, through action materialization",
             "fixture_seed": 0, "server_seed": 0, "guidance_weight": 5, "delay": 2, "overlap": 5}
