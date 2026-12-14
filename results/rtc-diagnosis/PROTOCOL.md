@@ -58,3 +58,9 @@ its own latency. Episode length is compared in control steps, holds included, on
 
 Timing and measured-delay runs need a quiet machine. One that is not recorded as official is repeated whole, at most
 twice. The last attempt is reported and every earlier one is kept.
+
+## Interruption
+
+The confirmation was stopped partway because the machine was needed for other work. Nine runs had finished and are in
+`sweep_confirm.jsonl`. The libero_spatial naive run was cut off after 133 of its 200 episodes and will be repeated
+whole. The remaining rows above run unchanged when the machine is free. The finished runs had been read by then.
