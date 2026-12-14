@@ -45,9 +45,9 @@ reassociation.
 |---|---|---|
 | Host | `host/engine.mm` | Buffers, pipelines with function constants, recorded programs replayed as serial or concurrent compute encoders; GPU start/end times per run |
 | GEMMs | `kernels/gemm.metal`, `gemm_thin.metal`, `gemm_f32.metal` | MLX's NAX loops (vendored, MIT) with fused epilogues; float32 TF32 path for the action projections |
-| Attention | `kernels/attention.metal` | MLX NAX full and split-KV attention kernels, engine-layout split reduction |
+| Attention | `kernels/attention.metal` | MLX NAX full attention kernels; softmax phase of the action expert's attention |
 | Norms | `kernels/norms.metal` | Gemma RMSNorm / adaptive RMSNorm with the gated residual; LayerNorm |
-| Other | `rope.metal`, `vision.metal` | RoPE, patch embedding, head unpadding |
+| Other | `rope.metal`, `vision.metal`, `activations.h` | RoPE, patch embedding, GELU and its bf16 lookup table |
 | Stages | `vision.py`, `prefill.py`, `expert.py`, `engine.py` | Record each stage into one program per (cameras, prompt length) |
 | Weights | `weights.py` | Reads `model.safetensors` with NumPy; computes the adaRMS modulations of the fixed time grid |
 
@@ -65,25 +65,26 @@ policy, which does different arithmetic and is not compared here; its results ar
 
 `bench/metal_engine.sh`: three interleaved rounds of 30 timed calls after 5 warmups. Each cell is the
 median over the official rounds of that round's statistic. Footprint is the peak physical footprint of the
-whole process. ([Records](../results/metal_engine_timing.jsonl), contended attempts included.)
+whole process. ([Records](../results/metal_engine_timing.jsonl), contended attempts included. The table reads the rows at
+`f4a420b`; earlier rows are from an earlier version of the engine.)
 
-<!--table results/metal_engine_timing.jsonl{label=official}
+<!--table results/metal_engine_timing.jsonl{label=official,env.git_commit=f4a420b}
 cols: - | median(result.median_ms) | median(result.p90_ms) | median(result.memory.peak_phys_footprint_gb)
 cmp: vary=result.framework
 -->
 | Policy | Median latency (ms) | p90 (ms) | Peak footprint (GB) |
 |---|---:|---:|---:|
-| Metal engine, BF16<!--row:{result.framework=metal-engine}--> | 67.88 | 67.97 | 10.58 |
-| MLX tuned BF16<!--row:{result.framework=mlx,result.prefill_quant=null}--> | 79.18 | 79.34 | 9.50 |
+| Metal engine, BF16<!--row:{result.framework=metal-engine}--> | 60.51 | 60.57 | 10.51 |
+| MLX tuned BF16<!--row:{result.framework=mlx,result.prefill_quant=null}--> | 79.14 | 79.27 | 9.50 |
 
 The engine's device memory, from Metal's allocation count and its own buffer accounting:
 
-<!--table results/metal_engine_timing.jsonl{label=official,result.framework=metal-engine}
+<!--table results/metal_engine_timing.jsonl{label=official,result.framework=metal-engine,env.git_commit=f4a420b}
 cols: - | median(result.peak_mem_gb) | median(result.active_mem_gb) | median(result.memory.weight_gb) | median(result.memory.working_gb) | median(result.memory.kv_gb)
 -->
 | Policy | Peak device (GB) | Active device (GB) | Weights and tables (GB) | Working buffers (GB) | KV cache (GB) |
 |---|---:|---:|---:|---:|---:|
-| Metal engine, BF16<!--row:{result.framework=metal-engine}--> | 5.56 | 5.56 | 5.42 | 0.13 | 0.02 |
+| Metal engine, BF16<!--row:{result.framework=metal-engine}--> | 5.54 | 5.54 | 5.42 | 0.13 | 0.02 |
 
 The engine allocates all its buffers before the first call. The KV cache is part of the working buffers. The
 token embedding table stays in a memory-mapped file read by the CPU, so the device figures exclude it.
@@ -95,21 +96,21 @@ Relative RMS of raw actions against the FP32 MLX policy, mean over 16 synthetic 
 state and noise with one fixed prompt, `src/openpi_mac/sample.py`), both against one saved
 reference ([records](../results/metal_engine_accuracy.jsonl)).
 
-<!--table results/metal_engine_accuracy.jsonl
+<!--table results/metal_engine_accuracy.jsonl{env.git_commit=f4a420b}
 cols: - | mean_rel_rms
 -->
 | Policy | Mean relative RMS error |
 |---|---:|
-| Metal engine, BF16<!--row:{engine=metal}--> | 0.0097 |
+| Metal engine, BF16<!--row:{engine=metal}--> | 0.0096 |
 | MLX tuned BF16<!--row:{engine=mlx,prefill_quant=null}--> | 0.0105 |
 
 ### Closed loop
 
-With `--engine metal` served by `openpi_mac.serving`, the engine solved LIBERO-10 in 455 of 500<!--rec:L:result.successes;result.episodes-->
-episodes (91.0%<!--rec:L:result.successes/result.episodes*100-->, 95% Wilson interval
-88.2–93.2%<!--rec:L:result.wilson95[0]*100;result.wilson95[1]*100-->; 50 trials per task, server seed 0, client
+With `--engine metal` served by `openpi_mac.serving`, the engine solved LIBERO-10 in 460 of 500<!--rec:L:result.successes;result.episodes-->
+episodes (92.0%<!--rec:L:result.successes/result.episodes*100-->, 95% Wilson interval
+89.3–94.1%<!--rec:L:result.wilson95[0]*100;result.wilson95[1]*100-->; 50 trials per task, server seed 0, client
 seed 7, replanning every 5 steps;
-[record](../results/metal_engine_libero.jsonl)). <!--src L=results/metal_engine_libero.jsonl-->
+[record](../results/metal_engine_libero.jsonl) at `f4a420b`). <!--src L=results/metal_engine_libero.jsonl{env.git_commit=f4a420b}-->
 
 After `bash scripts/libero_env.sh`:
 
@@ -130,8 +131,79 @@ Beyond reproducing MLX's kernels, the engine:
 - pads the action expert's 10 rows to 16 so the few-row GEMMs take their aligned path with 16-row
   tiles (rows are independent; the padding rows never reach the cache or the real rows);
 - runs prefix attention in 16-query blocks instead of 64;
-- fuses biases, residual adds, GELU and q/k/v head padding into GEMM epilogues, and in the action expert
-  also RoPE and the KV-cache write (prefix RoPE is its own dispatch).
+- fuses biases, residual adds, GELU and q/k/v head padding into GEMM epilogues, and RoPE and the KV-cache
+  write into the q/k/v projections of the prefix and the action expert;
+- reads GELU from a table of its value for every bf16 input, filled at load time by the kernels' own formula;
+- runs a last GEMM tile of at most 16 rows on 16-row blocks, and launches the prefix MLP's tile rows in
+  groups that divide the prefix evenly, so each group shares its weight reads;
+- computes the action expert's attention in two dispatches, float32 scores and then softmax times values,
+  with the key blocks split over the simdgroups of a threadgroup;
+- stores SigLIP's attention output without the head padding, normalizes with vector loads, and embeds 32
+  patches per threadgroup so the patch weights are read fewer times;
+- commits the first dispatches while the host still encodes the rest.
+
+### Each change alone
+
+Every change below was switched on by itself at `5b61134`, where the engine without any of them is the first
+row: three interleaved official rounds of 30 timed calls after 5 warmups, with the inputs and timing boundary of
+the latency table above. Kept changes are always on in the current engine, and the others were removed.
+([Records](../results/metal_engine_options_timing.jsonl), contended attempts included. The driver,
+`bench/metal_engine_options.sh`, is in that revision.)
+
+<!--table results/metal_engine_options_timing.jsonl{label=official}
+cols: - | - | median(result.median_ms) | min(result.median_ms) | max(result.median_ms) | median(result.gpu_median_ms)
+-->
+| Change | Kept | Median latency (ms) | Lowest round (ms) | Highest round (ms) | Median GPU time (ms) |
+|---|---|---:|---:|---:|---:|
+| none (the engine at `5b61134`)<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-base}--> | – | 67.99 | 67.82 | 68.00 | 67.08 |
+| GELU from a bf16 table<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-gelu_table-true}--> | yes | 64.80 | 64.79 | 64.99 | 63.90 |
+| Expert attention as float32 scores, then softmax times values<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-score_attention-9}--> | yes | 66.61 | 66.53 | 66.63 | 65.73 |
+| Prefix MLP tile rows launched in groups that divide the prefix<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-mlp_tiles-true}--> | yes | 67.19 | 66.98 | 67.24 | 66.29 |
+| Last GEMM tile of at most 16 rows on 16-row blocks<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-short_tail-true}--> | yes | 67.47 | 67.36 | 67.55 | 66.58 |
+| First 30 dispatches committed while the host encodes the rest<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-first_commit-30}--> | yes | 67.70 | 67.47 | 67.85 | 67.22 |
+| SigLIP layer norm with vector loads and stores<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-vector_norm-true}--> | yes | 67.73 | 67.62 | 67.81 | 66.84 |
+| SigLIP attention stores its output without head padding<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-fused_unpad-true}--> | yes | 67.76 | 67.75 | 67.86 | 66.88 |
+| Prefix q, k, v, RoPE and KV-cache write in one GEMM<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-prefix_qkv-true}--> | yes | 67.79 | 67.76 | 67.96 | 66.91 |
+| Patch embedding with 32 patches per threadgroup<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-patch_rows-32}--> | yes | 67.80 | 67.72 | 68.05 | 66.89 |
+| First flow step on a second queue, overlapping the prefix layers<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-first_step-8-15}--> | no | 67.86 | 67.75 | 68.00 | 67.31 |
+| Host polls for completion instead of sleeping<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-poll-true}--> | no | 67.92 | 67.77 | 67.96 | 67.08 |
+| Concurrent encoder with explicit barriers<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-concurrent-true}--> | no | 69.27 | 69.13 | 69.33 | 67.83 |
+| Adaptive norm and gated residual inside the expert's projections<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-fused_norm-true}--> | no | 71.31 | 71.25 | 71.42 | 70.48 |
+| SigLIP on one command queue per camera<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-camera_queues-true}--> | no | 71.64 | 71.55 | 71.77 | 71.12 |
+| Split-KV attention reduced inside the split kernel<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-fused_reduce-true}--> | no | 72.78 | 72.74 | 72.80 | 71.91 |
+| Next expert weights read into the system cache during attention<!--row:{name=metal_engine_pi05_bf16_s10_c2_ab-prefetch_mb-4-2}--> | no | 74.59 | 74.51 | 74.65 | 73.61 |
+
+Where a change's rounds overlap the first row's, three rounds do not resolve it by itself. The latency table
+above has all kept changes together.
+
+Other ideas:
+
+- **Overlapping camera two's vision with camera one's prefix.** Prefix attention is bidirectional over both
+  cameras and the text, so it cannot start before both cameras are encoded. The per-camera queues and the early
+  first flow step in the table are the overlaps that were tried instead.
+- **Indirect command buffers.** Not built. The engine call takes 0.26 ms<!--rec:H:median(result.engine_median_ms)-median(result.gpu_median_ms)--> beyond its GPU time (difference of the
+  medians), which is all the host time they could remove. <!--src H=results/metal_engine_timing.jsonl{label=official,env.git_commit=f4a420b,result.framework=metal-engine}-->
+- **SigLIP on the Neural Engine, concurrent with the GPU** (`bench/ane_vision.py`). One camera in fp16 Core ML has a
+  median of 27.23 ms<!--rec:N:median(result.ane_1_camera.median_ms)-->; the GPU stage encodes both cameras in a median of 9.71 ms<!--rec:N:median(result.gpu_2_cameras.median_ms)-->
+  ([records](../results/metal_engine_ane_vision.jsonl)). <!--src N=results/metal_engine_ane_vision.jsonl{label=official}-->
+- **Text rows on the CPU's matrix unit** (`bench/cpu_tail.py`). For one prefix layer, Accelerate's float32 product of the
+  12 text rows with the gate and up weights has a median of 5.52 ms<!--rec:P:result.cpu_text_rows_gate_up.median_ms-->; the GPU computes
+  all 524 rows in 1.31 ms<!--rec:P:result.gpu_all_rows_gate_up.median_ms--> ([records](../results/metal_engine_cpu_tail.jsonl)). <!--src P=results/metal_engine_cpu_tail.jsonl{label=official}-->
+
+### Distance to the hardware floor
+
+`bench/roofline.py` sets each stage's GPU time against a floor: its arithmetic at the best GEMM rate measured on
+the machine, or its weight reads at the best measured bandwidth, whichever takes longer. Each cell is the median of three
+profiles at `f4a420b` ([records](../results/metal_engine_roofline.jsonl); one more profiles `5b61134`). A profile repeats each stage 20 times,
+so the harness does not give it the official latency label.
+
+<!--src RF=results/metal_engine_roofline.jsonl{env.git_commit=f4a420b}-->
+
+| Stage | GPU time (ms) | Floor (ms) | Set by |
+|---|---:|---:|---|
+| SigLIP, two cameras | 9.46<!--rec:RF:median(result.stages.vision.gpu_ms)--> | 7.00<!--rec:RF:median(result.stages.vision.compute_floor_ms)--> | compute |
+| Gemma prefix | 35.18<!--rec:RF:median(result.stages.prefill.gpu_ms)--> | 31.81<!--rec:RF:median(result.stages.prefill.compute_floor_ms)--> | compute |
+| Action expert, ten steps | 15.38<!--rec:RF:median(result.stages.denoise.gpu_ms)--> | 11.22<!--rec:RF:median(result.stages.denoise.memory_floor_ms)--> | memory |
 
 ## Numerics
 
@@ -143,21 +215,25 @@ exceptions:
 
 - the action expert's few-row GEMMs, alone and fused with GELU or RoPE: nearly all elements bit-exact, within the
   test's tolerances (partial sums are added in another order);
+- the action expert's attention. Its error against a float64 reference may be at most 1.02<!--spec:tests/test_metal_engine.py--> times
+  MLX's in the test;
 - prefix attention and the patch convolution, held to a tolerance.
 
 No test compares a whole chunk with MLX; the action-error table is the end-to-end check. Fusions round where
 the separate MLX operations round: GELU(gate)·up in the gate/up epilogue, residual adds in the output
-projections, q/k/v + RoPE + KV-cache write in the expert's fused projection, bias in the SigLIP linears.
+projections, q/k/v + RoPE + KV-cache write in the fused projections of the prefix and the expert, bias in the SigLIP linears.
 
 Known differences from MLX:
 
 - Prefix attention (head dim 256, no mask): MLX runs it unfused (bf16 scores, softmax, matmul); the
   engine runs the fused NAX kernel, which keeps scores in float32. On random inputs of the model's shape
   the test requires the engine to be at least as close to a float32 reference as MLX is.
+- Expert attention: MLX splits the keys over threadgroups and merges their partial outputs in a second
+  kernel. The engine merges other key groups inside one threadgroup, so sums round in another order.
 - MLX runs float32 matmuls in TF32 on the tensor units (`MLX_ENABLE_TF32` defaults to 1). The action
   projections are float32 linears, and the engine reproduces that path.
 - The adaRMS modulations are computed at load time in float64 and rounded to float32 (MLX computes
   them in float32).
 - The SigLIP patch embedding is a float32 convolution summed in a different order than MLX's.
-- Above horizon 16 MLX's split-KV option falls back to packed attention; the engine keeps split-KV. That
-  path has no parity test and no record (`bench/run.py` defaults to horizon 50, so pass `--horizon 10`).
+- Above horizon 16 MLX's split-KV option falls back to packed attention; the engine keeps its own expert
+  attention. That path has no latency or action-error record (`bench/run.py` defaults to horizon 50, so pass `--horizon 10`).
