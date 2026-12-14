@@ -42,9 +42,19 @@ jobs:
           fetch-depth: 0
       - name: Check README.md and docs against results/
         run: python3 scripts/check_claims.py --rev HEAD
-      - name: Require a review for changed claims
+      - name: Require a review for changed claims (base branch's checker)
         if: github.event_name == 'pull_request'
-        run: python3 scripts/check_claims.py --rev HEAD --base "origin/${{ github.base_ref }}"
+        run: |
+          # A pull request cannot loosen the check that judges it: use the base branch's
+          # copy when it has one.
+          base="origin/${{ github.base_ref }}"
+          if git show "$base:scripts/check_claims.py" > "$RUNNER_TEMP/check_claims.py" 2>/dev/null; then
+            python3 "$RUNNER_TEMP/check_claims.py" --root . --rev HEAD --base "$base"
+          fi
+          python3 scripts/check_claims.py --rev HEAD --base "$base"
+      - name: Require a review for claims pushed to main
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        run: python3 scripts/check_claims.py --rev HEAD --base "${{ github.event.before }}"
 
   metal:
     if: github.event_name == 'workflow_dispatch' && inputs.metal

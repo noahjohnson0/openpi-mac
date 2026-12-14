@@ -196,8 +196,8 @@ The archive stores action digests. Readers can compare those digests and recompu
 
 ## Reproduction
 
-Fetch the source archive to inspect the revisions cited above or run the record
-revision checks in a checkout that tracks only the active branch.
+The historical records name revisions that live under the `archive/rtc-pre-standalone`
+tag, not on `main`. Fetch the tag to inspect them:
 
 ```bash
 git fetch origin tag archive/rtc-pre-standalone

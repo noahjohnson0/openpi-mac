@@ -122,8 +122,8 @@ cols: - | result.events[0].batch_size | result.iters | result.mean_seconds_per_u
 
 Each run covers steps 6–35 at bf16 with MLP checkpointing and three 224 × 224 RGB views.
 Samples/s divides the 240 timed samples by their total update time. Peak allocation includes
-warmup. The harness flagged both attempts. Other CPU use rose from 6.3%<!--rec:T@0:system_before.other_cpu_pct--> before the first run
-to 13.9%<!--rec:T@0:system_after.other_cpu_pct--> afterward, and fell from 22.2%<!--rec:T@1:system_before.other_cpu_pct--> before the repeat to 4.3%<!--rec:T@1:system_after.other_cpu_pct--> afterward.
+warmup. The harness flagged both attempts. Other CPU use was 6.3%<!--rec:T@0:system_before.other_cpu_pct--> before the first run
+and 13.9%<!--rec:T@0:system_after.other_cpu_pct--> afterward; it was 22.2%<!--rec:T@1:system_before.other_cpu_pct--> before the repeat and 4.3%<!--rec:T@1:system_after.other_cpu_pct--> afterward.
 Both runs used seed 0 and produced the same validation losses. Use the commands above for the same workload on a new export. Matching the exact
 losses requires the recorded demonstrations, which are identified by hash in the record.
 [Raw update times, input hashes and machine snapshots](../results/towel_lora_m4.jsonl)

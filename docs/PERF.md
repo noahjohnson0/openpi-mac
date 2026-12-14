@@ -106,9 +106,8 @@ largest relative RMS error across the reserved set was 10.48%<!--rec:R:bf16_vs_f
 
 ### Closed-loop acceptance
 
-<!--src G=results/libero_int8.jsonl{name=libero_libero_10_mlx_grouped_int8}--><!--src M=results/libero_int8.jsonl{name=libero_libero_10_shipped_int8}--><!--src B=results/libero.jsonl{name=libero_libero_10_full}-->At the earlier revision the grouped horizon-10 configuration completed LIBERO-10 at **460/500<!--rec:G:result.successes;result.episodes--> (92.0%<!--rec:G:result.success_rate*100-->)**.
-Its 95% Wilson interval was 89.29–94.07%<!--rec:G:result.wilson95[0]*100;result.wilson95[1]*100-->. The historical BF16 score
-was 456/500<!--rec:B:result.successes;result.episodes--> (91.2%<!--rec:B:result.success_rate*100-->), with a 95% Wilson interval of 88.39–93.38%<!--rec:B:result.wilson95[0]*100;result.wilson95[1]*100-->. These are descriptive intervals for the fixed task set. The run used ten tasks with
+<!--src G=results/libero_int8.jsonl{name=libero_libero_10_mlx_grouped_int8}--><!--src M=results/libero_int8.jsonl{name=libero_libero_10_shipped_int8}-->At the earlier revision the grouped horizon-10 configuration completed LIBERO-10 at **460/500<!--rec:G:result.successes;result.episodes--> (92.0%<!--rec:G:result.success_rate*100-->)**.
+Its 95% Wilson interval was 89.29–94.07%<!--rec:G:result.wilson95[0]*100;result.wilson95[1]*100-->. This is a descriptive interval for the fixed task set. The run used ten tasks with
 50 trials each, the `pi05_libero` checkpoint, and revision `31e5462`.
 The merged serving path at `08edb4c` completed **473/500<!--rec:M:result.successes;result.episodes--> (94.6%<!--rec:M:result.success_rate*100-->)** with a
 95% Wilson interval of 92.26–96.26%<!--rec:M:result.wilson95[0]*100;result.wilson95[1]*100-->. Its inference and benchmark source
@@ -117,14 +116,14 @@ digest, checkpoint and evaluation protocol. The archived task rates from
 the original run recover its integer success counts.
 Prompt lengths use the matching task strings and tokenizer in the plain run.
 The calibration digest matches the retained file and the grouped accuracy records.
-[INT8 records](../results/libero_int8.jsonl) and [BF16 records](../results/libero.jsonl).
+[INT8 records](../results/libero_int8.jsonl)
 
 ### Corrected configuration timing
 
-<!--src CI=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8,result.horizon=10}--><!--src CP=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8-prepared,result.horizon=10}--><!--src CB=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-bf16,result.horizon=10}-->The corrected H10 path measured **66.92 ms<!--rec:CI:median(result.median_ms)--> end to end** and **66.79 ms<!--rec:CP:median(result.median_ms)-->
+<!--src CI=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8,result.horizon=10}--><!--src CP=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8-prepared,result.horizon=10}--><!--src CB=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-split-kv,result.horizon=10}-->The corrected H10 path measured **66.92 ms<!--rec:CI:median(result.median_ms)--> end to end** and **66.79 ms<!--rec:CP:median(result.median_ms)-->
 prepared** at the synthetic two-camera shape on the M5 Max Mac Studio.
-The end-to-end median is 16.1%<!--rec:-pct(median(CI.result.median_ms), median(CB.result.median_ms))--> lower than the tuned MLX BF16 control
-from this sweep.<!--cmp:CI,CB vary=result.prefill_quant,result.calibration_sha256,result.expert_attention--> The H50 rows use BF16 Gemma down projections and
+The end-to-end median is 15.5%<!--rec:-pct(median(CI.result.median_ms), median(CB.result.median_ms))--> lower than the BF16 split-KV row
+from this sweep, which uses the same expert attention.<!--cmp:CI,CB vary=result.prefill_quant,result.calibration_sha256--> The H50 rows use BF16 Gemma down projections and
 packed expert attention. They measure fixed-shape latency. The earlier H50
 action-error rows used split-KV. Closed-loop acceptance applies to the H10 LIBERO configuration.
 
@@ -291,7 +290,7 @@ and 30 timed calls per run. Within each shape, the driver rotates the backends
 and both timing boundaries over three rounds. Each cell shows the median of the
 three official run medians, the range of those medians, and the median p90, all
 in milliseconds. The sweep retained 72<!--rec:FX:count(name)--> official runs. Rejected attempts are in the same record file.
-The record also holds INT8 rows for MLX and FlashRT. The two INT8 modes were calibrated on different data, so they are not published here.
+The record also holds INT8 rows for MLX and FlashRT. The two INT8 modes quantize different sets of layers, so their timings do not measure the same work and are not published here.
 [Timing and action-error records](../results/flashrt_int8_matched.jsonl)
 
 Both backends start from the same hashed `pi05_base` checkpoint and seed-zero
@@ -326,7 +325,7 @@ cols: - | - | - | {result.boundary=end-to-end} same(result.accuracy.mlx_bf16.cos
 cmp: group=result.cams,result.horizon vary=result.backend
 -->
 
-| Cams | Horizon | Backend | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
+| Cams | Horizon | Backend | Cosine vs MLX BF16 | Rel. RMS vs MLX BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
 |---:|---:|---|---:|---:|---:|---:|
 | 2 | 10 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999962 | 0.93% <!--row:{result.cams=2,result.horizon=10,result.backend=mlx-bf16}--> |
 | 2 | 10 | FlashRT BF16 | 0.999982 | 0.73% | 0.999956 | 0.94% <!--row:{result.cams=2,result.horizon=10,result.backend=flashrt-bf16}--> |
@@ -372,8 +371,11 @@ Development runs varied the number of flow steps, image-token retention, Hadamar
 
 ### Closed-loop rollouts used for selection
 
-Each row uses 500 LIBERO-10 episodes, with 50 trials per task and a fresh
-run of the same checkpoint, calibration, initial states and seeds. These
+Each row uses 500 LIBERO-10 episodes, with 50 trials per task, the same
+checkpoint, calibration, initial states and seeds. The candidate rows are
+fresh runs at `f6f1ae8`. The two control rows are the earlier runs of the
+10-step configuration at `31e5462` and `08edb4c`; the control was not rerun
+alongside the candidates. These
 episodes were used to screen the candidates and to select the fast preset,
 so the rows do not estimate success after selection. Fixture timing and
 relative RMS are reported separately above. The control uses the same tuned configuration as the unmodified
@@ -388,6 +390,7 @@ cols: - | result.successes, result.episodes | result.success_rate*100 | result.w
 
 | Variant | Successes | Success rate | 95% Wilson interval | Measured revision |
 |---|---:|---:|---:|---|
+| 10-step control | 460/500 | 92.0% | 89.29–94.07% | `31e5462` <!--row:results/libero_int8.jsonl{name=libero_libero_10_mlx_grouped_int8}--> |
 | 10-step control | 473/500 | 94.6% | 92.26–96.26% | `08edb4c` <!--row:results/libero_int8.jsonl{name=libero_libero_10_shipped_int8}--> |
 | 5 flow steps | 459/500 | 91.8% | 89.06–93.90% | `f6f1ae8` <!--row:{name=libero_libero_10_int8_steps5}--> |
 | 2 flow steps | 457/500 | 91.4% | 88.62–93.55% | `f6f1ae8` <!--row:{name=libero_libero_10_int8_steps2}--> |
@@ -396,7 +399,6 @@ cols: - | result.successes, result.episodes | result.success_rate*100 | result.w
 | oMLX affine8 | 465/500 | 93.0% | 90.42–94.92% | `f6f1ae8` <!--row:{name=libero_libero_10_expert_omlx}--> |
 | 1 step + 75%<!--rec:protocol.inference_argv[21]*100--> image tokens + oMLX affine8 | 464/500 | 92.8% | 90.19–94.75% | `f6f1ae8` <!--row:{name=libero_libero_10_combo-steps1-prune-expert}--> |
 
-Per-task outcomes still vary. The two-moka-pot task completed 35/50<!--rec:results/libero_int8.jsonl{name=libero_libero_10_shipped_int8}:result.tasks[8].successes;result.tasks[8].episodes-->, 28/50<!--rec:results/speed_next_rollouts.jsonl{name=libero_libero_10_int8_steps5}:result.tasks[8].successes;result.tasks[8].episodes-->, 28/50<!--rec:results/speed_next_rollouts.jsonl{name=libero_libero_10_int8_steps2}:result.tasks[8].successes;result.tasks[8].episodes--> and 30/50<!--rec:results/speed_next_rollouts.jsonl{name=libero_libero_10_int8_steps1}:result.tasks[8].successes;result.tasks[8].episodes--> episodes at 10, 5, 2 and 1 steps, respectively.
 
 
 
@@ -417,7 +419,7 @@ the count does not estimate success after selection. That needs a rollout on unu
 [Fast preset rollout](../results/speed_next_rollouts.jsonl) · [Control rollout](../results/libero_int8.jsonl)
 
 The preset changes the numerical behavior of the policy. Mean relative RMS
-action error was **80.59%<!--rec:results/speed_next_final_accuracy.jsonl@9:mean_rel_rms*100--> against 10-step FP32** across the 16<!--rec:results/speed_next_final_accuracy.jsonl@9:count(samples)--> synthetic
+action error was **80.59%<!--rec:results/speed_next_final_accuracy.jsonl{steps=1,inference_argv.21=0.75,inference_argv.23=omlx-affine8}:mean_rel_rms*100--> against 10-step FP32** across the 16<!--rec:results/speed_next_final_accuracy.jsonl{steps=1,inference_argv.21=0.75,inference_argv.23=omlx-affine8}:count(samples)--> synthetic
 fixtures. The rollout interval describes success on the fixed task set.
 [Action-error records](../results/speed_next_final_accuracy.jsonl) · [Rollout protocol and results](#closed-loop-rollouts-used-for-selection)
 
@@ -519,8 +521,8 @@ The closed-loop follow-up uses the merged 473/500<!--rec:results/libero_int8.jso
 control. After the step gates, it checks 75%<!--rec:results/speed_next_rollouts.jsonl{name=libero_libero_10_prune_keep75}:protocol.inference_argv[21]*100--> retention and oMLX independently.
 MXFP8 weights are the fallback expert configuration if oMLX falls outside the
 acceptance interval. It interleaves the control, qualifying settings and
-their combinations. It evaluates combinations that beat the best single
-setting, in ascending median latency order, until one passes the same
+their combinations. It then evaluates combinations of the qualifying
+settings, in ascending median latency order, until one passes the same
 closed-loop gate.
 
 ```bash

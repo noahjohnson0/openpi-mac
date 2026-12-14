@@ -2,6 +2,7 @@
 # Installs a pre-push hook that runs scripts/check_claims.py on every pushed commit:
 # published numbers must match their records, and a change to claim lines must carry
 # a review under docs/reviews/. Run once per clone: bash scripts/install_hooks.sh
+# git push --no-verify skips the hook, so it is a local aid, not a guarantee.
 set -euo pipefail
 
 hooks=$(git rev-parse --git-path hooks)
@@ -22,7 +23,15 @@ status=0
 while read -r local_ref local_sha remote_ref remote_sha; do
   case "$local_sha" in *[!0]*) ;; *) continue ;; esac  # branch deletion
   echo "check_claims: $local_ref"
-  python3 "$root/scripts/check_claims.py" --rev "$local_sha" --base "$base" || status=1
+  # run the checker as committed in the pushed revision, not the working copy
+  tmp=$(mktemp)
+  if git show "$local_sha:scripts/check_claims.py" > "$tmp" 2>/dev/null; then
+    python3 "$tmp" --root "$root" --rev "$local_sha" --base "$base" || status=1
+  else
+    echo "check_claims: $local_sha has no scripts/check_claims.py" >&2
+    status=1
+  fi
+  rm -f "$tmp"
 done
 exit $status
 HOOK
