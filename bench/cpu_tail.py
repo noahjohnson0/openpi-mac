@@ -47,6 +47,7 @@ def main():
     ap.add_argument("--layer", type=int, default=8)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--idle-before", type=float, default=4, help="seconds between the setup and the system snapshot")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -69,6 +70,7 @@ def main():
     rng = np.random.default_rng(0)
     xs = {n: rng.standard_normal((args.text, w.shape[1])).astype(np.float32) for n, w in weights.items()}
     ys = {n: np.zeros((args.text, w.shape[0]), np.float32) for n, w in weights.items()}
+    time.sleep(args.idle_before)
     before = harness.system_snapshot()
     times: dict[str, list[float]] = {f"{d}_{n}": [] for n in weights for d in ("cpu_text_rows", "gpu_all_rows")}
     for _ in range(args.warmup + args.iters):
