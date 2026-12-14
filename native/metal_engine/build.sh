@@ -8,7 +8,10 @@ out="${1:-$here/build}"
 # Fast math stays off: fused activations reproduce the rounding of MLX's bf16 graph bit for bit only
 # without reassociation.
 mkdir -p "$out/air/simd"
-flags=(-std=metal4.0 -O3 -fno-fast-math ${PE_METAL_FLAGS:-} -I "$here/kernels" -I "$here/kernels/vendor")
+# The deployment target is fixed because the tensor kernels need 26.2: compiled for an older target, the default on
+# a macOS 26 host, they build without a warning and return wrong results.
+flags=(-std=metal4.0 -mmacosx-version-min=26.2 -O3 -fno-fast-math ${PE_METAL_FLAGS:-}
+       -I "$here/kernels" -I "$here/kernels/vendor")
 compile() {  # source, object
     xcrun -sdk macosx metal "${flags[@]}" -c "$1" -o "$2"
 }

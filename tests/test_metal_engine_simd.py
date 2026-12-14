@@ -100,7 +100,7 @@ def test_gemm_split_matches_plain_sum_order(any_ctx):
     m, n, k = 10, 1024, 2048
     x, w = bits((m, k)), bits((n, k), k ** -0.5)
     exact = from_bf16(x).astype(np.float64) @ from_bf16(w).astype(np.float64).T
-    for simdgroups in (1, 2, 4, 8):
+    for simdgroups in (1, 2, 4, 8, 16):
         d = any_ctx.alloc(m * n * 2)
         prog = any_ctx.program()
         simd.gemm(any_ctx, prog, any_ctx.array(x), ops.weight(any_ctx, w, transpose_b=True), d, m, n, k,

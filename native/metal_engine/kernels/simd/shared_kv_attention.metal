@@ -1,4 +1,5 @@
-// Attention of a few query rows (action expert: horizon x heads) to one key/value head, in two dispatches.
+// Attention of contiguous query rows to one shared key/value head (Gemma prefix: tokens x heads rows; action expert:
+// horizon x heads), in two dispatches.
 //   pe_simd_scores:  S = Q K^T in float32, 16 rows by 32 keys per simdgroup
 //   pe_simd_values:  softmax(scale * S) V, 16 rows by 32 output dims per threadgroup; its KS simdgroups take one
 //                    contiguous part of the keys each and share the row maxima, sums and partial products

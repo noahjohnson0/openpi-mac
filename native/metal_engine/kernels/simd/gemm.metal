@@ -22,7 +22,6 @@ constant bool HAS_C = epilogue == EPI_RESIDUAL || epilogue == EPI_BIAS_RESIDUAL;
 constant bool HAS_BIAS = epilogue >= EPI_BIAS;
 constant bool GELU = epilogue == EPI_GELU_MUL || epilogue == EPI_BIAS_GELU;
 constant bool QKV = epilogue == EPI_QKV;
-constant bool KV_PARTS = epilogue == EPI_QKV;
 
 METAL_FUNC float2 rbf2(float2 x) { return float2(vec<bf16, 2>(x)); }
 METAL_FUNC void put2(device bf16* dst, float2 v) { *reinterpret_cast<device vec<bf16, 2>*>(dst) = vec<bf16, 2>(v); }
@@ -109,7 +108,7 @@ template <int KS>
   acc.clear();
   if (KS == 1) {
     // Only k and v of a q | k | v product are split (MLX routes the three projections separately).
-    const int parts = KV_PARTS && col0 < p.q_cols ? 1 : p.parts;
+    const int parts = QKV && col0 < p.q_cols ? 1 : p.parts;
     if (rows >= ROWS) accumulate_parts<false>(acc, A, B, p.lda, p.K, parts, p.partition, rows, at);
     else accumulate_parts<true>(acc, A, B, p.lda, p.K, parts, p.partition, rows, at);
   } else {

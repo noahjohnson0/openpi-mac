@@ -18,7 +18,7 @@ EPI_STORE, EPI_RESIDUAL, EPI_GELU_MUL, EPI_QKV = 0, 1, 2, 3
 EPI_BIAS, EPI_BIAS_RESIDUAL, EPI_BIAS_GELU, EPI_BIAS_SPLIT3 = 4, 5, 6, 7
 ROWS, PANEL = 16, 32  # output rows and columns of one threadgroup
 # Simdgroups that share K in the action expert's GEMMs, by output columns: narrow outputs have few threadgroups.
-FEW_ROW_SIMDGROUPS = {1024: 8, 2560: 4, 8192: 4}
+FEW_ROW_SIMDGROUPS = {1024: 16, 2560: 8, 8192: 4}
 
 
 def pack_panels(w: np.ndarray) -> np.ndarray:
