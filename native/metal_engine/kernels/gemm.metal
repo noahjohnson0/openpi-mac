@@ -180,7 +180,8 @@ template <int BM, int BN, int BK, int WM, int WN, bool TB>
   B += TB ? tn * p.ldb : tn;
 
   // MLX projects k and v with split-K (two partial sums over K, then added); their tiles of the fused
-  // projection keep that order, so every column rounds as its separate projection does.
+  // projection keep that order, so every column rounds as its separate projection does (up to 1023 prefix tokens;
+  // MLX stops splitting k and v above that).
   const bool two_parts = PREFIX_QKV && c_col >= p.N - 2 * HEAD_DIM;
   const int k_part = two_parts ? p.K / 2 : p.K;
   const device bf16* A2 = A + k_part;

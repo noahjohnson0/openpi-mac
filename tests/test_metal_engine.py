@@ -2,7 +2,8 @@
 
 Needs an M5-class GPU (tensor units) and a build from native/metal_engine/build.sh. BF16 kernels that use
 MLX's loops and rounding sequence must match bit for bit; the tolerance in `assert_close` covers the
-documented exceptions (thin GEMM partial sums, prefix attention, the patch convolution).
+documented exceptions (thin GEMM partial sums, prefix attention, the patch convolution). The action expert's
+attention is held to MLX's own error against a float64 reference.
 """
 
 from __future__ import annotations

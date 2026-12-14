@@ -2,8 +2,10 @@
 
 Measures the GPU's attainable bf16 matmul rate and memory bandwidth, then the engine program's GPU time per
 stage (vision, prefill, denoise) and per kernel, and sets each against the stage's arithmetic (FLOPs counted
-from the model shapes) and its minimum memory traffic (every weight read once per use; denoise reads the
-expert weights once per flow step). Writes one record per run.
+from the model shapes) and its weight traffic (every weight read once per use; denoise reads the expert
+weights once per flow step). The `floor` fields divide those by the measured rates. Bandwidth is measured on
+data larger than the caches, so a kernel whose weights stay in the system cache, such as an expert
+projection repeated alone, can run below its memory floor. Writes one record per run.
 
     python bench/roofline.py --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 --out results/x.jsonl
 """
@@ -26,6 +28,7 @@ import numpy as np  # noqa: E402
 from openpi_mac.config import DATA_HOME  # noqa: E402
 
 BF16 = 2
+WARMUP = 5
 
 
 def model_work(cfg: dict, cams: int, text: int, horizon: int, steps: int) -> dict:
@@ -95,7 +98,7 @@ def operation_work(cfg: dict, cams: int, text: int, horizon: int, steps: int) ->
 
 
 def gpu_ms(fn, reps: int = 20) -> float:
-    for _ in range(3):
+    for _ in range(WARMUP):
         fn()
     return statistics.median(fn() for _ in range(reps))
 
@@ -145,7 +148,7 @@ def measure_peaks(ctx) -> dict:
     mx.eval(big)
     out["mlx_read_gbps"] = round(big.nbytes / mlx_time(lambda: mx.sum(big)) / 1e9, 1)
     out["mlx_copy_gbps"] = round(2 * big.nbytes / mlx_time(lambda: big + 1) / 1e9, 1)
-    del big, x, y
+    big = x = y = None  # free them before the next measurement
     mx.clear_cache()
 
     # Few-row GEMM over a 256 MiB weight: the access pattern of the denoise projections.
@@ -203,14 +206,16 @@ def main():
     ap.add_argument("--text", type=int, default=12, help="prompt tokens")
     ap.add_argument("--horizon", type=int, default=10)
     ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--reps", type=int, default=30, help="timed runs of the program and of each stage")
+    ap.add_argument("--idle-before", type=float, default=10, help="seconds between the setup and the system snapshot")
     ap.add_argument("--out", type=Path, default=harness.RESULTS / "metal_engine_roofline.jsonl")
     args = ap.parse_args()
 
     from openpi_mac.metal_engine.engine import Pi05Engine
 
-    before = harness.system_snapshot()
     engine = Pi05Engine(args.checkpoint, cameras=args.cams, horizon=args.horizon, steps=args.steps)
+    time.sleep(args.idle_before)
+    before = harness.system_snapshot()
     peaks = measure_peaks(engine.ctx)
     prof = profile_engine(engine, args.cams, args.text, args.reps)
     work = model_work(engine.ck.config, args.cams, args.text, args.horizon, args.steps)
@@ -253,6 +258,7 @@ def main():
     result = {"kind": "component profile", "framework": "metal-engine", "dtype": "bfloat16",
               "checkpoint": harness.checkpoint_id(args.checkpoint), "cams": args.cams, "prompt_tokens": args.text,
               "horizon": args.horizon, "steps": args.steps, "input_seed": 0, "noise_seed": 0,
+              "warmup": WARMUP, "iters": args.reps,
               "boundary": "GPU time of the recorded engine program (no host work)", "peaks": peaks,
               "floor_ms": round(floor_total, 3), **prof,
               "metal_library": harness.checkpoint_id(engine.ctx.library_path)}

@@ -3,8 +3,9 @@
 Per flow step: action_in_proj, 18 Gemma-300M layers with adaptive RMSNorm, action_out_proj and the Euler
 update, all recorded once and replayed each call. Arithmetic follows the tuned MLX path
 (`--tuned --expert-attention split-kv`): fused qkv and gate/up projections on MLX's thin NAX GEMM,
-RoPE at the prefix length, split-KV attention over prefix + suffix keys, and the fused residual + adaRMS
-kernel. The adaRMS modulations depend only on the fixed time grid and are inputs computed at load time.
+RoPE at the prefix length, and the fused residual + adaRMS kernel. Attention over prefix + suffix keys differs
+from MLX's split-KV kernel: a thin GEMM writes float32 scores, then one kernel applies softmax times values, so
+partial sums are added in another order. The adaRMS modulations depend only on the fixed time grid and are inputs computed at load time.
 """
 
 from __future__ import annotations

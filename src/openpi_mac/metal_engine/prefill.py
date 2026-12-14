@@ -1,9 +1,10 @@
 """Gemma 2B prefix pass (PaliGemma language model) as one Metal program, writing the expert's KV cache.
 
-Follows the tuned BF16 MLX path (`--tuned`): Gemma RMSNorm through the fused rms_affine kernel, q/k/v,
-o, gate, up and down projections routed like MLX's matmul (regular NAX tiles, split-K for k/v and down),
-RoPE at positions 0..P-1, residual adds rounded as MLX's separate adds. Two fusions keep MLX's rounding:
-GELU(gate) * up runs in the gate/up GEMM epilogue and the residual add in the o and down epilogues.
+Follows the tuned BF16 MLX path (`--tuned`): Gemma RMSNorm through the fused rms_affine kernel, o, gate, up
+and down projections routed like MLX's matmul (regular NAX tiles, split-K for down), residual adds rounded as
+MLX's separate adds. Three fusions keep MLX's rounding: q, k and v run as one GEMM that sums the k and v
+columns in split-K's two halves and whose epilogue applies RoPE at positions 0..P-1 and writes the KV cache,
+GELU(gate) * up runs in the gate/up GEMM epilogue, and the residual add in the o and down epilogues.
 
 The one deliberate difference is attention: MLX runs maskless head-dim-256 attention unfused (bf16
 scores, softmax, matmul); the engine uses the fused NAX kernel, which keeps scores in float32 and is
