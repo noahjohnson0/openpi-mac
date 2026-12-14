@@ -144,7 +144,8 @@ class ServedPolicy:
                     or (cfg.use_quantile_norm and np.any(hi < lo))):
                 raise ValueError(f"invalid {key} normalization stats for {dims} dimensions")
         self._state_dims = cfg.state_dims if cfg.state_dims is not None else norm_stats["state"].mean.size
-        self._supports_rtc = cfg.outputs is None or cfg.previous_actions_to_model is not None
+        self._supports_rtc = (getattr(policy, "backend", "mlx") != "metal-engine"
+                              and (cfg.outputs is None or cfg.previous_actions_to_model is not None))
         self._noise_shape = (1, m.action_horizon, m.action_dim)
 
     def close(self):
@@ -153,7 +154,7 @@ class ServedPolicy:
     @property
     def metadata(self) -> dict:
         m = self.policy.model.cfg
-        out = {"config": self.cfg.name, "backend": "mlx", "dtype": m.dtype, "action_horizon": m.action_horizon,
+        out = {"config": self.cfg.name, "backend": getattr(self.policy, "backend", "mlx"), "dtype": m.dtype, "action_horizon": m.action_horizon,
                "num_steps": self.policy.cfg.num_steps, "rtc": self._supports_rtc, "action_dim": self.cfg.output_dims}
         if self.cfg.control_hz is not None:
             out["control_hz"] = self.cfg.control_hz
@@ -247,9 +248,18 @@ def load_served_policy(config: str, checkpoint: str | Path, norm_stats: str | Pa
         stats_path = stats_path.parent
     stats = (load_lerobot_norm_stats(stats_path) if cfg.lerobot_preprocessing else
              load_norm_stats(find_norm_stats(stats_path, cfg.asset_id)))
-    model = load_pretrained(ckpt, dtype=options.dtype, action_horizon=cfg.action_horizon)
-    pol = policy_from_options(model, options, cfg.discrete_state_input,
-                              lerobot_preprocessing=cfg.lerobot_preprocessing, adapter=adapter)
+    if getattr(options, "engine", "mlx") == "metal":
+        from openpi_mac.metal_engine.engine import MetalPolicy
+
+        if adapter is not None:
+            raise ValueError("the Metal engine serves merged checkpoints only")
+        pol = MetalPolicy(ckpt, action_horizon=cfg.action_horizon, num_steps=options.steps,
+                          discrete_state_input=cfg.discrete_state_input,
+                          lerobot_preprocessing=cfg.lerobot_preprocessing)
+    else:
+        model = load_pretrained(ckpt, dtype=options.dtype, action_horizon=cfg.action_horizon)
+        pol = policy_from_options(model, options, cfg.discrete_state_input,
+                                  lerobot_preprocessing=cfg.lerobot_preprocessing, adapter=adapter)
     try:
         return ServedPolicy(cfg, pol, stats, seed=seed)
     except Exception:

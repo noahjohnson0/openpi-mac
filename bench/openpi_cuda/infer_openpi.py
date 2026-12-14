@@ -140,6 +140,11 @@ def run(args, gpu):
         "actions_shape": list(first.shape), "actions_sha256": sha(first),
         "actions": [[round(float(v), 6) for v in row] for row in first],
         "peak_gpu_gib": round(stats.get("peak_bytes_in_use", 0) / 2**30, 2),
+        # JAX allocator counters (not nvidia-smi, which shows the preallocated pool unless
+        # XLA_PYTHON_CLIENT_PREALLOCATE=false).
+        "peak_mem_gb": round(stats.get("peak_bytes_in_use", 0) / 1e9, 2),
+        "active_mem_gb": round(stats.get("bytes_in_use", 0) / 1e9, 2),
+        "xla_preallocate": os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE", "true"),
         "gpu_during_timed_calls": gpu.summary(start, end),
     }
 

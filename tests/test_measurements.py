@@ -1,5 +1,6 @@
 """Recompute the published table entries from their committed records."""
 
+from collections import Counter
 import json
 import re
 from pathlib import Path
@@ -49,6 +50,36 @@ def test_recorded_revisions_exist():
             "git", "show", "-s", "--format=%(trailers:key=Original-run-revision,valueonly)", revision,
         ], cwd=ROOT, text=True).strip()
         assert archived_original == original
+
+
+# Latency records written before memory became a required outcome. The counts are frozen: a new
+# latency record without memory fails the check below.
+WITHOUT_MEMORY = {
+    "flashrt_bf16.jsonl": 38,
+    "flashrt_compare.jsonl": 67,
+    "flashrt_int8_matched.jsonl": 100,
+    "mlx_int8_profile.jsonl": 12,
+}
+
+
+def test_latency_records_carry_memory(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    from harness import has_memory
+
+    results = ROOT / "results"
+    missing = Counter()
+    latency = 0
+    for path in results.rglob("*.jsonl"):
+        name = path.relative_to(results).as_posix()
+        for row in records(name):
+            result = row.get("result", row)
+            if isinstance(result, dict) and "median_ms" in result:
+                latency += 1
+                missing[name] += not has_memory(result)
+    assert latency > sum(WITHOUT_MEMORY.values())
+    unexpected = {name: count for name, count in (+missing).items() if WITHOUT_MEMORY.get(name) != count}
+    assert not unexpected, f"latency records without peak_mem_gb/active_mem_gb: {unexpected}"
+    assert +missing == WITHOUT_MEMORY, "update WITHOUT_MEMORY: a listed file now carries memory"
 
 
 def test_readme_rollouts(monkeypatch):

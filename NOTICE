@@ -12,3 +12,7 @@ licensed under the Apache License 2.0 (LICENSE):
 
 Model weights are not included. The pi0 / pi0.5 checkpoints are published by Physical Intelligence; they are
 built on Google's PaliGemma, whose use is subject to the Gemma terms (LICENSE_GEMMA.txt).
+
+The Metal engine (native/metal_engine/) vendors MLX GEMM headers (Copyright Apple Inc., MIT License,
+native/metal_engine/kernels/vendor/LICENSE) unmodified under kernels/vendor/, and adapts MLX's thin and
+attention kernels in its own kernel files, which say so where they do.

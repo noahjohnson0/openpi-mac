@@ -13,6 +13,7 @@ Protocol:
 
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import getpass
 import hashlib
@@ -182,6 +183,42 @@ def environment() -> dict:
     return env
 
 
+class _RusageInfoV4(ctypes.Structure):
+    # struct rusage_info_v4 from <sys/resource.h>: a 16-byte uuid followed by uint64 counters.
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+        "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size", "resident_size",
+        "phys_footprint", "proc_start_abstime", "proc_exit_abstime", "child_user_time", "child_system_time",
+        "child_pkg_idle_wkups", "child_interrupt_wkups", "child_pageins", "child_elapsed_abstime",
+        "diskio_bytesread", "diskio_byteswritten", "cpu_time_qos_default", "cpu_time_qos_maintenance",
+        "cpu_time_qos_background", "cpu_time_qos_utility", "cpu_time_qos_legacy", "cpu_time_qos_user_initiated",
+        "cpu_time_qos_user_interactive", "billed_system_time", "serviced_system_time", "logical_writes",
+        "lifetime_max_phys_footprint", "instructions", "cycles", "billed_energy", "serviced_energy",
+        "interval_max_phys_footprint", "runnable_time")]
+
+
+def process_footprint() -> dict | None:
+    """This process's physical footprint (the figure Activity Monitor shows as Memory, GPU buffers
+    included on Apple silicon) and its lifetime peak, in GB. None off macOS."""
+    if not MAC:
+        return None
+    info = _RusageInfoV4()
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    if libc.proc_pid_rusage(os.getpid(), 4, ctypes.byref(info)) != 0:
+        return None
+    return {"phys_footprint_gb": round(info.phys_footprint / 1e9, 3),
+            "peak_phys_footprint_gb": round(info.lifetime_max_phys_footprint / 1e9, 3)}
+
+
+MEMORY_KEYS = ("peak_mem_gb", "active_mem_gb")
+
+
+def has_memory(result: dict) -> bool:
+    """Every latency result must carry the peak and active device memory of the timed process (early
+    CUDA records carry only JAX's allocator peak, `peak_gpu_gib`)."""
+    return all(isinstance(result.get(k), (int, float)) for k in MEMORY_KEYS) or isinstance(
+        result.get("peak_gpu_gib"), (int, float))
+
+
 def pct(xs: list[float], q: float) -> float:
     s = sorted(xs)
     i = min(len(s) - 1, max(0, round(q / 100 * (len(s) - 1))))
@@ -237,6 +274,8 @@ def record(name: str, result: dict, before: dict, after: dict | None = None, out
         reasons.append("missing workload, precision, seed or measurement boundary")
     if result.get("warmup", 0) < 5 or result.get("iters", 0) < 30:
         reasons.append("requires five warmups and thirty timed calls")
+    if "median_ms" in result and not has_memory(result):
+        reasons.append("missing peak and active memory")
     rec = {
         "name": name,
         "label": "contended" if reasons else "official",
