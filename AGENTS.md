@@ -16,12 +16,33 @@ has to be reproducible by someone else from what is committed.
 - **Measure the shipped path.** A published number must come from code a user can run: the server and
   `bench/` options that produce it are documented next to it.
 - **Same-machine, like-for-like comparisons.** Comparisons with other implementations use the same machine,
-  weights, inputs and timing boundary; anything else is labelled as a cross-machine or cross-shape reference.
+  weights, inputs and timing boundary; a cross-machine reference (another GPU) must still match inputs, settings, work and timing boundary, and is labelled cross-machine.
 - **Accuracy travels with speed.** Every faster configuration reports its action error against an fp32
   reference, and a configuration that changes numerics (quantization, fewer steps, approximations) is not
   counted until it passes a closed-loop LIBERO check with episode counts and Wilson intervals.
 - **Scientific method, no shortcuts.** State the hypothesis, keep negative results (docs/PERF.md lists the
   experiments that lost), never tune on evaluation episodes, never report a number that was not measured.
+
+## Before a claim goes public
+
+Written rules alone have not been enough: a table that compared two GPUs at different timing
+boundaries and on different amounts of work was published with a sentence admitting it. So:
+
+- **An unequal comparison is not published, with or without a caveat.** A ratio, "x faster",
+  or a table beside another GPU, backend or implementation needs both sides run by our own
+  harness at the same timing boundary, on the same inputs and initial state, with the same
+  settings and the same amount of work (or the work reported per unit, such as per solver
+  iteration or per flow step). A caveat sentence does not repair an unequal comparison;
+  leave the comparison out until it can be measured properly.
+- **The author does not sign off alone.** Any change to a public claim (README, docs, a
+  results table) gets an independent skeptical review before it reaches main: a fresh agent
+  that did not do the work is given only the diff and the committed records, and is asked to
+  find every claim an expert reader would reject (unequal comparisons, missing records,
+  cherry-picked runs, numbers from a path users cannot run, wording stronger than the
+  evidence). Its findings and how each was resolved are committed under
+  `docs/reviews/<date>-<topic>.md`. No review file, no merge.
+- **When in doubt, cut.** A missing number costs nothing; a wrong one costs the repository's
+  credibility.
 
 ### What went wrong once (do not repeat)
 
