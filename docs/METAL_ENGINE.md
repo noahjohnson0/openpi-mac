@@ -186,9 +186,19 @@ Beyond reproducing MLX's kernels, the engine:
   patches per threadgroup so the patch weights are read fewer times;
 - commits the first dispatches while the host still encodes the rest.
 
+The `simdgroup_matrix` kernels keep the fused epilogues, the GELU table and the early commit. The list's tile, padding and split-KV items
+are specific to the tensor kernels. In their place, the second set:
+
+- stores weights as 32-column panels, so each threadgroup reads its part of the weights in order;
+- computes 16 rows by 32 columns per threadgroup with a float32 accumulator and bf16 inputs;
+- spreads K over several simdgroups in the action expert's few-row GEMMs, which otherwise have too few threadgroups to
+  fill the GPU;
+- reads RoPE's sines and cosines from a table filled on the GPU when the first chunk is recorded;
+- computes prefix and expert attention in two dispatches, float32 scores and then softmax times values.
+
 ### Each change alone
 
-Every change below was switched on by itself at `5b61134`, where the engine without any of them is the first
+Every change below was switched on by itself on the M5 Max at `5b61134`, where the engine without any of them is the first
 row: three interleaved official rounds of 30 timed calls after 5 warmups, with the inputs and timing boundary of
 the latency table above. Kept changes are always on in the current engine, and the others were removed.
 ([Records](../results/metal_engine_options_timing.jsonl), contended attempts included. The driver,
