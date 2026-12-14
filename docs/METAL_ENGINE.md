@@ -163,9 +163,8 @@ cols: - | mean_rel_rms
 | Metal engine, BF16<!--row:{engine=metal}--> | 0.0100 |
 | MLX tuned BF16<!--row:{engine=mlx}--> | 0.0096 |
 
-Median GPU time per stage, in one official profile of 30 runs per stage: 64.8 ms<!--rec:MP:median(result.stages.vision.gpu_ms)--> for SigLIP, 281.3 ms<!--rec:MP:median(result.stages.prefill.gpu_ms)--> for the Gemma
+<!--src MP=results/metal_engine_roofline.jsonl{label=official,env.git_commit=5dd8c35,env.gpu_cores=20}-->Median GPU time per stage, in one official profile of 30 runs per stage: 64.8 ms<!--rec:MP:median(result.stages.vision.gpu_ms)--> for SigLIP, 281.3 ms<!--rec:MP:median(result.stages.prefill.gpu_ms)--> for the Gemma
 prefix and 35.8 ms<!--rec:MP:median(result.stages.denoise.gpu_ms)--> for the action expert.
-<!--src MP=results/metal_engine_roofline.jsonl{label=official,env.machine=Apple M4 Pro,env.git_commit=5dd8c35}-->
 
 ## Speed
 
