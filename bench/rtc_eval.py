@@ -21,6 +21,7 @@ from libero_eval import MAC
 from libero_eval import OPENPI
 from libero_eval import WRAPPER
 from libero_eval import _wait_server
+import mlx.core as mx
 import numpy as np
 from openpi_mac.config import DATA_HOME
 from openpi_mac.config import TOKENIZER_PATH
@@ -69,7 +70,7 @@ def run_environment(args):
         stats = [find_norm_stats(norm, cfg.asset_id)]
     weights = checkpoint / "model.safetensors" if checkpoint.is_dir() else checkpoint
     env["input_assets"] = {}
-    for path in (weights, *stats, TOKENIZER_PATH, *[p for p in (args.lora, args.prefill_calibration) if p]):
+    for path in (weights, *stats, TOKENIZER_PATH, *[p for p in (args.adapter, args.prefill_calibration) if p]):
         path = Path(path).expanduser()
         with path.open("rb") as source:
             env["input_assets"][str(path)] = hashlib.file_digest(source, "sha256").hexdigest()
@@ -87,6 +88,8 @@ def measurement_status(before, after, environment):
 
 
 def time_policy(args):
+    from run import mlx_memory
+
     env = run_environment(args)
     before = harness.system_snapshot()
     policy = load_served_policy("pi05_libero", args.checkpoint, args.norm_stats, seed=0, options=args)
@@ -97,6 +100,7 @@ def time_policy(args):
     env["input_shape"]["prompt_tokens"] = int(policy.policy.tok.tokenize(obs["prompt"])[1].sum())
     guided = {**obs, "rtc": {"previous_actions": prior, "delay": 2}}
     calls = {"plain": [], "rtc": []}
+    mx.reset_peak_memory()
     for i in range(35):
         order = ("plain", "rtc") if i % 2 == 0 else ("rtc", "plain")
         for name in order:
@@ -107,15 +111,36 @@ def time_policy(args):
                     raise ValueError("nonfinite guided action")
             if i >= 5:
                 calls[name].append(out["policy_timing"])
+    memory = {"peak_mem_gb": round(mx.get_peak_memory() / 1e9, 2),
+              "active_mem_gb": round(mx.get_active_memory() / 1e9, 2), "memory": mlx_memory(policy.policy)}
     after = harness.system_snapshot()
-    return {"calls": calls, "warmup_pairs": 5, "environment": env, "system_before": before,
+    return {**memory, "calls": calls, "warmup_pairs": 5, "environment": env, "system_before": before,
             "system_after": after, "measurement_status": measurement_status(before, after, env),
             "timing_boundary": "ServedPolicy.infer policy_timing.infer_ms, through action materialization",
             "fixture_seed": 0, "server_seed": 0, "guidance_weight": 5, "delay": 2, "overlap": 5}
 
 
+def run_id(suite, strategy, delay):
+    return f"{suite}-{strategy}-{'wall' if delay is None else delay}"
+
+
+def phase_runs(args):
+    """The (suite, strategy, delay) runs a smoke, fixed, real or literature phase evaluates, in order."""
+    paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
+    if args.phase == "smoke":
+        conditions = [("rtc", 2)]
+    elif args.phase == "fixed":
+        conditions = [("sync", 0)] + [(s, d) for d in (0, 2, 4, 6, 8) for s in ("naive", "rtc")]
+    elif paper:
+        conditions = [("rtc", d) for d in args.delays or paper.delays]
+    else:
+        conditions = [(s, None) for s in ("sync", "naive", "rtc")]
+    runs = [(suite, strategy, delay) for strategy, delay in conditions for suite in args.suites]
+    return [r for r in runs if not args.runs or run_id(*r) in args.runs]
+
+
 def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
-    tag = f"{suite}-{strategy}-{'wall' if delay is None else delay}"
+    tag = run_id(suite, strategy, delay)
     if parity:
         tag += "-upstream" if upstream else "-parity"
     directory = args.out / tag
@@ -145,7 +170,7 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
             cmd += ["--max-tasks", str(1 if parity else args.max_tasks)]
 
     print(f"starting {tag}", flush=True)
-    before = harness.system_snapshot()
+    before = harness.system_snapshot(names=True)
     result = {"suite": suite, "strategy": strategy, "delay": delay, "server_cmd": server_cmd, "client_cmd": cmd,
               "system_before": before, "client_seed": 7, "server_seed": 0,
               "timing_boundary": "client monotonic clock, request dispatch through fully decoded reply"}
@@ -170,7 +195,7 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
                     server.kill()
                     server.wait()
     result["wall_s"] = time.monotonic() - started
-    after = harness.system_snapshot()
+    after = harness.system_snapshot(names=True)
     result.update(system_after=after, measurement_status=measurement_status(before, after, args.environment))
     (directory / "run.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"finished {tag}: {result.get('returncode')} in {result['wall_s']:.1f}s", flush=True)
@@ -197,7 +222,7 @@ def check_parity(args, suite):
     return check["match"]
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke", "literature"))
     parser.add_argument("--out", type=Path, required=True)
@@ -210,7 +235,9 @@ def main():
     parser.add_argument("--suites", choices=PAPER_SUITES, nargs="+")
     parser.add_argument("--protocol", choices=PAPER_PROTOCOLS, default="futurertc")
     parser.add_argument("--delays", type=int, nargs="+", help="subset of the literature sweep")
-    args = parse_mlx_args(parser)
+    parser.add_argument("--runs", nargs="+", metavar="RUN_ID",
+                        help="evaluate only these runs of a fixed or real phase, e.g. libero_10-rtc-4 (to repeat contended runs)")
+    args = parse_mlx_args(parser, argv)
     paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
     args.config = paper.config if paper else "pi05_libero"
     if args.config == "pi05_libero_lerobot":
@@ -223,7 +250,18 @@ def main():
         args.trials = 50 if paper else 2
     if args.delays and (not paper or not set(args.delays).issubset(paper.delays)):
         parser.error("--delays must be a subset of the selected literature protocol's delays")
+    if args.runs:
+        if args.phase not in ("fixed", "real"):
+            parser.error("--runs applies to the fixed and real phases")
+        planned = {run_id(*r) for r in phase_runs(argparse.Namespace(**{**vars(args), "runs": None}))}
+        if unknown := sorted(set(args.runs) - planned):
+            parser.error(f"--runs names runs the {args.phase} phase does not plan: {', '.join(unknown)}")
     args.out = args.out.resolve()
+    return args
+
+
+def main():
+    args = parse_args()
     args.out.mkdir(parents=True)
     if args.phase == "timing":
         (args.out / "timing.json").write_text(json.dumps(time_policy(args), indent=2) + "\n")
@@ -235,16 +273,8 @@ def main():
         raise SystemExit(0 if all(matches) else 1)
     if args.phase == "smoke":
         args.max_tasks, args.trials = 1, 1
-        conditions = [("rtc", 2)]
-    elif args.phase == "fixed":
-        conditions = [("sync", 0)] + [(s, d) for d in (0, 2, 4, 6, 8) for s in ("naive", "rtc")]
-    elif paper:
-        conditions = [("rtc", d) for d in args.delays or paper.delays]
-    else:
-        conditions = [(s, None) for s in ("sync", "naive", "rtc")]
-    for strategy, delay in conditions:
-        for suite in args.suites:
-            evaluate(args, suite, strategy, delay)
+    for suite, strategy, delay in phase_runs(args):
+        evaluate(args, suite, strategy, delay)
 
 
 if __name__ == "__main__":

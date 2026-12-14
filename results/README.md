@@ -35,6 +35,10 @@
 | [speed_next_rollouts.jsonl](speed_next_rollouts.jsonl) | LIBERO-10 rollout counts and Wilson intervals for the fast preset and individual changes, paired with the control in `libero_int8.jsonl`. |
 | [fast_head_timing.jsonl](fast_head_timing.jsonl) | Interleaved timing of the shipped `--fast` path and matched control on the Mac Studio. |
 | [fast_head_parity.jsonl](fast_head_parity.jsonl) | Raw and WebSocket action comparisons of `--fast` against the timed source revision, including input seeds and action digests. |
+| [rtc-current/realtime_runs.jsonl](rtc-current/realtime_runs.jsonl) | RTC parity, fixed-delay and measured-delay rollouts on the M5 Max Mac Studio, one reported attempt per run. [Summary](rtc-current/realtime_libero.csv) |
+| [rtc-current/realtime_runs_superseded.jsonl](rtc-current/realtime_runs_superseded.jsonl) | Every earlier attempt of those runs, each naming the attempt that replaced it. |
+| [rtc-current/realtime_inference.jsonl](rtc-current/realtime_inference.jsonl) | Paired BF16 policy timings for plain and RTC sampling. |
+| [rtc-current/realtime_environment.jsonl](rtc-current/realtime_environment.jsonl) | Environment, package inventories and asset digests of each attempt. |
 | [realtime_runs.jsonl](rtc-historical/realtime_runs.jsonl) | Historical RTC parity, fixed-delay, measured-delay and literature rollouts with per-episode records. [Mac overview](rtc-historical/realtime_libero.csv) · [Literature overview](rtc-historical/realtime_literature.csv) |
 | [realtime_inference.jsonl](rtc-historical/realtime_inference.jsonl) | Historical paired BF16 policy timings for plain and RTC sampling. |
 | [realtime_environment.jsonl](rtc-historical/realtime_environment.jsonl) | Hardware identities, recovered package inventories and checkpoint digests for the historical RTC archive. |
