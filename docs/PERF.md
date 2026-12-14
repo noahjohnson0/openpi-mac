@@ -8,47 +8,21 @@ Each invocation of the MLX policy starts at CPU uint8 RGB images, task text, nor
 
 **Hypothesis.** Removing padded text and reducing the cost of expert normalization and attention might shorten a policy call while preserving the action trajectory. The investigation changed individual options before combining them. It used deterministic synthetic observations for development. Closed-loop LIBERO is a separate evaluation.
 
+<!--table results/mlx_m5_max.jsonl{label=official}
+cols: same(result.cams) | same(result.horizon) | same(result.prompt_tokens) | median(result.median_ms), min(result.median_ms), max(result.median_ms)
+-->
+
 | Cameras | Horizon | Valid text tokens | Plain median (run range), ms |
 |---:|---:|---:|---:|
-| 2 | 10 | 12 | 85.01 (84.90–85.05) |
-| 2 | 50 | 48 | 90.31 (90.31–90.52) |
-| 3 | 50 | 48 | 112.05 (112.02–112.06) |
+| 2 | 10 | 12 | 85.01 (84.90–85.05) <!--row:{name=mlx_pi05_bfloat16_s10_c2_ab-base,result.horizon=10}--> |
+| 2 | 50 | 48 | 90.31 (90.31–90.52) <!--row:{name=mlx_pi05_bfloat16_s10_c2_ab-base,result.horizon=50}--> |
+| 3 | 50 | 48 | 112.05 (112.02–112.06) <!--row:{name=mlx_pi05_bfloat16_s10_c3_ab-base}--> |
 
 These are baseline timings for the synthetic `pi05_base` workload. The original tuned bf16 sweep and plain bf16 LIBERO trials have separate records. The calibrated INT8 investigation below adds matched full-checkpoint action-error measurements and a closed-loop LIBERO-10 run for the grouped horizon-10 configuration. The historical raw attempts retain variants, rejected rounds and telemetry. [Final timing records](../results/mlx_m5_max.jsonl) · [Suite records](../results/libero.jsonl)
 
 ### Negative results
 
 On the same three-camera, horizon-50, ten-step bf16 workload, storing all expert projections in KN layout increased the median, as did padding expert GEMMs to 65 rows. Splitting attention into segments and updating a suffix KV buffer also failed to improve the plain baseline. The individual-option sweeps include the losing variants, interleaved baselines and contended attempts. Historical options that were subsequently removed can be run at the standalone revision on each record. [All experiment attempts](../results/mlx_m5_max_experiments.jsonl) · [Historical driver and commands](https://github.com/noahjohnson0/openpi-mac/blob/34c1fab/docs/PERF.md)
-
-## RTX 4090 reference with official openpi
-
-openpi's own JAX policy ran on one rented RTX 4090 at openpi `215abfb`, with the `pi05_libero` config and checkpoint, bf16 weights, two 224 px cameras, horizon 10 and ten flow steps. The timed call uses the MLX end-to-end boundary. It starts at the same seed-0 CPU uint8 images, task text, normalized state and noise as `bench/run.py`, and ends with the full raw action chunk as a NumPy array. Inside the call it tokenizes, pads the state, batches onto the device, splits the rng, builds the `Observation`, runs openpi's jitted `sample_actions` and copies the chunk back. Policy input transforms and output unnormalization are outside the boundary, as on the Mac. Each run warmed up five times and timed 100 calls. The table reports the median of three interleaved run medians, with their range. All six runs are labelled official.
-
-openpi always encodes three image slots. Its LIBERO layout sends the two cameras plus a zero, masked right-wrist image, so SigLIP encodes 768 image tokens. The two-slot row restricts `preprocess_observation` to the two present cameras, giving the 512 image tokens of the MLX two-camera rows. That is a one-line wrapper and the model code is unchanged.
-
-| Device | Implementation | Weights | Image tokens | Text positions | Median (run range), ms | Label |
-|---|---|---|---:|---:|---:|---|
-| RTX 4090 | openpi JAX bf16, two-slot | `pi05_libero` | 512 | 200 | 61.75 (61.62–62.63) | Official |
-| RTX 4090 | openpi JAX bf16, LIBERO layout | `pi05_libero` | 768 | 200 | 72.67 (72.61–73.00) | Official |
-| M5 Max Mac Studio | MLX plain bf16 | `pi05_base` | 512 | 32 | 85.01 (84.90–85.05) | Official |
-| M5 Max Mac Studio | MLX tuned bf16 | `pi05_base` | 512 | 12 | 79.80 (79.79–79.80) | Official |
-| M5 Max Mac Studio | MLX corrected INT8 prefill | `pi05_libero` | 512 | 12 | 66.88 (66.78–66.91) | Official |
-
-All rows have 12 valid text tokens. No bf16 MLX record uses the `pi05_libero` weights at this shape, so the bf16 Mac rows use `pi05_base`, which has the same architecture and tensor shapes. The 4090 rows differ from the Mac rows in these ways:
-
-- **Text padding.** openpi pads the prompt to 200 masked positions. The plain MLX row rounds to 32 and the tuned rows trim to the 12 valid tokens.
-- **Timed calls.** 100 per run on the 4090 and 30 on the Mac, both after five warmups.
-- **Numerics and kernels.** XLA on CUDA against compiled MLX on Metal. Each implementation returned identical actions on every timed call. Actions were not compared across implementations.
-- **Host.** The 4090 box had an Intel Core Ultra 5 225F, PCIe 4.0 x16 and a 450 W power limit. During timed calls the GPU averaged 90–93% utilization and 286–301 W. Host dispatch is inside the boundary on both machines.
-
-The records hold every latency, `nvidia-smi` samples at 100 ms, package versions, driver and CUDA versions, contention snapshots, input and checkpoint digests and the [host manifest](../results/hosts/rtx4090_inference.json). The box cost $0.4489/hour. [4090 records](../results/cuda_4090_inference.jsonl) · [MLX bf16 records](../results/mlx_m5_max.jsonl), [tuned](../results/mlx_int8_corrected.jsonl), [INT8](../results/fast_head_timing.jsonl)
-
-On a fresh Ubuntu CUDA box with an openpi-mac checkout at the recorded revision:
-
-```bash
-CHECKPOINTS=pi05_libero bash bench/openpi_cuda/setup.sh "$HOME/bench"
-bash bench/openpi_cuda/infer.sh cuda_4090_inference.jsonl host.json "$(git rev-parse HEAD)" 3
-```
 
 ## Shipped inference settings
 
@@ -63,9 +37,9 @@ A bucket size of zero trims to the exact number of valid tokens. The plain setti
 
 ## Numerical checks
 
-The weight-free CPU tests compare the actual client wire protocol, resize, task text and discrete-state tokenization, robot transforms, and dummy-model action chunks with padded and trimmed inputs. Full-checkpoint tests compare vision, prefix K/V, expert layers, first velocity and actions against a reference dump. Their fp32 relative RMS threshold is 0.0002 per group with TF32 disabled. This is a test threshold. Historical dumps used the vendored PyTorch implementation, which has an exact denoising time grid. The upstream comparator below uses the pinned PyTorch implementation on the same prepared observations. [Serving tests](../tests/test_serving.py) · [Parity tests](../tests/test_parity.py) · [Reference generator](../scripts/dump_reference.py)
+The weight-free CPU tests compare the actual client wire protocol, resize, task text and discrete-state tokenization, robot transforms, and dummy-model action chunks with padded and trimmed inputs. Full-checkpoint tests compare vision, prefix K/V, expert layers, first velocity and actions against a reference dump. They use a fixed fp32 relative RMS threshold per group with TF32 disabled. Historical dumps used the vendored PyTorch implementation, which has an exact denoising time grid. The upstream comparator below uses the pinned PyTorch implementation on the same prepared observations. [Serving tests](../tests/test_serving.py) · [Parity tests](../tests/test_parity.py) · [Reference generator](../scripts/dump_reference.py)
 
-**Direct upstream CPU check.** On an Apple M5 with a 10-core GPU and 16 GiB of memory, both implementations ran on CPU in fp32. A deterministic small model used two valid camera views, one masked view, four valid text tokens in six positions, horizon 10 and ten flow steps. Against pinned upstream PyTorch the relative RMS over the whole raw action chunk was **5.71 × 10⁻⁷**, with maximum absolute error **2.26 × 10⁻⁶**. The record includes the generated weight digest and seeds. This measures the small model on shared prepared inputs. Full-checkpoint fp32 parity requires a separate run. [Raw measurement](../results/upstream_fixture.jsonl) · [Fixture](../tests/test_upstream_model.py)
+**Direct upstream CPU check.** <!--src U=results/upstream_fixture.jsonl-->On an Apple M5 with a 10-core GPU and 16 GiB<!--rec:U:env.mem_gb--> of memory, both implementations ran on CPU in fp32. A deterministic small model used two valid camera views, one masked view, four valid text tokens in six positions, horizon 10 and ten flow steps. Against pinned upstream PyTorch the relative RMS over the whole raw action chunk was **5.71 × 10⁻⁷<!--rec:U:result.metrics.rel_rms-->**, with maximum absolute error **2.26 × 10⁻⁶<!--rec:U:result.metrics.max_abs-->**. The record includes the generated weight digest and seeds. This measures the small model on shared prepared inputs. Full-checkpoint fp32 parity requires a separate run. [Raw measurement](../results/upstream_fixture.jsonl) · [Fixture](../tests/test_upstream_model.py)
 
 ## INT8 fidelity investigation
 
@@ -95,51 +69,61 @@ repository root with the LIBERO checkpoint.
 
 ### Action fidelity of the corrected configuration
 
+<!--table results/mlx_int8_accuracy.jsonl
+cols: - | - | vs_bf16.aggregate.cos | vs_bf16.aggregate.rel_rms*100 | vs_fp32.aggregate.cos | vs_fp32.aggregate.rel_rms*100
+-->
+
 | Checkpoint and observations | Policy | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
 |---|---|---:|---:|---:|---:|
-| pi05_base, fixed 2 cameras / H10 | Grouped down | 0.999701 | 2.51% | 0.999811 | 1.96% |
-| pi05_base, fixed 2 cameras / H10 | BF16 down | 0.999896 | 1.45% | 0.999938 | 1.13% |
-| pi05_base, 36 real observations | Grouped down | 0.999668 | 2.65% | 0.999605 | 2.81% |
-| pi05_base, 33 reserved real observations | Grouped down | 0.999583 | 2.90% | 0.999583 | 2.89% |
-| pi05_libero, 36 real observations | Grouped down | 0.999990 | 0.46% | 0.999987 | 0.52% |
-| pi05_libero, 33 reserved real observations | Grouped down | 0.999991 | 0.44% | 0.999987 | 0.51% |
-| pi05_base, fixed 2 cameras / H50 | BF16 down | 0.999688 | 2.68% | 0.999458 | 3.40% |
-| pi05_base, fixed 3 cameras / H50 | BF16 down | 0.999763 | 2.19% | 0.999803 | 2.02% |
+| pi05_base, fixed 2 cameras / H10 | Grouped down | 0.999701 | 2.51% | 0.999811 | 1.96% <!--row:{name=c2-h10-corrected}--> |
+| pi05_base, fixed 2 cameras / H10 | BF16 down | 0.999896 | 1.45% | 0.999938 | 1.13% <!--row:{name=c2-h10-selective-corrected}--> |
+| pi05_base, fixed 2 cameras / H50 | BF16 down | 0.999688 | 2.68% | 0.999458 | 3.40% <!--row:{name=c2-h50-corrected}--> |
+| pi05_base, fixed 3 cameras / H50 | BF16 down | 0.999763 | 2.19% | 0.999802 | 2.02% <!--row:{name=c3-h50-corrected}--> |
 
-Grouped down projections were 10.22% and 5.32% from FP32 in the two
+<!--table results/mlx_int8_accuracy.jsonl
+cols: - | - | vs_bf16.aggregate.cos | vs_bf16.aggregate.rel_rms*100 | vs_fp32.aggregate.cos | vs_fp32.aggregate.rel_rms*100
+-->
+
+| Checkpoint and observations | Policy | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
+|---|---|---:|---:|---:|---:|
+| pi05_base, 36 real observations | Grouped down | 0.999668 | 2.65% | 0.999605 | 2.81% <!--row:{name=base-heldout-grouped}--> |
+| pi05_base, 33 reserved real observations | Grouped down | 0.999583 | 2.90% | 0.999583 | 2.89% <!--row:{name=base-reserved-grouped}--> |
+| pi05_libero, 36 real observations | Grouped down | 0.999990 | 0.46% | 0.999987 | 0.52% <!--row:{name=libero-heldout-grouped}--> |
+| pi05_libero, 33 reserved real observations | Grouped down | 0.999991 | 0.44% | 0.999987 | 0.51% <!--row:{name=libero-reserved-grouped}--> |
+
+<!--src A=results/mlx_int8_accuracy.jsonl-->Grouped down projections were 10.22%<!--rec:A{name=c2-h50-grouped}:vs_fp32.aggregate.rel_rms*100--> and 5.32%<!--rec:A{name=c3-h50-grouped}:vs_fp32.aggregate.rel_rms*100--> from FP32 in the two
 horizon-50 fixtures. The retained horizon-50 policy uses the BF16 down
 path shown in the table. The fixed-input rows compare all 32 action channels.
-The real-observation rows compare the seven channels used by LIBERO. The
-grouped path's largest single-chunk error on `pi05_libero` was 1.01% against
-FP32 across both real-image sets. On the reserved `pi05_base` set the
-largest individual error was 50.85%, with a minimum cosine of 0.947783.
-That chunk was episode 473, frame 0. Its FP32 action RMS was 0.03858 and the
-largest channel error was 0.05305. The BF16-down option reduced the error on
-that chunk to 11.11%. Its largest channel error was 0.01420. Tuned BF16's
-largest relative RMS error across the reserved set was 10.48%.
+The real-observation rows compare the seven channels used by LIBERO. <!--src R=results/mlx_int8_accuracy.jsonl{name=base-reserved-metal-int8-observation}--><!--src S=results/mlx_int8_accuracy.jsonl{name=base-reserved-metal-int8-selective-observation}-->The
+grouped path's largest single-chunk error on `pi05_libero` against FP32 was
+1.01%<!--rec:A{name=libero-heldout-grouped}:vs_fp32.worst_rel_rms*100--> in the first real-image set and 0.79%<!--rec:A{name=libero-reserved-grouped}:vs_fp32.worst_rel_rms*100--> in the reserved set. On the reserved `pi05_base` set the
+largest individual error was 50.85%<!--rec:R:vs_fp32.worst_sample.rel_rms*100-->, with a minimum cosine of 0.947783<!--rec:R:vs_fp32.min_cosine-->.
+That chunk was episode 473, frame 0. Its FP32 action RMS was 0.03858<!--rec:R:vs_fp32.worst_sample.reference_rms--> and the
+largest channel error was 0.05305<!--rec:R:vs_fp32.worst_sample.max_abs-->. With BF16 down projections the error on
+that chunk was 11.11%<!--rec:S:vs_fp32.worst_sample.rel_rms*100-->, with a largest channel error of 0.01420<!--rec:S:vs_fp32.worst_sample.max_abs-->. Tuned BF16's
+largest relative RMS error across the reserved set was 10.48%<!--rec:R:bf16_vs_fp32.worst_rel_rms*100-->.
 [Raw accuracy records](../results/mlx_int8_accuracy.jsonl)
 
 ### Closed-loop acceptance
 
-At the earlier revision the grouped horizon-10 configuration completed LIBERO-10 at **460/500 (92.0%)**.
-Its 95% Wilson interval was 89.29–94.07%. The historical BF16 score
-was 456/500 (91.2%), with a 95% Wilson interval of 88.39–93.38%. These are descriptive intervals for the fixed task set. The run used ten tasks with
+<!--src G=results/libero_int8.jsonl{name=libero_libero_10_mlx_grouped_int8}--><!--src M=results/libero_int8.jsonl{name=libero_libero_10_shipped_int8}-->At the earlier revision the grouped horizon-10 configuration completed LIBERO-10 at **460/500<!--rec:G:result.successes;result.episodes--> (92.0%<!--rec:G:result.success_rate*100-->)**.
+Its 95% Wilson interval was 89.29–94.07%<!--rec:G:result.wilson95[0]*100;result.wilson95[1]*100-->. This is a descriptive interval for the fixed task set. The run used ten tasks with
 50 trials each, the `pi05_libero` checkpoint, and revision `31e5462`.
-The merged serving path at `08edb4c` completed **473/500 (94.6%)** with a
-95% Wilson interval of 92.26–96.26%. Its inference and benchmark source
+The merged serving path at `08edb4c` completed **473/500<!--rec:M:result.successes;result.episodes--> (94.6%<!--rec:M:result.success_rate*100-->)** with a
+95% Wilson interval of 92.26–96.26%<!--rec:M:result.wilson95[0]*100;result.wilson95[1]*100-->. Its inference and benchmark source
 matches the merge on `main` at `1854f40`. The rerun used the same calibration
 digest, checkpoint and evaluation protocol. The archived task rates from
 the original run recover its integer success counts.
 Prompt lengths use the matching task strings and tokenizer in the plain run.
 The calibration digest matches the retained file and the grouped accuracy records.
-[INT8 records](../results/libero_int8.jsonl) and [BF16 records](../results/libero.jsonl).
+[INT8 records](../results/libero_int8.jsonl)
 
 ### Corrected configuration timing
 
-The corrected H10 path measured **66.92 ms end to end** and **66.79 ms
+<!--src CI=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8,result.horizon=10}--><!--src CP=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8-prepared,result.horizon=10}--><!--src CB=results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206,name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-split-kv,result.horizon=10}-->The corrected H10 path measured **66.92 ms<!--rec:CI:median(result.median_ms)--> end to end** and **66.79 ms<!--rec:CP:median(result.median_ms)-->
 prepared** at the synthetic two-camera shape on the M5 Max Mac Studio.
-The end-to-end median is 16.1% lower than the tuned MLX BF16 control
-from this sweep. The H50 rows use BF16 Gemma down projections and
+The end-to-end median is 15.5%<!--rec:-pct(median(CI.result.median_ms), median(CB.result.median_ms))--> lower than the BF16 split-KV row
+from this sweep, which uses the same expert attention.<!--cmp:CI,CB vary=result.prefill_quant,result.calibration_sha256--> The H50 rows use BF16 Gemma down projections and
 packed expert attention. They measure fixed-shape latency. The earlier H50
 action-error rows used split-KV. Closed-loop acceptance applies to the H10 LIBERO configuration.
 
@@ -149,23 +133,27 @@ The host recorded Spotlight indexing as disabled. The harness retained contended
 Published revision `e1e7206` has the same executable files used for the sweep. The rollout command archived at that revision uses portable paths.
 [Post-fix timing records](../results/mlx_int8_corrected.jsonl)
 
+<!--table results/mlx_int8_corrected.jsonl{label=official,env.git_commit=e1e7206}
+cols: same(result.cams) | same(result.horizon) | - | - | median(result.median_ms) | min(result.median_ms), max(result.median_ms) | median(result.p90_ms) | median(result.prefill_median_ms) | median(result.denoise_median_ms) | - | -
+-->
+
 | Cameras | Horizon | Policy | Boundary | p50 (ms) | Spread (ms) | p90 (ms) | Prefill (ms) | Denoise (ms) | Label | Commit |
 |---:|---:|---|---|---:|---:|---:|---:|---:|---|---|
-| 2 | 10 | Tuned BF16 | end-to-end | 79.80 | 79.79–79.80 | 79.97 | 56.85 | 22.54 | official | `e1e7206` |
-| 2 | 10 | BF16 with split-KV | end-to-end | 79.23 | 79.08–79.29 | 79.34 | 56.89 | 21.95 | official | `e1e7206` |
-| 2 | 10 | Corrected INT8 prefill with packed expert | end-to-end | 67.73 | 67.68–67.74 | 67.82 | 44.63 | 22.66 | official | `e1e7206` |
-| 2 | 10 | Corrected INT8 | end-to-end | 66.92 | 66.90–66.96 | 66.99 | 44.65 | 21.85 | official | `e1e7206` |
-| 2 | 10 | INT8 with BF16 down projections and split-KV | end-to-end | 69.91 | 69.89–70.00 | 70.04 | 47.70 | 21.80 | official | `e1e7206` |
-| 2 | 10 | Tuned BF16 | prepared | 79.54 | 79.54–79.62 | 79.71 | 56.89 | 22.45 | official | `e1e7206` |
-| 2 | 10 | Corrected INT8 | prepared | 66.79 | 66.74–66.86 | 66.85 | 44.69 | 21.90 | official | `e1e7206` |
-| 2 | 50 | Tuned BF16 | end-to-end | 84.67 | 84.57–84.78 | 84.78 | 58.13 | 26.10 | official | `e1e7206` |
-| 2 | 50 | Corrected INT8 | end-to-end | 75.28 | 75.25–75.31 | 75.39 | 48.72 | 26.11 | official | `e1e7206` |
-| 2 | 50 | Tuned BF16 | prepared | 84.04 | 84.03–84.11 | 84.21 | 57.94 | 25.90 | official | `e1e7206` |
-| 2 | 50 | Corrected INT8 | prepared | 74.97 | 74.86–75.00 | 75.08 | 48.59 | 26.13 | official | `e1e7206` |
-| 3 | 50 | Tuned BF16 | end-to-end | 106.26 | 106.24–106.34 | 106.37 | 79.27 | 26.51 | official | `e1e7206` |
-| 3 | 50 | Corrected INT8 | end-to-end | 94.03 | 94.02–94.10 | 94.18 | 67.11 | 26.44 | official | `e1e7206` |
-| 3 | 50 | Tuned BF16 | prepared | 106.03 | 106.03–106.08 | 106.14 | 79.40 | 26.45 | official | `e1e7206` |
-| 3 | 50 | Corrected INT8 | prepared | 93.62 | 93.58–93.69 | 93.71 | 67.03 | 26.41 | official | `e1e7206` |
+| 2 | 10 | Tuned BF16 | end-to-end | 79.80 | 79.79–79.80 | 79.97 | 56.85 | 22.54 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-bf16,result.horizon=10}--> |
+| 2 | 10 | BF16 with split-KV | end-to-end | 79.23 | 79.08–79.29 | 79.34 | 56.89 | 21.95 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-split-kv,result.horizon=10}--> |
+| 2 | 10 | Corrected INT8 prefill with packed expert | end-to-end | 67.73 | 67.68–67.74 | 67.82 | 44.63 | 22.66 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-prefill,result.horizon=10}--> |
+| 2 | 10 | Corrected INT8 | end-to-end | 66.92 | 66.90–66.96 | 66.99 | 44.65 | 21.85 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8,result.horizon=10}--> |
+| 2 | 10 | INT8 with BF16 down projections and split-KV | end-to-end | 69.91 | 69.89–70.00 | 70.04 | 47.70 | 21.80 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-selective,result.horizon=10}--> |
+| 2 | 10 | Tuned BF16 | prepared | 79.54 | 79.54–79.62 | 79.71 | 56.89 | 22.45 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-bf16-prepared,result.horizon=10}--> |
+| 2 | 10 | Corrected INT8 | prepared | 66.79 | 66.74–66.86 | 66.85 | 44.69 | 21.90 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8-prepared,result.horizon=10}--> |
+| 2 | 50 | Tuned BF16 | end-to-end | 84.67 | 84.57–84.78 | 84.78 | 58.13 | 26.10 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-bf16,result.horizon=50}--> |
+| 2 | 50 | Corrected INT8 | end-to-end | 75.28 | 75.25–75.31 | 75.39 | 48.72 | 26.11 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8,result.horizon=50}--> |
+| 2 | 50 | Tuned BF16 | prepared | 84.04 | 84.03–84.11 | 84.21 | 57.94 | 25.90 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-bf16-prepared,result.horizon=50}--> |
+| 2 | 50 | Corrected INT8 | prepared | 74.97 | 74.86–75.00 | 75.08 | 48.59 | 26.13 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c2_fuseexpert_knvlm_ab-int8-prepared,result.horizon=50}--> |
+| 3 | 50 | Tuned BF16 | end-to-end | 106.26 | 106.24–106.34 | 106.37 | 79.27 | 26.51 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c3_fuseexpert_knvlm_ab-bf16,result.horizon=50}--> |
+| 3 | 50 | Corrected INT8 | end-to-end | 94.03 | 94.02–94.10 | 94.18 | 67.11 | 26.44 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c3_fuseexpert_knvlm_ab-int8,result.horizon=50}--> |
+| 3 | 50 | Tuned BF16 | prepared | 106.03 | 106.03–106.08 | 106.14 | 79.40 | 26.45 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c3_fuseexpert_knvlm_ab-bf16-prepared,result.horizon=50}--> |
+| 3 | 50 | Corrected INT8 | prepared | 93.62 | 93.58–93.69 | 93.71 | 67.03 | 26.41 | official | `e1e7206` <!--row:{name=mlx_pi05_bfloat16_s10_c3_fuseexpert_knvlm_ab-int8-prepared,result.horizon=50}--> |
 
 ### Calibration setup
 
@@ -292,76 +280,65 @@ flock "$lock" env -u LIBERO_MAX_TASKS -u LIBERO_TASK_IDS -u LIBERO_VIDEO_FULL -u
 
 ## Historical experiments
 
-The original all-projection W8A8 configuration, operator microbenchmarks, early BF16 sweeps and earlier FlashRT comparisons are archived by workload and source revision. They include rejected attempts and kernels superseded by the shipped configurations. In particular, the original W8A8 vision path increased action error, and full-expert KN layout and row padding lost against their interleaved controls. The retained comparison below uses one sweep for all backends. [Record index](../results/README.md) · [Original experiments and reproduction commands](https://github.com/noahjohnson0/openpi-mac/blob/9d4f9de/docs/PERF.md#initial-all-projection-w8a8-experiment)
+The original all-projection W8A8 configuration, operator microbenchmarks, early BF16 sweeps and earlier FlashRT comparisons are archived by workload and source revision. They include rejected attempts and kernels superseded by the shipped configurations. In particular, the original W8A8 vision path increased action error, and full-expert KN layout and row padding lost against their interleaved controls. The retained comparison below times both BF16 backends in one sweep. [Record index](../results/README.md) · [Original experiments and reproduction commands](https://github.com/noahjohnson0/openpi-mac/blob/9d4f9de/docs/PERF.md#initial-all-projection-w8a8-experiment)
 
-## Matched corrected INT8 and FlashRT Metal sweep
+## Matched BF16 MLX and FlashRT Metal sweep
 
-All four policies ran in the same locked sweep on the 40-core M5 Max Mac Studio at
+<!--src FX=results/flashrt_int8_matched.jsonl{label=official}-->The tuned MLX BF16 policy and FlashRT's BF16 mode ran in the same locked sweep on the 40-core M5 Max Mac Studio at
 `3dbaf51`, with MLX and mlx-metal 0.32.5. The table uses 10 flow steps, five warmups
-and 30 timed calls per run. Within each shape, the driver rotates the four backends
+and 30 timed calls per run. Within each shape, the driver rotates the backends
 and both timing boundaries over three rounds. Each cell shows the median of the
 three official run medians, the range of those medians, and the median p90, all
-in milliseconds. Rejected attempts are in the same record file.
+in milliseconds. The sweep retained 72<!--rec:FX:count(name)--> official runs. Rejected attempts are in the same record file.
+The record also holds INT8 rows for MLX and FlashRT. The two INT8 modes quantize different sets of layers, so their timings do not measure the same work and are not published here.
 [Timing and action-error records](../results/flashrt_int8_matched.jsonl)
 
-All backends start from the same hashed `pi05_base` checkpoint and seed-zero
+Both backends start from the same hashed `pi05_base` checkpoint and seed-zero
 images, token IDs, and noise. End-to-end time includes pixel normalization,
 tokenization, embeddings, input staging, the synchronized GPU forward pass,
 and raw CPU actions. Prepared time starts with normalized host pixels, host
 language embeddings, state and noise. The prepared MLX call submits prefix work
 asynchronously and synchronizes on the resulting actions. The packed tuned BF16
-control uses the same setting at all three shapes. Corrected MLX INT8 uses
-grouped Gemma down projections and split-KV attention at horizon 10. At horizon
-50 it uses BF16 down projections and packed attention. Both FlashRT modes use the same native build. The INT8 mode uses shape-matched synthetic calibration. [FlashRT build and calibration driver](../bench/compare_flashrt_smoothquant.py)
+control uses the same setting at all three shapes. [FlashRT build driver](../bench/compare_flashrt_smoothquant.py)
+
+<!--table results/flashrt_int8_matched.jsonl{label=official}
+cols: - | - | - | {result.boundary=end-to-end} median(result.median_ms), min(result.median_ms), max(result.median_ms), median(result.p90_ms) | {result.boundary=prepared} median(result.median_ms), min(result.median_ms), max(result.median_ms), median(result.p90_ms)
+cmp: group=result.cams,result.horizon vary=result.backend
+-->
 
 | Cams | Horizon | Backend | End-to-end p50 (range), p90 | Prepared p50 (range), p90 |
 |---:|---:|---|---:|---:|
-| 2 | 10 | Tuned MLX BF16 | 79.83 (79.79–79.84), 79.94 | 78.35 (78.26–78.42), 78.56 |
-| 2 | 10 | Corrected MLX INT8 | 67.07 (67.02–67.08), 67.12 | 65.38 (65.38–65.43), 65.46 |
-| 2 | 10 | FlashRT BF16 | 89.76 (89.76–89.76), 89.79 | 89.46 (89.45–89.46), 89.49 |
-| 2 | 10 | FlashRT INT8 | 67.40 (67.40–67.40), 67.45 | 67.11 (67.09–67.11), 67.15 |
-| 2 | 50 | Tuned MLX BF16 | 84.50 (84.49–84.58), 84.66 | 83.17 (83.12–83.28), 83.34 |
-| 2 | 50 | Corrected MLX INT8 | 75.17 (75.14–75.19), 75.28 | 73.69 (73.65–73.71), 73.84 |
-| 2 | 50 | FlashRT BF16 | 115.31 (115.30–115.32), 115.38 | 114.92 (114.92–114.93), 114.98 |
-| 2 | 50 | FlashRT INT8 | 83.53 (83.53–83.55), 83.57 | 83.14 (83.13–83.15), 83.20 |
-| 3 | 50 | Tuned MLX BF16 | 106.33 (106.29–106.37), 106.52 | 104.60 (104.53–104.80), 104.77 |
-| 3 | 50 | Corrected MLX INT8 | 93.92 (93.90–93.97), 94.07 | 92.12 (92.10–92.21), 92.31 |
-| 3 | 50 | FlashRT BF16 | 144.53 (144.53–144.54), 144.61 | 143.98 (143.98–143.98), 144.10 |
-| 3 | 50 | FlashRT INT8 | 106.32 (106.31–106.34), 106.39 | 105.79 (105.78–105.79), 105.84 |
-
-Corrected MLX INT8 had the lowest median in both boundaries at all three shapes.
-At two cameras and horizon 10, its end-to-end median was 0.33 ms lower than
-FlashRT INT8 and its prepared median was 1.73 ms lower. The two INT8 run
-ranges were disjoint within each boundary at that shape. The sweep retained 72 official runs and
-28 contended attempts.
+| 2 | 10 | Tuned MLX BF16 | 79.83 (79.79–79.84), 79.94 | 78.35 (78.26–78.42), 78.56 <!--row:{result.cams=2,result.horizon=10,result.backend=mlx-bf16}--> |
+| 2 | 10 | FlashRT BF16 | 89.76 (89.76–89.76), 89.79 | 89.46 (89.45–89.46), 89.49 <!--row:{result.cams=2,result.horizon=10,result.backend=flashrt-bf16}--> |
+| 2 | 50 | Tuned MLX BF16 | 84.50 (84.49–84.58), 84.66 | 83.17 (83.12–83.28), 83.34 <!--row:{result.cams=2,result.horizon=50,result.backend=mlx-bf16}--> |
+| 2 | 50 | FlashRT BF16 | 115.31 (115.30–115.32), 115.38 | 114.92 (114.92–114.93), 114.98 <!--row:{result.cams=2,result.horizon=50,result.backend=flashrt-bf16}--> |
+| 3 | 50 | Tuned MLX BF16 | 106.33 (106.29–106.37), 106.52 | 104.60 (104.53–104.80), 104.77 <!--row:{result.cams=3,result.horizon=50,result.backend=mlx-bf16}--> |
+| 3 | 50 | FlashRT BF16 | 144.53 (144.53–144.54), 144.61 | 143.98 (143.98–143.98), 144.10 <!--row:{result.cams=3,result.horizon=50,result.backend=flashrt-bf16}--> |
 
 The driver checks that the end-to-end and prepared paths return exactly the
 same actions within each policy before timing. The errors below use those
 timed configurations over all 32 raw action channels and the seed-zero FP32
-reference with TF32 disabled. Closed-loop acceptance applies to the separate
-horizon-10 `pi05_libero` configuration.
-[Closed-loop acceptance](#closed-loop-acceptance)
+reference with TF32 disabled.
 
-| Cams | Horizon | Backend | Cosine vs BF16 | Rel. RMS vs BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
+<!--table results/flashrt_int8_matched.jsonl{label=official}
+cols: - | - | - | {result.boundary=end-to-end} same(result.accuracy.mlx_bf16.cos) | {result.boundary=end-to-end} same(result.accuracy.mlx_bf16.rel_rms)*100 | {result.boundary=end-to-end} same(result.accuracy.fp32.cos) | {result.boundary=end-to-end} same(result.accuracy.fp32.rel_rms)*100
+cmp: group=result.cams,result.horizon vary=result.backend
+-->
+
+| Cams | Horizon | Backend | Cosine vs MLX BF16 | Rel. RMS vs MLX BF16 | Cosine vs FP32 | Rel. RMS vs FP32 |
 |---:|---:|---|---:|---:|---:|---:|
-| 2 | 10 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999962 | 0.93% |
-| 2 | 10 | Corrected MLX INT8 | 0.999701 | 2.51% | 0.999811 | 1.96% |
-| 2 | 10 | FlashRT BF16 | 0.999982 | 0.73% | 0.999956 | 0.94% |
-| 2 | 10 | FlashRT INT8 | 0.999413 | 3.67% | 0.999626 | 2.91% |
-| 2 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999073 | 4.71% |
-| 2 | 50 | Corrected MLX INT8 | 0.999688 | 2.68% | 0.999458 | 3.40% |
-| 2 | 50 | FlashRT BF16 | 0.999915 | 1.37% | 0.999315 | 3.97% |
-| 2 | 50 | FlashRT INT8 | 0.996493 | 9.13% | 0.997755 | 7.00% |
-| 3 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999900 | 1.52% |
-| 3 | 50 | Corrected MLX INT8 | 0.999763 | 2.19% | 0.999802 | 2.02% |
-| 3 | 50 | FlashRT BF16 | 0.999850 | 1.93% | 0.999949 | 1.06% |
-| 3 | 50 | FlashRT INT8 | 0.997054 | 7.86% | 0.997680 | 6.93% |
+| 2 | 10 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999962 | 0.93% <!--row:{result.cams=2,result.horizon=10,result.backend=mlx-bf16}--> |
+| 2 | 10 | FlashRT BF16 | 0.999982 | 0.73% | 0.999956 | 0.94% <!--row:{result.cams=2,result.horizon=10,result.backend=flashrt-bf16}--> |
+| 2 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999073 | 4.71% <!--row:{result.cams=2,result.horizon=50,result.backend=mlx-bf16}--> |
+| 2 | 50 | FlashRT BF16 | 0.999915 | 1.37% | 0.999315 | 3.97% <!--row:{result.cams=2,result.horizon=50,result.backend=flashrt-bf16}--> |
+| 3 | 50 | Tuned MLX BF16 | 1.000000 | 0.00% | 0.999900 | 1.52% <!--row:{result.cams=3,result.horizon=50,result.backend=mlx-bf16}--> |
+| 3 | 50 | FlashRT BF16 | 0.999850 | 1.93% | 0.999949 | 1.06% <!--row:{result.cams=3,result.horizon=50,result.backend=flashrt-bf16}--> |
 
 ### Reproduce the matched sweep
 
 Use the base checkpoint, tokenizer and base calibration from
 [calibration setup](#calibration-setup). The official run used the
-INT8-enabled FlashRT build at `b774cc11bb866e1a593581ba889645b184c9f5e1`.
+FlashRT build at `b774cc11bb866e1a593581ba889645b184c9f5e1`.
 
 ```bash
 git switch --detach 3dbaf51
@@ -392,52 +369,59 @@ flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" \
 
 Development runs varied the number of flow steps, image-token retention, Hadamard down projections and expert kernels. Shortening the flow schedule reduced latency and increased action error. The Hadamard and alternative expert experiments retain their unsuccessful variants. The final interleaved sweep used explicit flags before the server acquired its preset. [Individual timing and accuracy records](../results/README.md) · [Final development sweep](../results/speed_next_final_timing.jsonl) · [Fixed-input accuracy](../results/speed_next_final_accuracy.jsonl) · [Original experiment commands](https://github.com/noahjohnson0/openpi-mac/blob/9d4f9de/docs/PERF.md#flow-steps-and-inference-kernel-experiments)
 
-### Closed-loop qualification
+### Closed-loop rollouts used for selection
 
-Each row uses 500 LIBERO-10 episodes, with 50 trials per task and a fresh
-run of the same checkpoint, calibration, initial states and seeds. A
-candidate qualifies when its 95% Wilson interval overlaps the ten-step
-control's interval. Fixture timing and relative RMS are reported separately
-above. The control uses the same tuned configuration as the unmodified
+Each row uses 500 LIBERO-10 episodes, with 50 trials per task, the same
+checkpoint, calibration, initial states and seeds. The candidate rows are
+fresh runs at `f6f1ae8`. The two control rows are the earlier runs of the
+10-step configuration at `31e5462` and `08edb4c`; the control was not rerun
+alongside the candidates. These
+episodes were used to screen the candidates and to select the fast preset,
+so the rows do not estimate success after selection. Fixture timing and
+relative RMS are reported separately above. The control uses the same tuned configuration as the unmodified
 path in the sweeps. The control and the candidates resolve to the same
 simulator environment with Python 3.8.20, MuJoCo 3.2.3, RoboSuite 1.4.1,
 PyTorch 1.11.0, NumPy 1.22.4, Numba 0.58.1 and openpi-client 0.1.0.
 [Control record](../results/libero_int8.jsonl) · [Candidate records](../results/speed_next_rollouts.jsonl)
 
-| Variant | Successes | Success rate | 95% Wilson interval | Qualification | Measured revision |
-|---|---:|---:|---:|---|---|
-| 10-step control | 473/500 | 94.6% | 92.26–96.26% | Control | `08edb4c` |
-| 5 flow steps | 459/500 | 91.8% | 89.06–93.90% | Overlaps control | `f6f1ae8` |
-| 2 flow steps | 457/500 | 91.4% | 88.62–93.55% | Overlaps control | `f6f1ae8` |
-| 1 flow step | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
-| 75% image tokens | 463/500 | 92.6% | 89.97–94.58% | Overlaps control | `f6f1ae8` |
-| oMLX affine8 | 465/500 | 93.0% | 90.42–94.92% | Overlaps control | `f6f1ae8` |
-| 1 step + 75% image tokens + oMLX affine8 | 464/500 | 92.8% | 90.19–94.75% | Overlaps control | `f6f1ae8` |
+<!--table results/speed_next_rollouts.jsonl
+cols: - | result.successes, result.episodes | result.success_rate*100 | result.wilson95[0]*100, result.wilson95[1]*100 | -
+-->
 
-Per-task outcomes still vary. The two-moka-pot task completed 35/50, 28/50, 28/50 and 30/50 episodes at 10, 5, 2 and 1 steps, respectively.
+| Variant | Successes | Success rate | 95% Wilson interval | Measured revision |
+|---|---:|---:|---:|---|
+| 10-step control | 460/500 | 92.0% | 89.29–94.07% | `31e5462` <!--row:results/libero_int8.jsonl{name=libero_libero_10_mlx_grouped_int8}--> |
+| 10-step control | 473/500 | 94.6% | 92.26–96.26% | `08edb4c` <!--row:results/libero_int8.jsonl{name=libero_libero_10_shipped_int8}--> |
+| 5 flow steps | 459/500 | 91.8% | 89.06–93.90% | `f6f1ae8` <!--row:{name=libero_libero_10_int8_steps5}--> |
+| 2 flow steps | 457/500 | 91.4% | 88.62–93.55% | `f6f1ae8` <!--row:{name=libero_libero_10_int8_steps2}--> |
+| 1 flow step | 463/500 | 92.6% | 89.97–94.58% | `f6f1ae8` <!--row:{name=libero_libero_10_int8_steps1}--> |
+| 75%<!--rec:protocol.inference_argv[21]*100--> image tokens | 463/500 | 92.6% | 89.97–94.58% | `f6f1ae8` <!--row:{name=libero_libero_10_prune_keep75}--> |
+| oMLX affine8 | 465/500 | 93.0% | 90.42–94.92% | `f6f1ae8` <!--row:{name=libero_libero_10_expert_omlx}--> |
+| 1 step + 75%<!--rec:protocol.inference_argv[21]*100--> image tokens + oMLX affine8 | 464/500 | 92.8% | 90.19–94.75% | `f6f1ae8` <!--row:{name=libero_libero_10_combo-steps1-prune-expert}--> |
+
 
 
 
 ### Opt-in fast preset
 
-The preset uses one flow step, 75% image token retention and the oMLX affine8
+<!--src FC=results/fast_head_timing.jsonl{label=official,name=mlx_pi05_bfloat16_s10_c2_ab-head-control}--><!--src FF=results/fast_head_timing.jsonl{label=official,name=mlx_pi05_bfloat16_s1_c2_ab-head-fast}-->The preset uses one flow step, 75%<!--rec:FF:result.image_keep_ratio*100--> image token retention and the oMLX affine8
 expert with tuned MLX, split-K/V expert attention and calibrated grouped INT8
 Gemma prefill. On the M5 Max Mac Studio, the matched median end-to-end latency
-fell from **66.88 to 41.30 ms (−38.2%)** using the shipped `--fast` flag. Both policies used the same two-camera,
+fell from **66.88<!--rec:FC:median(result.median_ms)--> to 41.30 ms<!--rec:FF:median(result.median_ms)--> (−38.2%<!--rec:pct(median(FF.result.median_ms), median(FC.result.median_ms))-->)** using the shipped `--fast` flag.<!--cmp:FC,FF vary=result.num_steps,result.steps,result.prefix_tokens,result.image_tokens,result.image_keep_ratio,result.expert_linear--> Both policies used the same two-camera,
 horizon-10 `pi05_libero` input. The control used ten steps, full image retention
 and BF16 expert projections. The boundary starts with CPU inputs and ends
 with raw CPU actions. [Interleaved timing records](../results/fast_head_timing.jsonl)
 
-The explicit preset flags completed **464/500 LIBERO-10 episodes** with a 95% Wilson interval
-of **90.19–94.75%**, overlapping the control's **92.26–96.26%** interval
-(473/500). The success-rate point estimate was **−1.8 percentage points**.
-These episodes informed selection among six candidates. Interval overlap was the screening rule. An independent rollout on unused initial states would be needed to estimate success after selection.
+<!--src FR=results/speed_next_rollouts.jsonl{name=libero_libero_10_combo-steps1-prune-expert}-->The explicit preset flags completed **464/500<!--rec:FR:result.successes;result.episodes--> LIBERO-10 episodes** with a 95% Wilson interval
+of **90.19–94.75%<!--rec:FR:result.wilson95[0]*100;result.wilson95[1]*100-->**.
+These are the episodes on which the preset was selected among six candidates, so
+the count does not estimate success after selection. That needs a rollout on unused initial states.
 [Fast preset rollout](../results/speed_next_rollouts.jsonl) · [Control rollout](../results/libero_int8.jsonl)
 
 The preset changes the numerical behavior of the policy. Mean relative RMS
-action error was **80.59% against 10-step FP32** across the 16 synthetic
+action error was **80.59%<!--rec:results/speed_next_final_accuracy.jsonl{steps=1,inference_argv.21=0.75,inference_argv.23=omlx-affine8}:mean_rel_rms*100--> against 10-step FP32** across the 16<!--rec:results/speed_next_final_accuracy.jsonl{steps=1,inference_argv.21=0.75,inference_argv.23=omlx-affine8}:count(samples)--> synthetic
 fixtures. The rollout interval describes success on the fixed task set.
-[Action-error records](../results/speed_next_final_accuracy.jsonl) · [Rollout protocol and results](#closed-loop-qualification)
+[Action-error records](../results/speed_next_final_accuracy.jsonl) · [Rollout protocol and results](#closed-loop-rollouts-used-for-selection)
 
 On an M5-class Mac, create `.scratch/libero-calibration.safetensors` using
 [calibration setup](#calibration-setup). Use the converted checkpoint and
@@ -482,14 +466,18 @@ The table reports medians across three official runs per configuration,
 with five warmups and 30 timed calls per run. Two contended attempts were
 retained in the record. [Head timing records](../results/fast_head_timing.jsonl)
 
+<!--table results/fast_head_timing.jsonl{label=official}
+cols: - | median(result.median_ms), min(result.median_ms), max(result.median_ms) | median(result.p90_ms) | median(result.prefill_median_ms) | median(result.denoise_median_ms)
+-->
+
 | Configuration | End-to-end p50 (range), ms | p90, ms | Prefill p50, ms | Denoise p50, ms |
 |---|---:|---:|---:|---:|
-| Tuned INT8 control | 66.88 (66.78–66.91) | 66.98 | 44.64 | 21.81 |
-| `--fast` | 41.30 (41.26–41.35) | 41.40 | 39.02 | 1.92 |
+| Tuned INT8 control | 66.88 (66.78–66.91) | 66.98 | 44.64 | 21.81 <!--row:{name=mlx_pi05_bfloat16_s10_c2_ab-head-control}--> |
+| `--fast` | 41.30 (41.26–41.35) | 41.40 | 39.02 | 1.92 <!--row:{name=mlx_pi05_bfloat16_s1_c2_ab-head-fast}--> |
 
 Raw actions were bitwise identical across all 16 inputs. The maximum absolute
-WebSocket action difference was **1.35 × 10⁻⁷**, with aggregate relative RMS
-of **2.41 × 10⁻⁷**. The recorded WebSocket response dtype is float64 at the
+WebSocket action difference was **1.35 × 10⁻⁷<!--rec:results/fast_head_parity.jsonl@1:actions.max_abs-->**, with aggregate relative RMS
+of **2.41 × 10⁻⁷<!--rec:results/fast_head_parity.jsonl@1:actions.relative_rms-->**. The recorded WebSocket response dtype is float64 at the
 reference and float32 on the shipped path, where the normalization stats
 are loaded in float32. [Raw and WebSocket parity records](../results/fast_head_parity.jsonl)
 
@@ -529,12 +517,12 @@ for study in prune down expert gates; do
 done
 ```
 
-The closed-loop follow-up uses the merged 473/500 result as the ten-step
-control. After the step gates, it checks 75% retention and oMLX independently.
+The closed-loop follow-up uses the merged 473/500<!--rec:results/libero_int8.jsonl{name=libero_libero_10_shipped_int8}:result.successes;result.episodes--> result as the ten-step
+control. After the step gates, it checks 75%<!--rec:results/speed_next_rollouts.jsonl{name=libero_libero_10_prune_keep75}:protocol.inference_argv[21]*100--> retention and oMLX independently.
 MXFP8 weights are the fallback expert configuration if oMLX falls outside the
 acceptance interval. It interleaves the control, qualifying settings and
-their combinations. It evaluates combinations that beat the best single
-setting, in ascending median latency order, until one passes the same
+their combinations. It then evaluates combinations of the qualifying
+settings, in ascending median latency order, until one passes the same
 closed-loop gate.
 
 ```bash

@@ -1,8 +1,8 @@
 # Experimental Neural Engine inference
 
-The MLX policy can send selected camera views through an fp16 Core ML SigLIP model. The GPU encodes the remaining views and the runtime rejoins the features in camera order. A separate fixed-shape export can offload part of the Gemma prefix MLP. Core ML runs with `CPU_AND_NE`. Its compute-plan report gives planner assignments and estimated cost. This repository currently has no per-round ANE timing records supporting a speedup. [Vision runtime](../src/openpi_mac/ane/runtime.py) · [Gemma runtime](../src/openpi_mac/ane/gemma.py)
+The MLX policy can send selected camera views through an fp16 Core ML SigLIP model. The GPU encodes the remaining views and the runtime rejoins the features in camera order. A separate fixed-shape export can offload part of the Gemma prefix MLP. Core ML runs with `CPU_AND_NE`. Its compute-plan report gives planner assignments and estimated cost. This repository has no ANE timing records yet. [Vision runtime](../src/openpi_mac/ane/runtime.py) · [Gemma runtime](../src/openpi_mac/ane/gemma.py)
 
-The vision exporter scales LayerNorm inputs by 1/32 to protect fp16 variance from overflow. The rounded epsilon in original activation units is 0.0001220703125, compared with 0.000001 in MLX. The difference matters most for tokens with very small channel variance. The end-to-end tests compare image features and action error on fixed trajectories when weights, reference dumps and exports are installed. [Exporter](../src/openpi_mac/ane/export.py) · [Parity tests](../tests/test_parity.py)
+The vision exporter scales LayerNorm inputs down to protect fp16 variance from overflow, which changes the effective LayerNorm epsilon in original activation units. The change matters most for tokens with very small channel variance. The end-to-end tests compare image features and action error on fixed trajectories when weights, reference dumps and exports are installed. [Exporter](../src/openpi_mac/ane/export.py) · [Parity tests](../tests/test_parity.py)
 
 ## Export and measure
 
