@@ -8,7 +8,8 @@ GELU(gate) * up runs in the gate/up GEMM epilogue, and the residual add in the o
 
 The one deliberate difference is attention: MLX runs maskless head-dim-256 attention unfused (bf16
 scores, softmax, matmul); the engine uses the fused NAX kernel, which keeps scores in float32 and is
-closer to a float32 reference (tests/test_metal_engine.py::test_prefix_attention_matches_mlx).
+closer to a float32 reference (tests/test_metal_engine.py::test_prefix_attention_matches_mlx). Without tensor
+units it runs two dispatches that also keep scores in float32 (kernels/simd/shared_kv_attention.metal).
 """
 
 from __future__ import annotations

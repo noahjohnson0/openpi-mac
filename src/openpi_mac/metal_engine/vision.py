@@ -1,7 +1,7 @@
 """SigLIP So400m/14 vision tower and PaliGemma projector as one Metal program.
 
 Follows the tuned MLX path (`--tuned`: 72-wide heads padded to 96 for the NAX attention kernel, bf16
-GELU). Linear layers are MLX addmm: the bias joins the float accumulator before the one rounding. The
+GELU; without tensor units the heads stay 72 wide for MLX's steel attention kernel). Linear layers are MLX addmm: the bias joins the float accumulator before the one rounding. The
 engine fuses q, k and v into one GEMM whose epilogue writes the padded head layout, the GELU into fc1 and
 the residual adds into out_proj and fc2; each fusion rounds where the separate MLX operations do.
 The projector writes straight into the prefix buffer of the language model.

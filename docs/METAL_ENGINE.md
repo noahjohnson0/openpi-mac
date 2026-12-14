@@ -19,7 +19,7 @@ uv pip install --python .venv/bin/python mlx==0.32.5
 
 ```
 bash native/metal_engine/build.sh            # kernels -> build/pi05.metallib, host -> build/libpi05engine.dylib
-uv run --no-sync pytest tests/test_metal_engine.py     # kernel parity against MLX (M5-class GPU)
+uv run --no-sync pytest tests/test_metal_engine.py tests/test_metal_engine_simd.py     # kernel parity against MLX
 uv run --no-sync python bench/run.py mlx --engine metal --checkpoint ~/.cache/openpi-mac/pi05_libero_mlx_bf16 \
     --cams 2 --horizon 10 --no-discrete-state-input
 bash bench/metal_engine.sh                   # interleaved timing and FP32-referenced action error
@@ -32,12 +32,26 @@ attention other than split-KV and LeRobot preprocessing, and does not implement 
 `--fused-vlm-norm`, `--fused-expert-residual` and the SigLIP GELU flags have no effect on it.
 
 `bench/metal_engine.sh` also needs `flock` (`brew install flock`), the converted FP32 checkpoint
-`~/.cache/openpi-mac/pi05_libero` and the INT8 calibration file for its MLX control, at
-`.scratch/libero-calibration.safetensors` or `OPENPI_MAC_LIBERO_CALIBRATION`.
+`~/.cache/openpi-mac/pi05_libero` (or `OPENPI_MAC_FP32_CHECKPOINT`) and, on GPUs with tensor units, the INT8
+calibration file for its MLX control, at `.scratch/libero-calibration.safetensors` or
+`OPENPI_MAC_LIBERO_CALIBRATION`.
 
-The kernels need the Metal 4 tensor API and a GPU with tensor units (M5 family). Fast math stays off
-in the build: fused elementwise epilogues only reproduce MLX's bf16 rounding sequence without
-reassociation.
+Building needs the Metal toolchain of Xcode 26.2 or later. The build fixes the deployment target at macOS 26.2:
+for an older target the tensor kernels compile without a warning and return wrong results. Fast math stays off:
+fused elementwise epilogues only reproduce MLX's bf16 rounding sequence without reassociation.
+
+### Two kernel sets
+
+`build.sh` writes two Metal libraries, and the host picks one at run time from the GPU family:
+
+| GPU | Library | Matrix products |
+|---|---|---|
+| Apple family 10 and later (M5) | `pi05.metallib` | Metal 4 tensor operations on the GPU's tensor units |
+| Earlier families (tested on M4 Pro and M4 Max) | `pi05_simd.metallib` | `simdgroup_matrix` 8x8 blocks on the shader cores |
+
+`OPENPI_MAC_METAL_KERNELS=simd` forces the second set on an M5. `bench/run.py` records the set it ran as
+`kernels`. Both sets share the host, the stages and the normalization kernels. Weight layout, GEMMs and
+attention dispatches differ.
 
 ## Layout
 
@@ -46,6 +60,7 @@ reassociation.
 | Host | `host/engine.mm` | Buffers, pipelines with function constants, recorded programs replayed as serial or concurrent compute encoders; GPU start/end times per run |
 | GEMMs | `kernels/gemm.metal`, `gemm_thin.metal`, `gemm_f32.metal` | MLX's NAX loops (vendored, MIT) with fused epilogues; float32 TF32 path for the action projections |
 | Attention | `kernels/attention.metal` | MLX NAX full attention kernels; softmax phase of the action expert's attention |
+| Without tensor units | `kernels/simd/`, `simd.py` | GEMM on weights packed in 32-column panels, SigLIP attention (MLX's steel kernel, vendored, MIT), two-dispatch attention for the prefix and the expert |
 | Norms | `kernels/norms.metal` | Gemma RMSNorm / adaptive RMSNorm with the gated residual; LayerNorm |
 | Other | `rope.metal`, `vision.metal`, `activations.h` | RoPE, patch embedding, GELU and its bf16 lookup table |
 | Stages | `vision.py`, `prefill.py`, `expert.py`, `engine.py` | Record each stage into one program per (cameras, prompt length) |
@@ -225,6 +240,15 @@ exceptions:
 No test compares a whole chunk with MLX; the action-error table is the end-to-end check. Fusions round where
 the separate MLX operations round: GELU(gate)·up in the gate/up epilogue, residual adds in the output
 projections, q/k/v + RoPE + KV-cache write in the fused projections of the prefix and the expert, bias in the SigLIP linears.
+
+### Without tensor units
+
+`tests/test_metal_engine_simd.py` makes the same comparison for the second kernel set on a GPU without tensor
+units; on an M5 only its tests against exact arithmetic run. The GEMMs follow
+the steel GEMM that MLX 0.32.5 runs on Pro and Max GPUs, including its split of K into partitions, and the prefix and SigLIP GEMMs are
+bit-exact. The exceptions are the same kind as above: the expert's few-row GEMMs, held to a tolerance because MLX sends them to a
+matrix-vector kernel with another summation order, and the prefix and expert attention, compared with a float64 reference.
+The action projections are plain float32, because MLX has no TF32 path there.
 
 Known differences from MLX:
 
