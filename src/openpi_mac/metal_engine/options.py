@@ -1,7 +1,8 @@
-"""Scheduling and kernel choices of the Metal engine that do not change its outputs.
+"""Scheduling and kernel choices of the Metal engine.
 
 Each field is one optimization that `bench/run.py --engine-option NAME=VALUE` can switch for an A/B run.
-The defaults are what the policy server runs.
+The defaults are what the policy server runs. Every option gives the same output bits except `fused_norm` and
+`score_attention`, which round intermediate values differently.
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ class EngineOptions:
     concurrent: bool = False
     # Megabytes of upcoming expert weights read into the system-level cache during each denoise attention.
     prefetch_mb: float = 0.0
-
     # Apply the expert's gated residual and adaptive RMSNorm inside the projections around them.
     fused_norm: bool = False
     # Run the denoise attention as float32 scores, then softmax times values with this many simdgroups

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import dataclasses
 from pathlib import Path
 import statistics
 import sys
@@ -64,7 +65,7 @@ def model_work(cfg: dict, cams: int, text: int, horizon: int, steps: int) -> dic
     }
 
 
-def operation_work(cfg: dict, cams: int, text: int, horizon: int, steps: int) -> dict:
+def operation_work(cfg: dict, cams: int, text: int, horizon: int, steps: int, fused_qkv: bool) -> dict:
     """(FLOPs, weight bytes) of each projection and attention over the whole chunk, keyed like the
     engine's dispatch roles."""
     v, g, e = cfg["vision"], cfg["vlm"], cfg["expert"]
@@ -83,7 +84,9 @@ def operation_work(cfg: dict, cams: int, text: int, horizon: int, steps: int) ->
         "vision.qkv": proj(img, 3 * w, w, nv), "vision.o": proj(img, w, w, nv),
         "vision.fc1": proj(img, f, w, nv), "vision.fc2": proj(img, w, f, nv),
         "vision.attention": (4 * img * (img // cams) * w * nv, 0),
-        "prefill.q": proj(prefix, q, gw, ng - 1), "prefill.kv": proj(prefix, 2 * kv, gw, ng),
+        # The last layer has no q. With fused_qkv the other layers project q, k and v together.
+        "prefill.qkv": proj(prefix, q + 2 * kv, gw, ng - 1),
+        "prefill.q": proj(prefix, q, gw, ng - 1), "prefill.kv": proj(prefix, 2 * kv, gw, 1 if fused_qkv else ng),
         "prefill.o": proj(prefix, gw, q, ng - 1), "prefill.gate_up": proj(prefix, 2 * gf, gw, ng - 1),
         "prefill.down": proj(prefix, gw, gf, ng - 1),
         "prefill.attention": (4 * prefix * prefix * q * (ng - 1), 0),
@@ -203,13 +206,17 @@ def main():
     ap.add_argument("--horizon", type=int, default=10)
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--engine-option", action="append", metavar="NAME=VALUE",
+                    help="override one engine option (openpi_mac/metal_engine/options.py)")
     ap.add_argument("--out", type=Path, default=harness.RESULTS / "metal_engine_roofline.jsonl")
     args = ap.parse_args()
 
     from openpi_mac.metal_engine.engine import Pi05Engine
+    from openpi_mac.metal_engine.options import EngineOptions
 
     before = harness.system_snapshot()
-    engine = Pi05Engine(args.checkpoint, cameras=args.cams, horizon=args.horizon, steps=args.steps)
+    engine = Pi05Engine(args.checkpoint, cameras=args.cams, horizon=args.horizon, steps=args.steps,
+                        options=EngineOptions.parse(args.engine_option))
     peaks = measure_peaks(engine.ctx)
     prof = profile_engine(engine, args.cams, args.text, args.reps)
     work = model_work(engine.ck.config, args.cams, args.text, args.horizon, args.steps)
@@ -234,7 +241,7 @@ def main():
               f"floor {floor:6.2f} ms ({s['bound']})  achieved {s['achieved_tflops']:5.1f} TFLOPS "
               f"{s['achieved_gbps']:6.1f} GB/s  {100 * s['fraction_of_floor']:5.1f}% of floor")
     for name, (flops, nbytes) in operation_work(engine.ck.config, args.cams, args.text, args.horizon,
-                                                 args.steps).items():
+                                                 args.steps, engine.options.prefix_qkv).items():
         stage, op = name.split(".", 1)
         entry = prof["stages"][stage]["operations"].get(op)
         if entry is None:
@@ -254,6 +261,7 @@ def main():
               "horizon": args.horizon, "steps": args.steps, "input_seed": 0, "noise_seed": 0,
               "boundary": "GPU time of the recorded engine program (no host work)", "peaks": peaks,
               "floor_ms": round(floor_total, 3), **prof,
+              "engine_options": dataclasses.asdict(engine.options),
               "metal_library": harness.checkpoint_id(engine.ctx.library_path)}
     harness.record("metal_engine_roofline", result, before, harness.system_snapshot(), args.out)
 
