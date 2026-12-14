@@ -2,10 +2,11 @@
 
 The standard LIBERO client pauses simulation while π0.5 generates a chunk, then executes five actions.
 A real-time controller has a fixed control period and must keep applying actions during inference.
-[Real-Time Chunking (RTC)](https://arxiv.org/html/2506.07339v2) uses the existing policy to generate a
-new chunk conditioned on actions that are already committed or likely to be executed.
+[Real-Time Chunking (RTC)](https://arxiv.org/html/2506.07339v2), published by Physical Intelligence
+(Black, Galliker and Levine), uses the existing policy to generate a new chunk conditioned on actions
+that are already committed or likely to be executed. This repository implements it for the MLX π0.5 policy.
 
-The shipped client supports synchronous, fixed-delay, measured-delay and paper-aligned schedules. The historical campaigns used earlier implementations. Current functional checks cover the WebSocket and policy paths. [Client](../scripts/libero_realtime.py) · [Recorded checks](../results/rtc_validation.jsonl)
+The shipped client supports synchronous, fixed-delay, measured-delay and paper-aligned schedules. [Current LIBERO measurements](#current-measurements) are below; the historical campaigns used earlier implementations. Functional checks cover the WebSocket and policy paths. [Client](../scripts/libero_realtime.py) · [Recorded checks](../results/rtc_validation.jsonl)
 
 ## Evaluation protocol
 
@@ -132,7 +133,113 @@ still uses the OpenPI checkpoint and its own preprocessing.
 
 ## Results
 
-### Raw records and provenance
+### Current measurements
+
+The policy is `pi05_libero` converted to bf16, with bf16 SigLIP GELU, two camera views, horizon 10 and
+ten flow steps, on a 40-GPU-core M5 Max Mac Studio with 128 GiB of memory.
+
+#### Policy latency
+
+Plain and RTC-guided sampling were timed in alternating pairs on one fixed input and noise: 30 timed
+pairs after 5 warmup pairs, with forecast delay 2, overlap 5 and guidance weight 5. The RTC sampler
+also differentiates the action expert at each flow step. The boundary is `ServedPolicy.infer`, through
+action materialization.
+
+<!--table results/rtc-current/realtime_inference.jsonl
+-->
+| Sampler | Prefill median (ms) | Denoise median (ms) | Inference median (ms) |
+| --- | --- | --- | --- |
+| Plain | 57.73<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.prefill_ms)--> | 27.03<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.denoise_ms)--> | 85.16<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.plain.infer_ms)--> |
+| RTC guided | 57.69<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.prefill_ms)--> | 82.74<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.denoise_ms)--> | 140.88<!--rec:results/rtc-current/realtime_inference.jsonl:median(calls.rtc.infer_ms)--> |
+
+The timing process, which served both samplers, had a peak device memory of 7.46 GB<!--rec:results/rtc-current/realtime_inference.jsonl:peak_mem_gb--> and
+6.95 GB<!--rec:results/rtc-current/realtime_inference.jsonl:active_mem_gb--> active after the timed calls, with 6.95 GB<!--rec:results/rtc-current/realtime_inference.jsonl:memory.weight_gb--> of model weights.
+
+#### LIBERO rollouts
+
+Each row is 20 episodes: 10 tasks of one suite with two trials each, in the same task and initial-state
+order, with client seed 7 and server seed 0. The client replans every 5 simulator steps. Synchronous
+rows pause simulation during inference. Naive rows run inference in the background and switch to each
+reply without a prefix. RTC rows also send the committed prefix. Hold steps count control steps with no
+buffered action left. Stale replies arrived after their whole chunk had elapsed.
+
+In fixed-delay rows each reply takes effect after the stated number of simulator steps.
+
+<!--table results/rtc-current/realtime_runs.jsonl{phase=fixed}
+cols: - | - | - | sum(episodes.success),count(episodes.success) | wilson_lo(sum(episodes.success),count(episodes.success))*100,wilson_hi(sum(episodes.success),count(episodes.success))*100 | sum(episodes.hold_steps) | sum(episodes.stale_chunks)
+-->
+| Suite | Strategy | Delay steps | Successes | 95% Wilson (%) | Hold steps | Stale replies |
+| --- | --- | --- | --- | --- | --- | --- |
+| libero_10 | Synchronous | 0 | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_10-sync-0}--> |
+| libero_10 | Naive | 0 | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_10-naive-0}--> |
+| libero_10 | RTC | 0 | 19/20 | 76.39–99.11 | 0 | 0 <!--row:{run_id=libero_10-rtc-0}--> |
+| libero_10 | Naive | 2 | 18/20 | 69.90–97.21 | 0 | 0 <!--row:{run_id=libero_10-naive-2}--> |
+| libero_10 | RTC | 2 | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_10-rtc-2}--> |
+| libero_10 | Naive | 4 | 19/20 | 76.39–99.11 | 0 | 0 <!--row:{run_id=libero_10-naive-4}--> |
+| libero_10 | RTC | 4 | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_10-rtc-4}--> |
+| libero_10 | Naive | 6 | 12/20 | 38.66–78.12 | 2636 | 0 <!--row:{run_id=libero_10-naive-6}--> |
+| libero_10 | RTC | 6 | 11/20 | 34.21–74.18 | 2798 | 0 <!--row:{run_id=libero_10-rtc-6}--> |
+| libero_10 | Naive | 8 | 0/20 | 0.00–16.11 | 7640 | 0 <!--row:{run_id=libero_10-naive-8}--> |
+| libero_10 | RTC | 8 | 0/20 | 0.00–16.11 | 7640 | 0 <!--row:{run_id=libero_10-rtc-8}--> |
+| libero_spatial | Synchronous | 0 | 18/20 | 69.90–97.21 | 0 | 0 <!--row:{run_id=libero_spatial-sync-0}--> |
+| libero_spatial | Naive | 0 | 18/20 | 69.90–97.21 | 0 | 0 <!--row:{run_id=libero_spatial-naive-0}--> |
+| libero_spatial | RTC | 0 | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_spatial-rtc-0}--> |
+| libero_spatial | Naive | 2 | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_spatial-naive-2}--> |
+| libero_spatial | RTC | 2 | 19/20 | 76.39–99.11 | 0 | 0 <!--row:{run_id=libero_spatial-rtc-2}--> |
+| libero_spatial | Naive | 4 | 19/20 | 76.39–99.11 | 0 | 0 <!--row:{run_id=libero_spatial-naive-4}--> |
+| libero_spatial | RTC | 4 | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_spatial-rtc-4}--> |
+| libero_spatial | Naive | 6 | 13/20 | 43.29–81.88 | 1093 | 0 <!--row:{run_id=libero_spatial-naive-6}--> |
+| libero_spatial | RTC | 6 | 12/20 | 38.66–78.12 | 1137 | 0 <!--row:{run_id=libero_spatial-rtc-6}--> |
+| libero_spatial | Naive | 8 | 0/20 | 0.00–16.11 | 3160 | 0 <!--row:{run_id=libero_spatial-naive-8}--> |
+| libero_spatial | RTC | 8 | 0/20 | 0.00–16.11 | 3160 | 0 <!--row:{run_id=libero_spatial-rtc-8}--> |
+
+In measured-delay rows the delay is the number of whole 50 ms<!--spec:scripts/libero_realtime.py--> control periods that elapse before the reply arrives.
+In these rows nearly every reply took 1 step for synchronous and naive and 2 for RTC.
+
+<!--table results/rtc-current/realtime_runs.jsonl{phase=real}
+cols: - | - | sum(episodes.success),count(episodes.success) | wilson_lo(sum(episodes.success),count(episodes.success))*100,wilson_hi(sum(episodes.success),count(episodes.success))*100 | sum(episodes.hold_steps) | sum(episodes.stale_chunks)
+-->
+| Suite | Strategy | Successes | 95% Wilson (%) | Hold steps | Stale replies |
+| --- | --- | --- | --- | --- | --- |
+| libero_10 | Synchronous | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_10-sync-wall}--> |
+| libero_10 | Naive | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_10-naive-wall}--> |
+| libero_10 | RTC | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_10-rtc-wall}--> |
+| libero_spatial | Synchronous | 18/20 | 69.90–97.21 | 0 | 0 <!--row:{run_id=libero_spatial-sync-wall}--> |
+| libero_spatial | Naive | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_spatial-naive-wall}--> |
+| libero_spatial | RTC | 20/20 | 83.89–100.00 | 0 | 0 <!--row:{run_id=libero_spatial-rtc-wall}--> |
+
+The 95% Wilson intervals of the naive and RTC rows overlap for every suite and delay, so these runs do not
+order the two strategies by success. Above a delay of 5 steps the buffered actions run out before the
+reply arrives and the client holds position. In each suite the synchronous fixed-delay, naive zero-delay
+and synchronous measured-delay rows applied identical actions, so they are one set of rollouts.
+
+#### Parity with the upstream client
+
+In one task of each suite the upstream openpi client and this client in synchronous mode applied
+identical action streams: 282<!--rec:results/rtc-current/realtime_runs.jsonl{run_id=libero_10-sync-0-parity}:parity.new_steps--> steps in `libero_10` and 88<!--rec:results/rtc-current/realtime_runs.jsonl{run_id=libero_spatial-sync-0-parity}:parity.new_steps--> steps in `libero_spatial`.
+
+#### Records
+
+A run is official when the source tree was clean, the Mac was on AC power with Low Power Mode off,
+GPU use was at most 5%<!--spec:bench/harness.py--> before the run, and other processes used under
+10%<!--spec:bench/harness.py--> CPU both before and after it. These are samples at the start and end of
+a run. Each row above comes from the last attempt of its run, and every row is official. Runs that were
+first recorded on a busy machine were repeated until official, then repeated again with a harness that
+also notes which processes use the CPU (those names are not published). Parity was repeated whole until all its runs were official. All
+earlier attempts are kept, official or not: each has the success count of the reported run, and each
+fixed-delay and parity attempt has the same action digests. Measured-delay actions depend on wall-clock
+timing. The first `libero_10` RTC measured-delay attempt, on a busy machine, held for
+38<!--rec:results/rtc-current/realtime_runs_superseded.jsonl{run_id=libero_10-rtc-wall,attempt=real}:sum(episodes.hold_steps)-->
+control steps after the second reply of its first episode took 41 control steps; no later attempt of
+that run held. The runs were made at `92259a6`, `096b0c5` and `9449695`; the commits between them leave
+`src/` and `scripts/libero_realtime.py` unchanged. The latency samples
+were taken at `ef086e4`.
+[Reported runs](../results/rtc-current/realtime_runs.jsonl) · [Earlier attempts](../results/rtc-current/realtime_runs_superseded.jsonl) ·
+[Timing samples](../results/rtc-current/realtime_inference.jsonl) ·
+[Environment](../results/rtc-current/realtime_environment.jsonl) ·
+[Summary with latency and delay percentiles](../results/rtc-current/realtime_libero.csv)
+
+### Historical records and provenance
 
 The [rollout records](../results/rtc-historical/realtime_runs.jsonl) contain the original episode
 rows, per-call round-trip latencies and delay steps, action digests, run commands,
@@ -167,6 +274,9 @@ status for new runs.
 
 | Claim | Evidence |
 | --- | --- |
+| Current upstream parity | [Current rollouts](../results/rtc-current/realtime_runs.jsonl), `phase=parity` |
+| Current policy latency | [Current timing samples](../results/rtc-current/realtime_inference.jsonl), `calls.plain` and `calls.rtc` |
+| Current fixed-delay and measured-delay success, holds and stale replies | [Current rollouts](../results/rtc-current/realtime_runs.jsonl), `phase=fixed` and `phase=real` |
 | Upstream parity and identical zero-delay action traces | [Raw rollouts](../results/rtc-historical/realtime_runs.jsonl), `phase=parity` and zero-delay `phase=fixed` |
 | Policy-side overhead and prefill/denoise timings | [Paired timing samples](../results/rtc-historical/realtime_inference.jsonl), `calls.plain` and `calls.rtc` |
 | Fixed-delay and measured-latency success, RTT, holds and stale replies | [Raw rollouts](../results/rtc-historical/realtime_runs.jsonl), `phase=fixed` and `phase=real`; [summary CSV](../results/rtc-historical/realtime_libero.csv) |
@@ -192,7 +302,7 @@ the GPU lock at `348248e`. [Native test report](../results/rtc_native_metal_test
 
 ### Historical timing and rollout evidence
 
-The archive stores action digests. Readers can compare those digests and recompute the timing and rollout summaries. Recreating the actions themselves requires running the policy and simulator. Contemporary idle and power telemetry is missing, and the probes predate the standalone serving path. These RTC benchmarks predate hold-aware prefixes and the initial delay forecast of $H-s$. The new forecast can affect the first ten delay predictions in measured-latency runs, including at low latency. Remeasure latency and closed-loop success on the current executor. The literature tables use different checkpoints or evaluation protocols. [Rollout summary](../results/rtc-historical/realtime_libero.csv) · [Probe summary](../results/rtc-historical/realtime_literature.csv) · [Historical methods](https://github.com/noahjohnson0/openpi-mac/blob/9d4f9de/docs/REALTIME.md#results)
+The archive stores action digests. Readers can compare those digests and recompute the timing and rollout summaries. Recreating the actions themselves requires running the policy and simulator. Contemporary idle and power telemetry is missing, and the probes predate the standalone serving path. These RTC benchmarks predate hold-aware prefixes and the initial delay forecast of $H-s$. The new forecast can affect the first ten delay predictions in measured-latency runs, including at low latency. The current measurements are above. The literature probes use different checkpoints or evaluation protocols. [Rollout summary](../results/rtc-historical/realtime_libero.csv) · [Probe summary](../results/rtc-historical/realtime_literature.csv) · [Historical methods](https://github.com/noahjohnson0/openpi-mac/blob/9d4f9de/docs/REALTIME.md#results)
 
 ## Reproduction
 
@@ -203,7 +313,16 @@ tag, not on `main`. Fetch the tag to inspect them:
 git fetch origin tag archive/rtc-pre-standalone
 ```
 
-Regenerate both CSVs and print the paired timing summaries directly from the
+Regenerate the current summary CSV and timing summary from the committed records:
+
+```bash
+.venv/bin/python bench/rtc_report.py --current \
+  --records results/rtc-current/realtime_runs.jsonl \
+  --timing-records results/rtc-current/realtime_inference.jsonl \
+  --out results/rtc-current/realtime_libero.csv
+```
+
+Regenerate both historical CSVs and print their paired timing summaries from the
 committed evidence. These commands require no checkpoint, GPU or remote logs.
 
 ```bash
@@ -230,7 +349,23 @@ bash scripts/libero_env.sh
 Use `SKIP_VERIFY=1 bash scripts/libero_env.sh` to build without taking
 the GPU lock for the setup smoke test.
 
-For the original M4 Pro protocol use the following phase list. Each output directory must be new. The parity phase
+The current measurements use the following phase list on one machine. Each output directory must be new.
+Repeat a run that was not recorded as official with `--runs` into `<phase>-rerun<N>`, then pack the tree
+and run the `--current` report above on the packed records. The parity phase has no `--runs`; repeat it
+whole. The packer reads one `timing/` directory, so a timing record that is not official needs a new tree.
+
+```bash
+mkdir -p .scratch/realtime-current
+for phase in timing parity smoke fixed real; do
+  flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python -u bench/rtc_eval.py \
+    "$phase" --siglip-bf16-gelu --out ".scratch/realtime-current/$phase"
+done
+flock "${OPENPI_MAC_HOME:-$HOME/.cache/openpi-mac}/gpu.lock" .venv/bin/python -u bench/rtc_eval.py \
+  fixed --siglip-bf16-gelu --runs libero_10-rtc-2 --out .scratch/realtime-current/fixed-rerun1
+.venv/bin/python bench/rtc_pack.py --tree .scratch/realtime-current --machine m5-max --out .scratch/realtime-current/records
+```
+
+For the historical M4 Pro protocol use the following phase list. Each output directory must be new. The parity phase
 starts fresh seed-0 servers for the upstream and synchronous clients and compares the
 SHA-256 of the entire applied action stream, total steps and success.
 
@@ -244,19 +379,18 @@ nohup bash -c '
 ' >.scratch/realtime/queue.log 2>&1 </dev/null &
 ```
 
-For the M5 Max protocol use `timing real` as the phase list. The harness defaults to
+The historical M5 Max protocol used `timing real` as the phase list. The harness defaults to
 `~/.cache/openpi-mac/pi05_libero_mlx_bf16` and
 `~/.cache/openpi-mac/pi05_libero_jax/assets`. The `fixed` and `real` phases default to both
 suites, 10 tasks each and two trials per task. Use `tail -f .scratch/realtime/queue.log` to
-check the run. To repeat the final m5-max validation, use the `parity smoke` phase list with a
-new output directory.
+check the run. The historical M5 Max validation repeat used the `parity smoke` phase list.
 
-For a new run, copy the output trees to the locations below to aggregate the Mac protocols.
+To aggregate a new run of the two historical Mac protocols, copy the output trees to the locations below.
 
 ```bash
 .venv/bin/python bench/rtc_report.py \
   --m4-pro .scratch/rtc-results/m4-pro --m5-max .scratch/rtc-results/m5-max \
-  --out results/rtc-historical/realtime_libero.csv
+  --out .scratch/rtc-results/realtime_libero.csv
 ```
 
 ### Towel wire verification

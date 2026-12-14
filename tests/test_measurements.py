@@ -1,5 +1,6 @@
 """Recompute the published table entries from their committed records."""
 
+import csv
 from collections import Counter
 import json
 import re
@@ -243,6 +244,74 @@ def test_rtc_archive_replays_reported_results(tmp_path, monkeypatch):
             "--records", str(archive / "realtime_runs.jsonl"), "--out", str(out),
         ], cwd=ROOT, check=True)
         assert out.read_bytes() == (archive / name).read_bytes()
+
+
+def test_rtc_current_records_are_official_and_replay_the_summary(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    from rtc_report import summarize_timing
+
+    current = ROOT / "results/rtc-current"
+    runs = records("rtc-current/realtime_runs.jsonl")
+    timing, = records("rtc-current/realtime_inference.jsonl")
+    assert {(r["phase"], r["run_id"]) for r in runs} >= {
+        ("fixed", f"{suite}-{s}-{d}") for suite in ("libero_10", "libero_spatial")
+        for s, d in [("sync", 0)] + [(s, d) for d in (0, 2, 4, 6, 8) for s in ("naive", "rtc")]}
+    for row in runs:
+        assert row["run"]["measurement_status"] == "official", (row["phase"], row["run_id"])
+        assert row["run"]["system_before"]["gpu_util_pct"] == 0 and not row["env"]["git_dirty"]
+        assert row["run"]["returncode"] == 0
+    for path in current.glob("*.jsonl"):
+        assert "/Users/" not in path.read_text() and "top_processes" not in path.read_text(), path.name
+    assert all(r["parity"]["match"] for r in runs if r["phase"] == "parity")
+    assert timing["measurement_status"] == "official"
+    assert timing["peak_mem_gb"] >= timing["active_mem_gb"] > 0 and timing["memory"]["weight_gb"] > 0
+    stats = summarize_timing(timing)
+    assert 0 < stats["plain"]["infer_ms"] < stats["rtc"]["infer_ms"]
+
+    out = tmp_path / "realtime_libero.csv"
+    subprocess.run([
+        sys.executable, str(ROOT / "bench/rtc_report.py"), "--current",
+        "--records", str(current / "realtime_runs.jsonl"),
+        "--timing-records", str(current / "realtime_inference.jsonl"), "--out", str(out),
+    ], cwd=ROOT, check=True, capture_output=True)
+    assert out.read_bytes() == (current / "realtime_libero.csv").read_bytes()
+
+
+def test_rtc_current_attempts_agree_with_the_reported_runs():
+    """What docs/REALTIME.md says about repeated attempts and about overlapping intervals."""
+    runs = records("rtc-current/realtime_runs.jsonl")
+    reported = {(r["phase"], r["run_id"]): r for r in runs}
+    successes = lambda r: sum(e["success"] for e in r["episodes"])
+    digests = lambda r: [e["action_sha256"] for e in r["episodes"]]
+    for old in records("rtc-current/realtime_runs_superseded.jsonl"):
+        new = reported[old["phase"], old["run_id"]]
+        assert successes(old) == successes(new), (old["attempt"], old["run_id"])
+        if old["phase"] in ("fixed", "parity"):
+            assert digests(old) == digests(new), (old["attempt"], old["run_id"])
+    with (ROOT / "results/rtc-current/realtime_libero.csv").open() as handle:
+        cells = {(r["suite"], r["delay_mode"], r["delay_steps"], r["strategy"]): r for r in csv.DictReader(handle)}
+    pairs = [(naive, cells[*key[:3], "rtc"]) for key, naive in cells.items() if key[3] == "naive"]
+    assert len(pairs) == 12
+    for naive, rtc in pairs:
+        assert max(float(naive["wilson95_low"]), float(rtc["wilson95_low"])) <= min(
+            float(naive["wilson95_high"]), float(rtc["wilson95_high"]))
+
+
+    rows = {(r["phase"], r["run_id"]): r for r in runs}
+    for suite in ("libero_10", "libero_spatial"):
+        # Three rows of each suite are one set of rollouts.
+        same = [digests(rows[phase, f"{suite}-{x}"]) for phase, x in
+                (("fixed", "sync-0"), ("fixed", "naive-0"), ("real", "sync-wall"))]
+        assert same[0] == same[1] == same[2]
+        for strategy, usual in (("sync", 1), ("naive", 1), ("rtc", 2)):
+            delays = [d for e in rows["real", f"{suite}-{strategy}-wall"]["episodes"] for d in e["delays"]]
+            assert delays.count(usual) > 0.9 * len(delays), (suite, strategy)
+    held = {r["attempt"]: sum(e["hold_steps"] for e in r["episodes"])
+            for r in [*records("rtc-current/realtime_runs_superseded.jsonl"), rows["real", "libero_10-rtc-wall"]]
+            if r["phase"] == "real" and r["run_id"] == "libero_10-rtc-wall"}
+    assert held.pop("real") and len(held) == 5 and not any(held.values())
 
 
 def test_towel_training_smoke_table():
