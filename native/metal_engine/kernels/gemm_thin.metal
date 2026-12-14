@@ -5,11 +5,16 @@
 // epilogues read the finished block from threadgroup memory:
 //   EPI_STORE     D = bf16(acc)
 //   EPI_RESIDUAL  D = bf16(float(C) + float(bf16(acc)))
+//   EPI_FLOAT     D = acc in float32 (ldd counts floats)
 //   EPI_GELU_MUL  gate and up rows interleaved in blocks of 16; D[:, N/2] = gelu(bf16 g) * bf16 u
 //   EPI_QKV_ROPE  q | k | v projection with q and k rows permuted so that each 32-row block holds 16 dims
 //                 from the first half of a head and the matching 16 from the second half; applies rotary
 //                 position embedding (as mx.fast.rope, non-traditional) and writes q to D and k, v into
 //                 the key and value caches at row `position + r` for r < cache_rows (later rows pad M).
+//   EPI_GATED     state update of the adaptive norm: D = bf16(D + bf16(bf16(acc) * bf16(gate))) in place for rows
+//                 < cache_rows, and the squared sum of each row's 32 updated columns to `squares`
+// With the NORM constant, A is the state itself and is normalized as it is loaded: the adaptive RMSNorm of
+// norms.metal with each row's mean square taken from `squares` (written by the EPI_GATED that updated it).
 #include "common.h"
 #include "activations.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
@@ -32,13 +37,23 @@ constant bool align_N [[function_constant(201)]];
 constant bool align_K [[function_constant(202)]];
 constant int epilogue [[function_constant(300)]];
 
-enum : int { EPI_STORE = 0, EPI_RESIDUAL = 1, EPI_GELU_MUL = 2, EPI_QKV_ROPE = 3 };
+enum : int { EPI_STORE = 0, EPI_RESIDUAL = 1, EPI_GELU_MUL = 2, EPI_QKV_ROPE = 3, EPI_GATED = 8, EPI_FLOAT = 10 };
+
+constant bool norm_c [[function_constant(340)]];
+constant bool NORM = is_function_constant_defined(norm_c) && norm_c;
+constant bool GATED = epilogue == EPI_GATED;
+constant bool SQUARES = NORM || GATED;
+constant int SQUARE_BLOCKS = 32;  // per row: the 1024-wide state in 32-column blocks
 
 template <int UM, int UN, int KS>
 [[kernel, max_total_threads_per_threadgroup(KS * 32)]] void pe_gemm_thin(
     const device bf16* A [[buffer(0)]], const device bf16* B [[buffer(1)]], const device bf16* C [[buffer(2)]],
     device bf16* D [[buffer(3)]], constant ThinParams& p [[buffer(4)]], device bf16* Kc [[buffer(5)]],
-    device bf16* Vc [[buffer(6)]], uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    device bf16* Vc [[buffer(6)]], const device bf16* gelu_table [[buffer(7), function_constant(use_gelu_table)]],
+    const device float* affine [[buffer(8), function_constant(NORM)]],
+    device float* squares [[buffer(9), function_constant(SQUARES)]],
+    const device float* gate [[buffer(10), function_constant(GATED)]], constant float& eps [[buffer(11)]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint3 tid [[threadgroup_position_in_grid]]) {
   using extents_t = metal::dextents<int32_t, 2>;
   using strides_t = metal::array<int32_t, 2>;
@@ -51,7 +66,7 @@ template <int UM, int UN, int KS>
   int m_off = tile_m * TSM, n_off = tile_n * TSN;
   const bool active = (align_M || m_off < M) && (align_N || n_off < N);
   // Epilogues that permute columns need whole, aligned blocks; plain stores may shift the edge block.
-  if (epilogue == EPI_STORE || epilogue == EPI_RESIDUAL) {
+  if (epilogue == EPI_STORE || epilogue == EPI_RESIDUAL || epilogue == EPI_FLOAT) {
     if (!align_M && m_off + TSM > M && M >= TSM) m_off = M - TSM;
     if (!align_N && n_off + TSN > N && N >= TSN) n_off = N - TSN;
   }
@@ -75,6 +90,14 @@ template <int UM, int UN, int KS>
   for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] = 0.0f;
   auto Areg = op.template get_left_input_cooperative_tensor<bf16, bf16, float>();
 
+  float inv_rms[TSM];
+  if (NORM) {
+    for (int r = 0; r < TSM; r++) {
+      const float sum = simd_sum(r < p.cache_rows ? squares[r * SQUARE_BLOCKS + int(lane)] : 0.0f);
+      inv_rms[r] = r < p.cache_rows ? metal::precise::rsqrt(sum / float(K) + eps) : 0.0f;
+    }
+  }
+
   for (int it = 0; it < p.k_iterations; it++) {
     if ((it & 3) == 0) threadgroup_barrier(mem_flags::mem_none);
     const int k = (it * KS + k_group) * BK;
@@ -82,6 +105,13 @@ template <int UM, int UN, int KS>
     if (inside && (align_K || k + BK <= K)) {
       auto a = a_chunk(k);
       Areg.load(a);
+      if (NORM) {
+        for (uint16_t i = 0; i < Areg.get_capacity(); i++) {
+          const auto idx = Areg.get_multidimensional_index(i);
+          const int col = k + int(idx[0]);
+          Areg[i] = bf16(float(Areg[i]) * inv_rms[idx[1]] * (1.0f + affine[col]) + affine[K + col]);
+        }
+      }
       auto b = b_chunk(k);
       op.run(Areg, b, Dacc);
     } else if (inside) {
@@ -116,6 +146,19 @@ template <int UM, int UN, int KS>
   }
   if (k_group != 0 || !active) return;
 
+  if (epilogue == EPI_FLOAT) {
+    using float_tensor_t = metal::tensor<device float, extents_t, metal::tensor_inline>;
+    device float* Df = reinterpret_cast<device float*>(D) + int64_t(m_off) * p.ldd + n_off;
+    float_tensor_t tD(Df, extents_t(cols, rows), strides_t{1, p.ldd});
+    if (inside) {
+      auto d = tD.template slice<TSN, TSM>(0, 0);
+      Dacc.store(d);
+    } else {
+      Dacc.store(tD);
+    }
+    return;
+  }
+
   if (epilogue == EPI_STORE || epilogue == EPI_RESIDUAL) {
     D += int64_t(m_off) * p.ldd + n_off;
     auto Dout = op.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, bf16>();
@@ -145,12 +188,26 @@ template <int UM, int UN, int KS>
   Dacc.store(tBlock);
   simdgroup_barrier(mem_flags::mem_threadgroup);
   const int valid_rows = min(TSM, rows);
+  if (GATED) {
+    const int col = n_off + int(lane);
+    const bf16 g = bf16(gate[col]);
+    for (int r = 0; r < min(valid_rows, p.cache_rows); r++) {
+      const bf16 gated = bf16(rbf(block[r * TSN + int(lane)]) * float(g));
+      device bf16& s = D[int64_t(m_off + r) * p.ldd + col];
+      const bf16 value = bf16(float(s) + float(gated));
+      s = value;
+      const float sum = simd_sum(float(value) * float(value));
+      if (lane == 0) squares[(m_off + r) * SQUARE_BLOCKS + tile_n] = sum;
+    }
+    return;
+  }
   constexpr int HALF = TSN / 2;
   for (int e = int(lane); e < valid_rows * HALF; e += 32) {
     const int r = e / HALF, c = e % HALF;
     const float lo = block[r * TSN + c], hi = block[r * TSN + HALF + c];
     if (epilogue == EPI_GELU_MUL) {
-      D[int64_t(m_off + r) * p.ldd + n_off / 2 + c] = bf16(gelu_mul_bf16(lo, hi));
+      D[int64_t(m_off + r) * p.ldd + n_off / 2 + c] =
+          bf16(use_gelu_table ? gelu_lookup(gelu_table, lo) * rbf(hi) : gelu_mul_bf16(lo, hi));
       continue;
     }
     // EPI_QKV_ROPE: this block covers head columns [d0, d0 + 16) and [d0 + half, d0 + half + 16).
@@ -186,11 +243,15 @@ template <int UM, int UN, int KS>
 #define PE_THIN(UM, UN, KS)                                                                                \
   template [[host_name("pe_gemm_thin_" #UM "_" #UN "_" #KS)]] [[kernel]] void pe_gemm_thin<UM, UN, KS>(    \
       const device bf16*, const device bf16*, const device bf16*, device bf16*, constant ThinParams&,     \
-      device bf16*, device bf16*, uint, uint, uint3);
+      device bf16*, device bf16*, const device bf16*, const device float*, device float*, const device float*, \
+      constant float&, uint, uint, uint3);
 
 PE_THIN(2, 2, 4)
 PE_THIN(1, 2, 4)
 PE_THIN(1, 2, 8)
+PE_THIN(1, 2, 1)
+PE_THIN(1, 2, 2)
+PE_THIN(1, 4, 2)
 PE_THIN(1, 4, 4)
 PE_THIN(2, 2, 8)
 PE_THIN(2, 4, 2)

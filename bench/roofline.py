@@ -140,9 +140,9 @@ def measure_peaks(ctx) -> dict:
         return statistics.median(ts[3:])
 
     out["mlx_gemm_tflops"] = round(2 * m * n * k / mlx_time(lambda: x @ y.T) / 1e12, 1)
-    big = mx.random.normal((1 << 29,)).astype(mx.bfloat16)  # 1 GiB
+    big = mx.random.normal((1 << 28,))  # 1 GiB of float32
     mx.eval(big)
-    out["mlx_read_gbps"] = round(big.nbytes / mlx_time(lambda: mx.sum(big, dtype=mx.float32)) / 1e9, 1)
+    out["mlx_read_gbps"] = round(big.nbytes / mlx_time(lambda: mx.sum(big)) / 1e9, 1)
     out["mlx_copy_gbps"] = round(2 * big.nbytes / mlx_time(lambda: big + 1) / 1e9, 1)
     del big, x, y
     mx.clear_cache()
