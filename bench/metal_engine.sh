@@ -23,11 +23,9 @@ reference=".scratch/metal-engine-libero-2-10-fp32.npz"
 
 mkdir -p "$out" .scratch
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
-unset MLX_ENABLE_TF32 LIBERO_MAX_TASKS LIBERO_TASK_IDS LIBERO_VIDEO_FULL
-has_tensor_units="import sys; from openpi_mac.mlx_pi.prefill_quant import has_tensor_units; sys.exit(not has_tensor_units())"
-tensor_units=0
-if "$python" -c "$has_tensor_units"; then
-    tensor_units=1
+unset MLX_ENABLE_TF32 OPENPI_MAC_METAL_KERNELS MLX_METAL_GPU_ARCH LIBERO_MAX_TASKS LIBERO_TASK_IDS LIBERO_VIDEO_FULL
+tensor_units=$("$python" -c "from openpi_mac.mlx_pi.prefill_quant import has_tensor_units as h; print(int(h()))")
+if ((tensor_units)); then
     [[ -f "$calibration" ]] || { echo "missing INT8 calibration: $calibration" >&2; exit 2; }
 fi
 

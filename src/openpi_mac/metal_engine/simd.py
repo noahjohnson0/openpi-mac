@@ -2,8 +2,9 @@
 tensor units. `ops` routes to these functions when the context runs the "simd" kernel set.
 
 Results follow MLX 0.32.5's own path on such GPUs (its steel GEMM): the same 8x8 multiply-accumulates in the same
-K order, and the same split-K partitions, so they match it bit for bit except where noted in
-tests/test_metal_engine_simd.py.
+K order, and the same split-K partitions, so on Pro and Max GPUs they match it bit for bit except where noted in
+tests/test_metal_engine_simd.py. MLX picks other tiles or split limits on base and Ultra GPUs; there a few products
+differ from MLX's in the last bit.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ def pack_panels(w: np.ndarray) -> np.ndarray:
 
 
 def splitk(m: int, n: int, k: int) -> tuple[int, int]:
-    """MLX 0.32.5's split-K on Pro, Max and Ultra GPUs without tensor units: (partitions, size); (1, k) if unsplit."""
+    """MLX 0.32.5's split-K on Pro and Max GPUs without tensor units: (partitions, size); (1, k) if unsplit."""
     tm, tn, tk = -(-m // 16), -(-n // 16), k // 16
     if tm * tn > 2048 or tk < 8 or k < max(m, n):
         return 1, k
@@ -87,7 +88,9 @@ def gemm(ctx: Context, prog: Program, a, b, d, m: int, n: int, k: int, *, epilog
     with `simdgroups` > 1 each threadgroup spreads K over that many simdgroups."""
     parts, size = split or splitk(m, n, k)
     if simdgroups > 1:
-        parts, size = simdgroups, -(-k // (8 * simdgroups)) * 8
+        if k % (8 * simdgroups):
+            raise ValueError(f"K = {k} does not divide into 8-wide steps over {simdgroups} simdgroups")
+        parts, size = simdgroups, k // simdgroups
     if ldd is None:
         ldd = n // 2 if epilogue == EPI_GELU_MUL else n
     p = Params(m, n, k, k, ldd, n, group, parts, size, q_cols, head_dim, position,

@@ -1,13 +1,18 @@
 """The engine's simdgroup_matrix kernels against MLX on a GPU without tensor units (M4 and earlier).
 
-There MLX runs its steel GEMM, and these kernels reproduce it bit for bit, split-K partitions included. The
-action expert's few-row GEMMs add partial sums in another order (MLX has a wide GEMV for up to 15 rows), so there
-rare elements differ (`matches`).
-Attention is held to MLX's own error against a float64 reference, except SigLIP's, which is MLX's kernel. Tests marked `any_gpu`
-compare the kernels with exact arithmetic and also run on GPUs with tensor units.
+There MLX runs its steel GEMM, and these kernels reproduce it bit for bit on Pro and Max GPUs, split-K partitions
+included. The action expert's few-row GEMMs add partial sums in another order (MLX has a wide GEMV for up to 15
+rows), so there rare elements differ, as they do where MLX picks other tiles or split limits on base and Ultra GPUs
+(`matches`). Attention is held to a fixed error against a float64 reference, except SigLIP's, which is MLX's kernel.
+Tests marked `any_gpu` compare the kernels with exact arithmetic and also run on GPUs with tensor units. There
+`test_mlx_comparisons_on_tensor_gpus` runs the others, with MLX told to take its path for an M4 Pro.
 """
 
 from __future__ import annotations
+
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -64,8 +69,9 @@ def equal(got, want):
 
 
 def matches(got, want, rows):
-    """Bit for bit, or for the action expert's GEMMs the tolerance of the tensor-unit thin GEMM tests."""
-    if rows > 64:
+    """Bit for bit on Pro and Max GPUs; elsewhere, and for the action expert's GEMMs, the tolerance of the tensor-unit
+    thin GEMM tests."""
+    if rows > 64 and mx.device_info()["architecture"][-1] == "s":
         equal(got, want)
     else:
         assert np.mean(got == want) >= 0.999 and rel(got, want) <= 2e-4
@@ -178,9 +184,9 @@ def test_siglip_epilogues_match_mlx(ctx, m):
     ops.matmul(ctx, prog, ab, weight(w2), xb, m, wd, mlp, transpose_b=True, epilogue=ops.EPI_BIAS_RESIDUAL, c=xb,
                bias=ctx.array(b2))
     prog.run()
-    equal(read(qkv, (3, m, wd)), want_qkv)
+    matches(read(qkv, (3, m, wd)), want_qkv, m)
     equal(read(ab, (m, mlp)), as_np(act))
-    equal(read(xb, (m, wd)), want)
+    matches(read(xb, (m, wd)), want, m)
 
 
 @pytest.mark.parametrize("m,wd,offset", [(524, 2048, 0), (530, 2048, 0), (10, 1024, 524)])
@@ -248,6 +254,10 @@ def test_vision_attention_matches_mlx(ctx):
     equal(read(o, (images, tokens, heads, hd)), want)
 
 
+# Relative error of float32 scores and bf16 outputs on these random inputs, with a margin of about 10%.
+ATTENTION_ERROR = 1.8e-3
+
+
 def attention_error(ctx, q, k, v, rows, hd, record, *, mlx=True):
     """(engine, MLX) relative errors against softmax attention in float64; q [rows, hd], one key/value head."""
     q64, k64, v64 = (from_bf16(t).astype(np.float64) for t in (q.reshape(-1, hd), k, v))
@@ -279,7 +289,7 @@ def test_expert_attention_is_as_accurate_as_mlx(any_ctx, tokens, keys):
 
     ours, mlx = attention_error(ctx, q, k, v, rows, hd, record)
     print(f"engine {ours:.3e}, MLX {mlx:.3e}")
-    assert ours <= 1.02 * mlx
+    assert ours <= min(1.02 * mlx, ATTENTION_ERROR)
 
 
 def test_prefix_attention_is_as_accurate_as_mlx(any_ctx):
@@ -293,7 +303,7 @@ def test_prefix_attention_is_as_accurate_as_mlx(any_ctx):
 
     ours, mlx = attention_error(ctx, q, k, v, tokens * heads, hd, record)
     print(f"engine {ours:.3e}, MLX {mlx:.3e}")
-    assert ours <= 1.02 * mlx
+    assert ours <= min(1.02 * mlx, ATTENTION_ERROR)
 
 
 def test_splitk_plan():
@@ -314,9 +324,28 @@ def test_gelu_table_matches_mlx(ctx):
     equal(from_bf16(table)[finite], as_np(nn.gelu_approx(to_mx(inputs)))[finite])
 
 
+def test_uneven_simdgroup_split_is_rejected(any_ctx):
+    with pytest.raises(ValueError, match="simdgroups"):
+        simd.gemm(any_ctx, any_ctx.program(), None, None, None, 10, 32, 40, simdgroups=16)
+
+
+def test_mlx_comparisons_on_tensor_gpus():
+    """any_gpu: this file's MLX comparisons, in a process where MLX takes its route for a GPU without tensor units."""
+    from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
+
+    if not has_tensor_units():
+        pytest.skip("the comparisons run directly")
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", __file__],
+                          env=os.environ | {"MLX_METAL_GPU_ARCH": "applegpu_g16s"}, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout[-3000:]
+    assert "2 skipped" in done.stdout, done.stdout[-3000:]
+
+
 def test_context_selects_kernels_by_gpu_family(any_ctx):
     from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
 
+    if "MLX_METAL_GPU_ARCH" in os.environ:
+        pytest.skip("MLX reports another GPU")
     default = engine_host.Context()
     assert default.kernels == ("tensor" if has_tensor_units() else "simd")
     default.close()

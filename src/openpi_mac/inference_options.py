@@ -84,6 +84,7 @@ def parse_mlx_args(parser: argparse.ArgumentParser, argv=None) -> argparse.Names
 
 
 def policy_from_options(model, args, discrete_state_input=None, *, lerobot_preprocessing=False, adapter=None):
+    from openpi_mac.mlx_pi.prefill_quant import has_tensor_units
     from openpi_mac.mlx_pi.runtime import Policy, PolicyConfig, fuse_projections, kn_layout, quantize
 
     if (adapter := adapter or args.adapter) is not None:
@@ -120,12 +121,14 @@ def policy_from_options(model, args, discrete_state_input=None, *, lerobot_prepr
     if args.ane_cameras is not None and args.vision != "ane":
         raise ValueError("--ane-cameras requires --vision ane")
     ane_model = args.ane_model if args.vision == "ane" else None
+    # 96-wide SigLIP heads reach MLX's tensor-unit attention kernel; without tensor units the padding only adds work.
+    pad_heads = args.siglip_pad_heads or (args.tuned and has_tensor_units())
     return Policy(model, cfg=PolicyConfig(
         num_steps=args.steps, compile=not args.no_compile, token_bucket=0 if args.tuned else args.bucket,
         discrete_state_input=discrete_state_input, lerobot_preprocessing=lerobot_preprocessing,
         expert_attention=args.expert_attention or ("packed" if args.tuned else "plain"),
         expert_linear=args.expert_linear,
-        siglip_pad_heads=args.tuned or args.siglip_pad_heads, image_keep_ratio=args.image_keep_ratio,
+        siglip_pad_heads=pad_heads, image_keep_ratio=args.image_keep_ratio,
         siglip_gelu_fp32=args.siglip_gelu_fp32 and not args.tuned,
         fused_vlm_norm=args.tuned or args.fused_vlm_norm,
         fused_expert_residual=args.tuned or args.fused_expert_residual,

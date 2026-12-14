@@ -36,7 +36,7 @@ attention other than split-KV and LeRobot preprocessing, and does not implement 
 calibration file for its MLX control, at `.scratch/libero-calibration.safetensors` or
 `OPENPI_MAC_LIBERO_CALIBRATION`.
 
-Building needs the Metal toolchain of Xcode 26.2 or later. The build fixes the deployment target at macOS 26.2:
+Building needs the Metal toolchain of Xcode 26.2 or later, and running needs macOS 26.2. The build fixes that deployment target:
 for an older target the tensor kernels compile without a warning and return wrong results. Fast math stays off:
 fused elementwise epilogues only reproduce MLX's bf16 rounding sequence without reassociation.
 
@@ -215,7 +215,7 @@ larger than the caches. An expert projection repeated alone can run below its re
 stay in the system cache; the records hold those times as well. Each cell is the median of three official profiles, each with 30
 runs per stage ([records](../results/metal_engine_roofline.jsonl); the `floor` fields are the reference).
 
-<!--src RF=results/metal_engine_roofline.jsonl{label=official}-->
+<!--src RF=results/metal_engine_roofline.jsonl{label=official,env.git_commit=2fdfc71}-->
 
 | Stage | GPU time (ms) | Reference time (ms) | Reference set by |
 |---|---:|---:|---|
@@ -241,15 +241,6 @@ No test compares a whole chunk with MLX; the action-error table is the end-to-en
 the separate MLX operations round: GELU(gate)·up in the gate/up epilogue, residual adds in the output
 projections, q/k/v + RoPE + KV-cache write in the fused projections of the prefix and the expert, bias in the SigLIP linears.
 
-### Without tensor units
-
-`tests/test_metal_engine_simd.py` makes the same comparison for the second kernel set on a GPU without tensor
-units; on an M5 only its tests against exact arithmetic run. The GEMMs follow
-the steel GEMM that MLX 0.32.5 runs on Pro and Max GPUs, including its split of K into partitions, and the prefix and SigLIP GEMMs are
-bit-exact. The exceptions are the same kind as above: the expert's few-row GEMMs, held to a tolerance because MLX sends them to a
-matrix-vector kernel with another summation order, and the prefix and expert attention, compared with a float64 reference.
-The action projections are plain float32, because MLX has no TF32 path there.
-
 Known differences from MLX:
 
 - Prefix attention (head dim 256, no mask): MLX runs it unfused (bf16 scores, softmax, matmul); the
@@ -264,3 +255,17 @@ Known differences from MLX:
 - The SigLIP patch embedding is a float32 convolution summed in a different order than MLX's.
 - Above horizon 16 MLX's split-KV option falls back to packed attention; the engine keeps its own expert
   attention. That path has no latency or action-error record (`bench/run.py` defaults to horizon 50, so pass `--horizon 10`).
+
+### Without tensor units
+
+`tests/test_metal_engine_simd.py` makes the same checks for the second kernel set. On an M5 it runs them with MLX set
+to take its route for an M4 Pro. The GEMMs follow the steel GEMM that MLX 0.32.5 runs on Pro and Max GPUs, including
+its split of K into partitions, and the prefix and SigLIP GEMMs are bit-exact there. MLX picks other tiles or split limits on
+base and Ultra GPUs, so some SigLIP products differ in rare elements, within the test's tolerance. The other exceptions:
+
+- the expert's few-row GEMMs, held to the same tolerance, because MLX sends them to a matrix-vector kernel with another summation order;
+- prefix and expert attention, which keep scores in float32. The test bounds their error against a float64 reference.
+
+On these GPUs MLX has no split-KV or TF32 kernel for this model. Its `split-kv` setting runs the action expert's attention unfused
+with bf16 scores, and the action projections are plain float32 products in both. `--tuned` leaves SigLIP's heads 72 wide there,
+because the 96-wide padding serves only MLX's tensor-unit attention kernel.

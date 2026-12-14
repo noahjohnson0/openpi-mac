@@ -72,7 +72,9 @@ def _load(path: Path):
         "pe_run": (ctypes.c_int, [p, i64, i32, i32, i32, ctypes.POINTER(_Stats), err, ctypes.c_size_t]),
     }
     for name, (res, args) in sig.items():
-        fn = getattr(lib, name)
+        fn = getattr(lib, name, None)
+        if fn is None:
+            raise RuntimeError(f"{path} is out of date: run native/metal_engine/build.sh")
         fn.restype, fn.argtypes = res, args
     return lib
 
