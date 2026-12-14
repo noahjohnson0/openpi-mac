@@ -155,6 +155,12 @@ TUNED_TILES = {
     (2048, 1152, True): GemmTile(64, 64, 256, 2, 2, 2),      # projector
 }
 
+# Gemma MLP tiles without the `mlp_tiles` option.
+POWER_OF_TWO_TILES = {
+    (32768, 2048, False): GemmTile(64, 64, 256, 2, 2, 2),
+    (2048, 16384, False): GemmTile(64, 128, 256, 2, 4, 0),
+}
+
 # The prefix's fused q | k | v projection (EPI_PREFIX_QKV).
 PREFIX_QKV_TILE = GemmTile(64, 64, 256, 2, 2, rows=3)
 
@@ -168,7 +174,8 @@ def matmul(ctx: Context, prog: Program, a: Operand, b: Operand, d: Operand, m: i
     if m <= 64 and transpose_b and epilogue in (EPI_STORE, EPI_GELU_MUL):
         gemm_thin(ctx, prog, a, b, d, m, n, k, epilogue=epilogue)
         return
-    tuned_tile = TUNED_TILES.get((n, k, transpose_b)) if tuned and m > 64 else None
+    tiles = TUNED_TILES if ctx.options.mlp_tiles else TUNED_TILES | POWER_OF_TWO_TILES
+    tuned_tile = tiles.get((n, k, transpose_b)) if tuned and m > 64 else None
     plan = splitk_plan(m, n, k)
     if plan is None:
         gemm(ctx, prog, a, b, d, m, n, k, transpose_b=transpose_b, epilogue=epilogue, c=c, bias=bias, heads=heads,

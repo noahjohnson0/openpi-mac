@@ -19,6 +19,8 @@ class EngineOptions:
     gelu_table: bool = False
     # Run a last GEMM tile of at most 16 rows on 16-row blocks instead of 32-row ones.
     short_tail: bool = False
+    # Gemma MLP tiles whose launch groups are 3 and 9 tile rows (the prefix has 9) instead of a power of two.
+    mlp_tiles: bool = False
     # Dispatches in the first command buffer, committed while the host still encodes the rest (0: one buffer).
     first_commit: int = 0
     # Record a concurrent encoder with explicit barriers, so independent kernels may overlap.
