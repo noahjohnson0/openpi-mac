@@ -1,7 +1,7 @@
-# Real-time LIBERO on Apple Silicon
+# Real-Time Chunking support
 
 The standard LIBERO client pauses simulation while π0.5 generates a chunk, then executes five actions.
-A controller running at 20 Hz has a 50 ms period and must keep applying actions during inference.
+A real-time controller has a fixed control period and must keep applying actions during inference.
 [Real-Time Chunking (RTC)](https://arxiv.org/html/2506.07339v2) uses the existing policy to generate a
 new chunk conditioned on actions that are already committed or likely to be executed.
 
@@ -63,7 +63,7 @@ The `towel_fold` preset accepts three 224×224 RGB cameras in keys `high`,
 `left_wrist`, and `right_wrist` and a `state` vector ordered as
 `[qA(6), gapA, qB(6), gapB]`. The default task is `fold the towel in four`.
 The server returns an action chunk of 20 absolute targets in the same order,
-at 10 Hz. The model learns joint deltas and absolute gripper gaps. For RTC,
+at 10 Hz<!--rec:results/rtc_validation.jsonl@0:server_metadata.control_hz-->. The model learns joint deltas and absolute gripper gaps. For RTC,
 send the remaining **absolute** targets from the previous response. The server
 subtracts the current measured joint positions before normalizing them for
 guidance, adds the positions back after sampling, and copies the committed rows
@@ -162,13 +162,6 @@ and tokenizer. For the LeRobot profile the records give the context limit and
 bucket size, since the state-dependent per-call lengths were unlogged.
 The current harness captures before/after system snapshots and records idle verification
 status for new runs.
-
-| Campaign | Hardware ID | Original run revision | Public archive snapshot |
-| --- | --- | --- | --- |
-| Original timing, fixed-delay, measured-latency, and m4-pro parity and smoke | m4-pro / m5-max | `aa8bb11` | [`f7684d3`](https://github.com/noahjohnson0/openpi-mac/commit/f7684d3f23289ca903333db9357103de1de66711) |
-| M5 Max parity and smoke repeat | m5-max | `f042301` | [`30eab63`](https://github.com/noahjohnson0/openpi-mac/commit/30eab631e0c0fcf04071b4a1b0f93163d8e89146) |
-| FutureRTC fixed-handoff probe and smoke | m5-max | `6d2ddff` | [`f8ac925`](https://github.com/noahjohnson0/openpi-mac/commit/f8ac9259f83a204c94b2cf4832ebd993821ff7fe) |
-| EAPN low-delay scheduling probe | m4-pro | `b7b193f` | [`3973a32`](https://github.com/noahjohnson0/openpi-mac/commit/3973a32340ea1a00fb2b586193a8689191f1d936) |
 
 ### Claim-to-record index
 

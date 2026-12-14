@@ -2,7 +2,7 @@
 
 The built-in `towel_fold` configuration is shared by the trainer and the websocket server.
 It uses three RGB cameras at 224 × 224, two six-joint arms with grippers, and a 20-action
-horizon at 10 Hz. [Robot transforms](../src/openpi_mac/serving/towel.py)
+horizon at 10 Hz<!--rec:results/rtc_validation.jsonl@0:server_metadata.control_hz-->. [Robot transforms](../src/openpi_mac/serving/towel.py)
 
 ## Prepare demonstrations
 
@@ -105,92 +105,25 @@ To export a standalone checkpoint, use
 
 ## M4 Max smoke result
 
+<!--src T=results/towel_lora_m4.jsonl-->
 The smoke run tested whether two recorded episodes could pass through normalization, training
-and serving on a 48 GiB M4 Max. It used 1,908 training frames and evaluated the same eight
+and serving on a 48 GiB<!--rec:T@0:env.mem_gb--> M4 Max. It used 1,908<!--rec:T:result.events[0].frames--> training frames and evaluated the same eight
 frames from a third episode before and after training. Flow-matching validation loss went
-from 0.2161 to 0.1066 over 35 updates. The opt-in smoke test checks a saved adapter for a finite 20 × 14 action chunk. [Smoke test](../tests/test_towel_smoke.py) Fold success requires a separate closed-loop evaluation.
+from 0.2161<!--rec:T:result.events[1].validation_loss--> to 0.1066<!--rec:T:result.events[37].validation_loss--> over 35 updates. The opt-in smoke test checks a saved adapter for a finite 20 × 14 action chunk. [Smoke test](../tests/test_towel_smoke.py) Fold success requires a separate closed-loop evaluation.
+
+<!--table results/towel_lora_m4.jsonl
+cols: - | result.events[0].batch_size | result.iters | result.mean_seconds_per_update | result.samples_per_second | result.peak_active_gib | -
+-->
 
 | GPU | Batch | Timed updates | Mean s/update | Samples/s | Peak MLX allocation (GiB) | Run label |
 |---|---:|---:|---:|---:|---:|---|
-| M4 Max, 40 cores | 8 | 30 | 7.93 | 1.01 | 31.70 | Contended |
-| M4 Max, 40 cores | 8 | 30 | 7.29 | 1.10 | 31.70 | Contended |
+| M4 Max, 40 cores | 8 | 30 | 7.93 | 1.01 | 31.70 | Contended <!--row:@0--> |
+| M4 Max, 40 cores | 8 | 30 | 7.29 | 1.10 | 31.70 | Contended <!--row:@1--> |
 
 Each run covers steps 6–35 at bf16 with MLP checkpointing and three 224 × 224 RGB views.
 Samples/s divides the 240 timed samples by their total update time. Peak allocation includes
-warmup. The harness flagged both attempts. Other CPU use rose from 6.3% before the first run
-to 13.9% afterward, and fell from 22.2% before the repeat to 4.3% afterward. The limit is 10%.
+warmup. The harness flagged both attempts. Other CPU use rose from 6.3%<!--rec:T@0:system_before.other_cpu_pct--> before the first run
+to 13.9%<!--rec:T@0:system_after.other_cpu_pct--> afterward, and fell from 22.2%<!--rec:T@1:system_before.other_cpu_pct--> before the repeat to 4.3%<!--rec:T@1:system_after.other_cpu_pct--> afterward.
 Both runs used seed 0 and produced the same validation losses. Use the commands above for the same workload on a new export. Matching the exact
 losses requires the recorded demonstrations, which are identified by hash in the record.
 [Raw update times, input hashes and machine snapshots](../results/towel_lora_m4.jsonl)
-
-## CUDA reference on an RTX 4090
-
-The CUDA harness calls the pinned upstream JAX training step on one rented RTX 4090. Speed is the only result. The runs used the two training
-episodes from the smoke export, the `pi05_base` checkpoint and seed 0. The openpi config uses
-`gemma_2b_lora` and `gemma_300m_lora` with openpi’s own LoRA freeze filter. Both trainers
-therefore update the same 466,957,072 parameters: the LoRA adapters plus SigLIP and the
-projections. Each run timed 30 updates after five warmups. Every batch was tokenized to 59–70
-prompt tokens. The matched rows pad to 80, which matches the M4 Max token bucket.
-
-| GPU | Trainer | Batch | Padded prompt tokens | Timed updates | Mean s/update | Samples/s | Peak GPU memory (GiB) | Mean GPU util | Mean power (W) | $ per 1k samples | Run label |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| RTX 4090 | openpi JAX | 8 | 80 | 30 | 1.26 | 6.33 | 18.1 | 99% | 299 | 0.0213 | Official |
-| RTX 4090 | openpi JAX | 32 | 80 | 30 | 4.53 | 7.07 | 21.7 | 100% | 299 | 0.0191 | Official |
-| RTX 4090 | openpi JAX | 8 | 80 | 30 | 1.27 | 6.30 | 18.1 | 100% | 299 | 0.0214 | Official |
-| RTX 4090 | openpi JAX | 32 | 80 | 30 | 4.55 | 7.04 | 21.7 | 100% | 299 | 0.0192 | Official |
-| RTX 4090 | openpi JAX | 8 | 200 | 30 | 1.40 | 5.73 | 18.4 | 99% | 299 | 0.0236 | Official |
-| RTX 4090 | openpi JAX | 32 | 200 | 30 | 5.62 | 5.69 | 22.3 | 100% | 299 | 0.0237 | Official |
-
-These rows characterize the pinned openpi JAX training step on the CUDA host. The M4 Max observations above used the MLX trainer on another machine, both under contention. They provide a separate workload reference.
-
-Batch 32 fit in 24 GB without gradient accumulation. JAX’s peak allocation was 21.7 GiB of the
-22.4 GiB allowed by `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`, or 22.3 GiB with 200-token padding. The rental cost was $0.4859/hour for
-the whole instance. The dollar column divides that rate by the measured samples/s. The host
-caps this card at 300 W, as reported by the driver. In every timed window, mean
-power was within 2 W of the cap and mean utilization was at least 99%. Results on an uncapped
-card may differ.
-The rows padded to 200 tokens use openpi’s default `max_token_len` for π0.5 and show the cost of that default.
-
-Differences that the official code does not allow us to remove:
-
-- **Rematerialization.** openpi wraps every Gemma block and every SigLIP block in
-  `nn.remat(policy=nothing_saveable)`, so the backward pass recomputes whole layers. The
-  M4 Max runs used `--checkpoint mlp`, which recomputes only the VLM and SigLIP MLP
-  intermediates. openpi has no setting for this.
-- **Batch 32 is one pass on the 4090.** openpi has no gradient accumulation. For batch 32 the
-  MLX trainer offers `--micro-batch`.
-- **Augmentation placement.** Both trainers apply the same operations: a 95% random crop,
-  resize and ±5° rotation on the overhead view, and brightness, contrast and saturation jitter
-  on all views. openpi runs them inside the jitted step on the GPU, so they count toward its
-  update time. The MLX trainer runs them on CPU in its prefetch thread.
-- **Data pipeline.** openpi’s pinned LeRobot needs Hugging Face feature metadata and
-  per-episode statistics. `prepare_towel.py` rewrites the two parquet files with the same
-  rows. The record keeps both source and rewritten hashes. Batches came from openpi’s PyTorch
-  DataLoader with eight workers. The next batch was ready within 0.14 s in every timed update.
-- **Numerics and kernels.** Both trainers keep frozen weights in bf16, trainable parameters in
-  fp32 and activations in bf16. Both use AdamW with β = (0.9, 0.95), ε = 1e-8, weight decay 1e-10,
-  global-norm clipping at 1.0, no EMA, and the same warmup and cosine schedule. They differ in
-  kernels and fusion: XLA on CUDA versus MLX on Metal. The MLX trainer computes SigLIP GELU
-  in bf16. openpi applies LoRA to its fused attention einsums, with the same ranks, alpha values
-  and target layers.
-- **Timer boundary.** The 4090 timer runs from the previous update’s synchronized completion to
-  the current one. It covers the batch wait, the step and the device sync. This matches the
-  MLX harness and excludes model loading and checkpoint I/O.
-
-These runs used vast.ai with the `nvidia/cuda:12.8.1-devel-ubuntu24.04` image. Install openpi
-at its pinned commit and fetch the checkpoint. Then copy the export to the box and run the sweep,
-with `data` set to the export directory. The record stores the
-openpi revision, package versions, driver, GPU limits and host manifest. It also stores per-update
-times and losses, `nvidia-smi` samples at 250 ms and the contention snapshots.
-[Setup](../bench/openpi_cuda/setup.sh) · [Data preparation](../bench/openpi_cuda/prepare_towel.py) ·
-[Harness](../bench/openpi_cuda/train_updates_openpi.py) · [Host manifest](../results/hosts/rtx4090.json)
-
-```bash
-bash bench/openpi_cuda/setup.sh "$HOME/bench"
-bash bench/openpi_cuda/run.sh "$data" results/train_4090.jsonl \
-    results/hosts/rtx4090.json "$(git rev-parse HEAD)" 8 32 8 32
-MAX_TOKEN_LEN=200 bash bench/openpi_cuda/run.sh "$data" results/train_4090.jsonl \
-    results/hosts/rtx4090.json "$(git rev-parse HEAD)" 8 32
-```
-
-[Raw update times, GPU samples, versions and snapshots](../results/train_4090.jsonl)
