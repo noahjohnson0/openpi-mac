@@ -62,7 +62,7 @@ def test_sampler_matches_the_published_kinetix_implementation(case):
     def velocity(cache, state, x, tau, mods, **_):
         return -(p @ mx.tanh(q @ x @ r + tau * c) @ s)
 
-    policy = SimpleNamespace(model=SimpleNamespace(velocity=velocity), _temb=[i / steps for i in range(steps)],
+    policy = SimpleNamespace(model=SimpleNamespace(velocity=velocity), _guided_expert=None, _temb=[i / steps for i in range(steps)],
                              _mods=[None] * steps, cfg=SimpleNamespace(
                                  num_steps=steps, expert_attention="plain", fused_expert_residual=False))
     noise = mx.array(REFERENCE[f"noise_{case}"])
@@ -129,6 +129,47 @@ def test_served_rtc_controls_overlap_and_preserves_committed_robot_actions():
         infer(previous, -1, 5)
     with pytest.raises(ValueError, match="nonnegative"):
         infer(previous, 2, -1)
+
+
+@pytest.mark.parametrize("flags", [[], ["--tuned"], ["--kn", "expert"], ["--quant", "expert:8"]])
+def test_guided_expert_matches_plain_autodiff(flags, monkeypatch):
+    """The stored transposes and separate attention products change the speed of the guided step, not its result."""
+    import argparse
+
+    from openpi_mac.inference_options import add_mlx_args, parse_mlx_args, policy_from_options
+    from openpi_mac.mlx_pi.config import dummy_config
+    from openpi_mac.mlx_pi.model import Pi0, PrefixCache
+    from openpi_mac.mlx_pi import runtime
+    from openpi_mac.mlx_pi.rtc import TransposedBackward, guided_expert
+    from test_serving import _Tok
+
+    mx.random.seed(0)
+    parser = argparse.ArgumentParser()
+    add_mlx_args(parser)
+    model = Pi0(dummy_config(dtype="float32"))
+    cfg = model.cfg.expert
+    monkeypatch.setattr(runtime, "PaligemmaTokenizer", lambda _: _Tok())
+    policy_from_options(model, parse_mlx_args(parser, flags), False)
+    expert = guided_expert(model.expert)
+    wrapped = [type(p) is TransposedBackward for layer in expert.layers for block in (layer.self_attn, layer.mlp)
+               for p in block.children().values()]
+    assert all(wrapped) or flags[:1] == ["--quant"]
+    assert not any(type(p) is TransposedBackward for layer in model.expert.layers
+                   for p in layer.mlp.children().values())
+    key_mask = mx.array([[True] * 5 + [False] * 2])
+    kv = [tuple(mx.random.normal((1, cfg.num_kv_heads, 7, cfg.head_dim)) for _ in range(2)) for _ in range(cfg.depth)]
+    cache = PrefixCache(kv=kv, key_mask=key_mask, length=mx.array([5]), contiguous=True)
+    x = mx.random.normal((1, model.cfg.action_horizon, model.cfg.action_dim))
+    cotangent = mx.random.normal(x.shape)
+    time = mx.random.normal((1, cfg.width))
+    mods = model.time_modulations(time)
+
+    def run(**options):
+        (v,), (g,) = mx.vjp(lambda a: model.velocity(cache, None, a, time, mods, **options), [x], [cotangent])
+        return np.asarray(v), np.asarray(g)
+
+    for got, expected in zip(run(attention_layout="differentiable", expert=expert), run(), strict=True):
+        np.testing.assert_allclose(got, expected, atol=2e-5 * max(1, np.abs(expected).max()))
 
 
 def run_controller(strategy, delay, stop_after, latency=None, *, horizon=10, stride=5, fixed_handoffs=False,

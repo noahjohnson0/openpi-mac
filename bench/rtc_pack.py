@@ -12,6 +12,12 @@ with the one that ran.
 A run repeated with `bench/rtc_eval.py <phase> --runs RUN_ID ...` goes in the tree as `<phase>-rerun<N>/`.
 The highest N holding a run id is its record; every earlier attempt of that run id is kept in
 realtime_runs_superseded.jsonl with `superseded_by` naming the attempt that replaced it.
+
+    .venv/bin/python bench/rtc_pack.py --sweeps .scratch/sweep/screen .scratch/sweep/confirm \
+        --machine m5-max --out results/rtc-diagnosis
+
+packs `bench/rtc_eval.py sweep` output instead: each directory is a stage holding one output directory per
+rtc_eval call. It writes sweep_<stage>.jsonl with one row per run, and no run is left out.
 """
 
 from __future__ import annotations
@@ -86,18 +92,49 @@ def pack(tree, machine):
     return environments, runs, inference, superseded
 
 
+def pack_sweep(stage, machine):
+    """One row per run of every rtc_eval sweep call under a stage directory."""
+    rows = []
+    for root in sorted(p for p in stage.iterdir() if (p / "environment.json").exists()):
+        env = json.loads((root / "environment.json").read_text())
+        for directory in sorted(p for p in root.iterdir() if p.is_dir()):
+            if not (directory / "run.json").exists():
+                raise ValueError(f"{directory} has no run.json; pack only finished stages")
+            episodes = read_jsonl(directory / "episodes.jsonl")
+            for episode in episodes:
+                episode["rpc_ms"] = [round(ms, 2) for ms in episode["rpc_ms"]]
+            rows.append({"env": env, "machine": machine, "phase": "sweep", "stage": stage.name, "attempt": root.name,
+                         "run_id": directory.name, "run": read_run(directory / "run.json"), "episodes": episodes})
+    ids = [row["run_id"] for row in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{stage} holds a run id twice: {sorted({i for i in ids if ids.count(i) > 1})}")
+    return rows
+
+
+def write(path, rows):
+    with path.open("w") as out:
+        out.writelines(harness.redact(json.dumps(row, separators=(",", ":"))) + "\n" for row in rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--tree", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--tree", type=Path)
+    source.add_argument("--sweeps", type=Path, nargs="+")
     parser.add_argument("--machine", required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    environments, runs, inference, superseded = pack(args.tree, args.machine)
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.sweeps:
+        for stage in args.sweeps:
+            rows = pack_sweep(stage, args.machine)
+            write(args.out / f"sweep_{stage.name}.jsonl", rows)
+            print(f"packed {len(rows)} runs, {sum(len(r['episodes']) for r in rows)} episodes of {stage.name}")
+        return
+    environments, runs, inference, superseded = pack(args.tree, args.machine)
     for name, rows in (("realtime_environment", environments), ("realtime_runs", runs),
                        ("realtime_inference", inference), ("realtime_runs_superseded", superseded)):
-        with (args.out / f"{name}.jsonl").open("w") as out:
-            out.writelines(harness.redact(json.dumps(row, separators=(",", ":"))) + "\n" for row in rows)
+        write(args.out / f"{name}.jsonl", rows)
     print(f"packed {len(runs)} runs, {sum(len(r['episodes']) for r in runs)} episodes, "
           f"{len(inference)} timing record(s), {len(superseded)} superseded attempt(s) into {args.out}")
 

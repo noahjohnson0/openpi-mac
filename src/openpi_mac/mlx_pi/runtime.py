@@ -27,6 +27,7 @@ from openpi_mac.mlx_pi.prefill_quant import PrefillQuant
 from openpi_mac.mlx_pi.prefill_quant import quantize_prefill
 from openpi_mac.mlx_pi.rtc import DEFAULT_GUIDANCE_WEIGHT
 from openpi_mac.mlx_pi.rtc import guidance_scale
+from openpi_mac.mlx_pi.rtc import guided_expert
 from openpi_mac.mlx_pi.rtc import guided_velocity
 from openpi_mac.mlx_pi.rtc import prefix_weights
 from openpi_mac.preprocess import lerobot_pixels
@@ -223,6 +224,7 @@ class Policy:
             self._language = mx.compile(self._embed_language) if self.cfg.compile else self._embed_language
             self._feature_prefill = mx.compile(self._prefill_features) if self.cfg.compile else self._prefill_features
         self._denoise = mx.compile(self._denoise_impl) if self.cfg.compile else self._denoise_impl
+        self._guided_expert = None  # Built by the first guided request.
         self.last_timing: dict[str, float] = {}
 
     # Pure functions of arrays so mx.compile can trace them.
@@ -294,11 +296,14 @@ class Policy:
         x_t = noise
         for i in range(self.cfg.num_steps):
             def velocity(x, i=i):
+                if target is not None:
+                    # The inference-only Metal residual and attention kernels have no backward rule.
+                    return m.velocity(cache, state, x, self._temb[i], self._mods[i],
+                                      attention_layout="differentiable", expert=self._guided_expert)
                 return m.velocity(
                     cache, state, x, self._temb[i], self._mods[i],
                     attention_layout=self.cfg.expert_attention,
-                    # The inference-only Metal residual kernel has no backward rule.
-                    fused_residual=self.cfg.fused_expert_residual and target is None,
+                    fused_residual=self.cfg.fused_expert_residual,
                 )
 
             v = velocity(x_t) if target is None else guided_velocity(
@@ -410,6 +415,8 @@ class Policy:
                 scales = [guidance_scale(1.0 - i / self.cfg.num_steps, guidance_weight)
                           for i in range(self.cfg.num_steps)]
                 rtc_args = (mx.array(target), mx.array(weights), mx.array(scales, dtype=mx.float32))
+                if self._guided_expert is None:
+                    self._guided_expert = guided_expert(self.model.expert)
         t1 = time.perf_counter()
         if pending is not None:
             kv = self._prefill_pending(pending, tokens, key_mask)

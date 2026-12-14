@@ -185,7 +185,9 @@ class Pi0(nn.Module):
     def velocity(
         self, cache: PrefixCache, state: mx.array, x_t: mx.array, time_emb: mx.array, mods: list | None = None,
         *, pack_queries: bool = False, fused_residual: bool = False, attention_layout: AttentionLayout = "plain",
+        expert=None,
     ) -> mx.array:
+        """The flow velocity at x_t. `expert` replaces the action expert by an equivalent module."""
         if mods is not None:
             embs = self.action_in_proj(x_t.astype(mx.float32)).astype(self.dtype)
             cond = None
@@ -194,7 +196,7 @@ class Pi0(nn.Module):
         b, s, _ = embs.shape
         positions = cache.length if cache.contiguous else cache.length[:, None] + mx.arange(s)[None, :]
         mask = self._suffix_mask(cache, b, s)
-        out = self.expert.decode(embs, positions, mask, cache.kv, cond, mods,
+        out = (expert or self.expert).decode(embs, positions, mask, cache.kv, cond, mods,
                                  attention_layout="packed" if pack_queries else attention_layout, fused_residual=fused_residual)
         out = out[:, -self.cfg.action_horizon :].astype(mx.float32)
         return self.action_out_proj(out)

@@ -21,7 +21,7 @@ from openpi_mac.mlx_pi.layers import gated_residual
 from openpi_mac.mlx_pi.metal import residual_adarms
 
 KV = tuple[mx.array, mx.array]
-AttentionLayout = Literal["plain", "packed", "split-kv"]
+AttentionLayout = Literal["plain", "packed", "split-kv", "differentiable"]
 
 
 def split_kv_attention(q: mx.array, k: mx.array, v: mx.array, scale: float) -> mx.array:
@@ -30,6 +30,19 @@ def split_kv_attention(q: mx.array, k: mx.array, v: mx.array, scale: float) -> m
     query = q.transpose(0, 2, 1, 3).reshape(batch, tokens * heads, 1, dim)
     out = mx.fast.scaled_dot_product_attention(query, k, v, scale=scale)
     return out.reshape(batch, tokens, heads * dim)
+
+
+def differentiable_attention(q: mx.array, k: mx.array, v: mx.array, scale: float, mask: mx.array | None) -> mx.array:
+    """Attention from separate matmuls, whose backward pass reuses the forward scores.
+
+    MLX's fused attention recomputes them to differentiate. Heads share one K/V head and one key mask, so
+    they become rows of a single product.
+    """
+    b, heads, n, d = q.shape
+    scores = (q.transpose(0, 2, 1, 3).reshape(b, 1, n * heads, d) * scale) @ k.swapaxes(-1, -2)
+    if mask is not None:
+        scores = mx.where(mask, scores, mx.array(-float("inf"), scores.dtype))
+    return (mx.softmax(scores, axis=-1, precise=True) @ v).reshape(b, n, heads * d)
 
 
 class GemmaAttention(nn.Module):
@@ -71,12 +84,15 @@ class GemmaAttention(nn.Module):
         self, q: mx.array, k: mx.array, v: mx.array, mask: mx.array | None, *, attention_layout: AttentionLayout = "plain"
     ) -> mx.array:
         b, h, n, d = q.shape
+        shared = k.shape[1] == 1 and (mask is None or mask.shape[-2] == 1)
+        if attention_layout == "differentiable" and shared:
+            return self.o_proj(differentiable_attention(q, k, v, self.scale, mask))
         if (attention_layout == "split-kv" and mask is None and d == 256
                 and k.shape[1] == 1 and 32 < n * h <= 128 and k.shape[2] >= 128
                 and q.dtype in (mx.bfloat16, mx.float16) and mx.default_device() == mx.gpu):
             return self.o_proj(split_kv_attention(q, k, v, self.scale))
         # Heads that share keys and a mask can become rows of one larger matmul.
-        pack = attention_layout != "plain" and k.shape[1] == 1 and (mask is None or mask.shape[-2] == 1)
+        pack = attention_layout in ("packed", "split-kv") and shared
         if pack:
             q = q.transpose(0, 2, 1, 3).reshape(b, 1, n * h, d)
         o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)

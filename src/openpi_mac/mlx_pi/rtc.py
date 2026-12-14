@@ -1,8 +1,10 @@
 """Pseudoinverse guidance for Real-Time Chunking (arXiv:2506.07339v2)."""
 
+import copy
 import math
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 DEFAULT_GUIDANCE_WEIGHT = 5.0  # Appendix A.5
@@ -40,3 +42,56 @@ def guided_velocity(velocity, x, t, target, weights, scale):
     cotangents = [mx.array(1.0, dtype=x.dtype), mx.zeros_like(x)]
     (_, v), (correction,) = mx.vjp(objective, [x], cotangents)
     return v - scale * correction
+
+
+class TransposedBackward(nn.Module):
+    """A bias-free float projection whose input gradient multiplies by a stored transpose.
+
+    Autodiff forms ct @ W, which MLX runs about half as fast as x @ W.T for the expert's short
+    sequences on M5. Keeping both layouts makes the two directions the same kind of product.
+    """
+
+    def __init__(self, weight: mx.array, transposed: mx.array):
+        super().__init__()
+
+        @mx.custom_function
+        def project(x):
+            return x @ weight.T
+
+        @project.vjp
+        def project_vjp(primals, cotangent, output):
+            return cotangent @ transposed.T
+
+        self._project = project
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self._project(x)
+
+
+def guided_expert(expert):
+    """The action expert with both layouts of every bias-free float projection, for the guided sampler only.
+
+    Other projections, such as quantized ones, keep MLX's own gradient. The rest of the expert is shared.
+    """
+    from openpi_mac.mlx_pi.runtime import KNLinear  # noqa: PLC0415
+
+    stack = copy.copy(expert)
+    stack.layers = [copy.copy(layer) for layer in expert.layers]
+    added = []
+    for layer in stack.layers:
+        for name in ("self_attn", "mlp"):
+            block = copy.copy(getattr(layer, name))
+            for key, projection in list(block.children().items()):
+                if type(projection) is KNLinear:
+                    transposed = projection.weight_kn
+                    weight = mx.contiguous(transposed.T)
+                elif type(projection) is nn.Linear and "bias" not in projection:
+                    weight = projection.weight
+                    transposed = mx.contiguous(weight.T)
+                else:
+                    continue
+                added += [weight, transposed]
+                setattr(block, key, TransposedBackward(weight, transposed))
+            setattr(layer, name, block)
+    mx.eval(added)
+    return stack
