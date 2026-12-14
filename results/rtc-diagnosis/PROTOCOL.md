@@ -41,3 +41,20 @@ two-sided 5 %.
 Motion is compared on the same pairs: the command change at chunk handoffs, and end-effector acceleration and
 jerk, with a paired bootstrap interval. No run is dropped or repeated because of its result. A run that crashes is
 repeated whole.
+
+## Addendum: measured latency
+
+Added while the confirmation was running, before any of its results were read and before any run below.
+
+**Guidance cost.** `rtc_eval.py guidance` times plain sampling, RTC through MLX's autodiff and RTC with stored
+transposes in rotating order on one model, 30 timed rounds after 5 warmup rounds, with action error against the
+same sampler at float32. Settings: horizon 10 with delay 2 and s = 5, horizon 50 with delay 10 and s = 10.
+
+**Measured-delay rollouts.** The delay is the measured round trip in whole 50 ms control periods, s = 5, libero_10,
+initial states 10-29, 200 episodes per run, for horizons 10 and 50 and three strategies: stop and wait, naive, RTC.
+Plain requests should take 1 step and guided ones 2, where screening already showed success near its ceiling, so no
+success difference is expected. The question is what each strategy costs in episode length and motion when it pays for
+its own latency. Episode length is compared in control steps, holds included, on pairs where both strategies succeed.
+
+Timing and measured-delay runs need a quiet machine. One that is not recorded as official is repeated whole, at most
+twice. The last attempt is reported and every earlier one is kept.
