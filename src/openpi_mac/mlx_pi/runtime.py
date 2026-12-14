@@ -149,6 +149,9 @@ class PolicyConfig:
     fused_vlm_norm: bool = False
     fused_expert_residual: bool = False
     evaluation: Literal["separate", "overlap"] = "separate"
+    # Differentiate the guided sampler through stored weight transposes (about 0.6 GB more for bf16 π0.5).
+    # False uses MLX's autodiff of the unguided expert.
+    guided_transposes: bool = True
     # Export this Core ML package from the same checkpoint as the MLX policy.
     ane_model: str | Path | None = None
     ane_cameras: int | None = None  # None with ane_model sends every camera to the ANE.
@@ -224,7 +227,7 @@ class Policy:
             self._language = mx.compile(self._embed_language) if self.cfg.compile else self._embed_language
             self._feature_prefill = mx.compile(self._prefill_features) if self.cfg.compile else self._prefill_features
         self._denoise = mx.compile(self._denoise_impl) if self.cfg.compile else self._denoise_impl
-        self._guided_expert = None  # Built by the first guided request.
+        self._guided_expert, self.guided_copies = None, []  # Built by the first guided request.
         self.last_timing: dict[str, float] = {}
 
     # Pure functions of arrays so mx.compile can trace them.
@@ -296,14 +299,14 @@ class Policy:
         x_t = noise
         for i in range(self.cfg.num_steps):
             def velocity(x, i=i):
-                if target is not None:
+                if target is not None and self.cfg.guided_transposes:
                     # The inference-only Metal residual and attention kernels have no backward rule.
                     return m.velocity(cache, state, x, self._temb[i], self._mods[i],
                                       attention_layout="differentiable", expert=self._guided_expert)
                 return m.velocity(
                     cache, state, x, self._temb[i], self._mods[i],
                     attention_layout=self.cfg.expert_attention,
-                    fused_residual=self.cfg.fused_expert_residual,
+                    fused_residual=self.cfg.fused_expert_residual and target is None,
                 )
 
             v = velocity(x_t) if target is None else guided_velocity(
@@ -415,8 +418,8 @@ class Policy:
                 scales = [guidance_scale(1.0 - i / self.cfg.num_steps, guidance_weight)
                           for i in range(self.cfg.num_steps)]
                 rtc_args = (mx.array(target), mx.array(weights), mx.array(scales, dtype=mx.float32))
-                if self._guided_expert is None:
-                    self._guided_expert = guided_expert(self.model.expert)
+                if self._guided_expert is None and self.cfg.guided_transposes:
+                    self._guided_expert, self.guided_copies = guided_expert(self.model.expert)
         t1 = time.perf_counter()
         if pending is not None:
             kv = self._prefill_pending(pending, tokens, key_mask)

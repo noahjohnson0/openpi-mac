@@ -64,7 +64,8 @@ def test_sampler_matches_the_published_kinetix_implementation(case):
 
     policy = SimpleNamespace(model=SimpleNamespace(velocity=velocity), _guided_expert=None, _temb=[i / steps for i in range(steps)],
                              _mods=[None] * steps, cfg=SimpleNamespace(
-                                 num_steps=steps, expert_attention="plain", fused_expert_residual=False))
+                                 num_steps=steps, expert_attention="plain", fused_expert_residual=False,
+                                 guided_transposes=True))
     noise = mx.array(REFERENCE[f"noise_{case}"])
     plain = Policy._denoise_impl(policy, [], None, 0, None, noise)
     np.testing.assert_allclose(np.asarray(plain), REFERENCE[f"plain_{case}"], atol=2e-5)
@@ -150,10 +151,11 @@ def test_guided_expert_matches_plain_autodiff(flags, monkeypatch):
     cfg = model.cfg.expert
     monkeypatch.setattr(runtime, "PaligemmaTokenizer", lambda _: _Tok())
     policy_from_options(model, parse_mlx_args(parser, flags), False)
-    expert = guided_expert(model.expert)
+    expert, added = guided_expert(model.expert)
     wrapped = [type(p) is TransposedBackward for layer in expert.layers for block in (layer.self_attn, layer.mlp)
                for p in block.children().values()]
     assert all(wrapped) or flags[:1] == ["--quant"]
+    assert len(added) == sum(wrapped)
     assert not any(type(p) is TransposedBackward for layer in model.expert.layers
                    for p in layer.mlp.children().values())
     key_mask = mx.array([[True] * 5 + [False] * 2])

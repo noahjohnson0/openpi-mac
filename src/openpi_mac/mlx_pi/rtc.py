@@ -71,7 +71,7 @@ class TransposedBackward(nn.Module):
 def guided_expert(expert):
     """The action expert with both layouts of every bias-free float projection, for the guided sampler only.
 
-    Other projections, such as quantized ones, keep MLX's own gradient. The rest of the expert is shared.
+    Returns the module and the arrays it adds to the model's own. Other projections, such as quantized ones, keep MLX's own gradient. The rest of the expert is shared.
     """
     from openpi_mac.mlx_pi.runtime import KNLinear  # noqa: PLC0415
 
@@ -85,13 +85,14 @@ def guided_expert(expert):
                 if type(projection) is KNLinear:
                     transposed = projection.weight_kn
                     weight = mx.contiguous(transposed.T)
+                    added.append(weight)
                 elif type(projection) is nn.Linear and "bias" not in projection:
                     weight = projection.weight
                     transposed = mx.contiguous(weight.T)
+                    added.append(transposed)
                 else:
                     continue
-                added += [weight, transposed]
                 setattr(block, key, TransposedBackward(weight, transposed))
             setattr(layer, name, block)
     mx.eval(added)
-    return stack
+    return stack, added

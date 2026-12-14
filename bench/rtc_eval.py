@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 from importlib.metadata import distributions
 import json
@@ -118,6 +119,62 @@ def time_policy(args):
             "system_after": after, "measurement_status": measurement_status(before, after, env),
             "timing_boundary": "ServedPolicy.infer policy_timing.infer_ms, through action materialization",
             "fixture_seed": 0, "server_seed": 0, "guidance_weight": 5, "delay": 2, "overlap": 5}
+
+
+def time_guidance(args):
+    """Plain, autodiff-guided and transpose-guided sampling on one model, interleaved, with action error.
+
+    Both guided samplers share the weights, observation, prefix and noise. Action error is against the same
+    sampler at float32, through MLX's autodiff, over eight noise samples.
+    """
+    from openpi_mac.mlx_pi.runtime import Policy
+    from openpi_mac.serving.policy import ServedPolicy
+    from run import mlx_memory
+
+    env = run_environment(args)
+    horizon, stride = CONFIGS[args.config].action_horizon, int(args.replan_steps[0])
+    delay = int(args.sweep_delays[0])
+    before = harness.system_snapshot()
+    load = lambda checkpoint, options: load_served_policy(args.config, checkpoint, args.norm_stats, seed=0, options=options)
+    policy = load(args.checkpoint, args)
+    autodiff = ServedPolicy(policy.cfg, Policy(policy.policy.model, policy.policy.tok, dataclasses.replace(
+        policy.policy.cfg, guided_transposes=False)), policy.norm)
+    images, state, noise = fixed_inputs(cams=2, action_horizon=horizon)
+    obs = {"observation/image": images["base_0_rgb"], "observation/wrist_image": images["left_wrist_0_rgb"],
+           "observation/state": state, "prompt": "pick up the black bowl and place it on the plate"}
+    prior = policy.infer(obs, noise=noise)["actions"][stride:]
+    guided = {**obs, "rtc": {"previous_actions": prior, "delay": delay, "guidance_weight": args.guidance_weight}}
+    variants = {"plain": (policy, obs), "rtc_autodiff": (autodiff, guided), "rtc": (policy, guided)}
+    calls = {name: [] for name in variants}
+    mx.reset_peak_memory()
+    for i in range(35):
+        names = list(variants)
+        for name in names[i % 3:] + names[:i % 3]:
+            timing = variants[name][0].infer(variants[name][1], noise=noise)["policy_timing"]
+            if i >= 5:
+                calls[name].append(timing)
+    memory = {"peak_mem_gb": round(mx.get_peak_memory() / 1e9, 2),
+              "active_mem_gb": round(mx.get_active_memory() / 1e9, 2), "memory": mlx_memory(policy.policy)}
+    after = harness.system_snapshot()
+    noises = [np.random.default_rng(seed).standard_normal(noise.shape).astype(np.float32) for seed in range(8)]
+    chunks = {name: np.stack([p.infer(o, noise=z)["actions"] for z in noises]) for name, (p, o) in variants.items()}
+    options = argparse.Namespace(**{**vars(args), "dtype": "float32", "siglip_gelu_fp32": True})
+    reference = load(args.reference_checkpoint, options)
+    reference.policy.cfg = dataclasses.replace(reference.policy.cfg, guided_transposes=False)
+    exact = {name: np.stack([reference.infer(o, noise=z)["actions"] for z in noises]) for name, (_, o) in variants.items()}
+    error = {name: {"mean_abs": float(np.abs(chunks[name] - exact[name]).mean()),
+                    "max_abs": float(np.abs(chunks[name] - exact[name]).max())} for name in variants}
+    error["rtc_vs_rtc_autodiff"] = {"mean_abs": float(np.abs(chunks["rtc"] - chunks["rtc_autodiff"]).mean()),
+                                    "max_abs": float(np.abs(chunks["rtc"] - chunks["rtc_autodiff"]).max())}
+    env["input_shape"]["prompt_tokens"] = None if CONFIGS[args.config].discrete_state_input else int(
+        policy.policy.tok.tokenize(obs["prompt"])[1].sum())
+    return {**memory, "calls": calls, "warmup_rounds": 5, "environment": env, "system_before": before,
+            "system_after": after, "measurement_status": measurement_status(before, after, env),
+            "guided_copy_gb": round(sum(a.nbytes for a in policy.policy.guided_copies) / 1e9, 3),
+            "action_error_robot_units": error, "action_error_noise_seeds": len(noises),
+            "timing_boundary": "ServedPolicy.infer policy_timing.infer_ms, through action materialization",
+            "fixture_seed": 0, "server_seed": 0, "guidance_weight": args.guidance_weight, "delay": delay,
+            "overlap": len(prior)}
 
 
 def run_id(suite, strategy, delay):
@@ -243,7 +300,7 @@ def check_parity(args, suite):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke", "literature", "sweep"))
+    parser.add_argument("phase", choices=("timing", "parity", "fixed", "real", "smoke", "literature", "sweep", "guidance"))
     parser.add_argument("--out", type=Path, required=True)
     cache = DATA_HOME
     add_mlx_args(parser)
@@ -261,6 +318,7 @@ def parse_args(argv=None):
     sweep.add_argument("--sweep-delays", nargs="+", default=["2"], metavar="D", help="delay steps, or wall for measured delay")
     sweep.add_argument("--replan-steps", nargs="+", default=["5"], metavar="S",
                        help="minimum execution horizon; d means max(delay, 1), as in the paper's delay sweep")
+    sweep.add_argument("--reference-checkpoint", help="float32 weights for the guidance phase's action error")
     sweep.add_argument("--first-trial", type=int, default=0)
     sweep.add_argument("--guidance-weight", type=float, default=5.0)
     sweep.add_argument("--action-noise", type=float, default=0.0)
@@ -268,7 +326,7 @@ def parse_args(argv=None):
                         help="evaluate only these runs of a fixed or real phase, e.g. libero_10-rtc-4 (to repeat contended runs)")
     args = parse_mlx_args(parser, argv)
     paper = PAPER_PROTOCOLS[args.protocol] if args.phase == "literature" else None
-    if args.phase != "sweep":
+    if args.phase not in ("sweep", "guidance"):
         args.config = paper.config if paper else "pi05_libero"
     elif "d" in args.replan_steps and "wall" in args.sweep_delays:
         parser.error("--replan-steps d needs fixed delays")
@@ -277,6 +335,8 @@ def parse_args(argv=None):
     else:
         args.checkpoint = args.checkpoint or str(cache / "pi05_libero_mlx_bf16")
         args.norm_stats = args.norm_stats or str(cache / "pi05_libero_jax/assets")
+    args.reference_checkpoint = args.reference_checkpoint or (
+        args.checkpoint if args.config == "pi05_libero_lerobot" else str(cache / "pi05_libero"))
     args.suites = args.suites or (PAPER_SUITES if paper else SUITES)
     if args.trials is None:
         args.trials = 50 if paper else 2
@@ -297,6 +357,9 @@ def main():
     args.out.mkdir(parents=True)
     if args.phase == "timing":
         (args.out / "timing.json").write_text(json.dumps(time_policy(args), indent=2) + "\n")
+        return
+    if args.phase == "guidance":
+        (args.out / "guidance.json").write_text(json.dumps(time_guidance(args), indent=2) + "\n")
         return
     args.environment = run_environment(args)
     (args.out / "environment.json").write_text(json.dumps(args.environment, indent=2) + "\n")
