@@ -6,7 +6,7 @@
 Writes realtime_runs.jsonl (one row per evaluated condition, with its run manifest, system snapshots
 and every episode row), realtime_inference.jsonl (the paired timing phase) and
 realtime_environment.jsonl (one row per phase attempt). Each row carries the phase environment as `env`.
-The home directory and login name are stripped from every row, so pack on a machine that shares them
+Process names, the home directory and the login name are stripped from every row, so pack on a machine that shares them
 with the one that ran.
 
 A run repeated with `bench/rtc_eval.py <phase> --runs RUN_ID ...` goes in the tree as `<phase>-rerun<N>/`.
@@ -38,6 +38,14 @@ def upstream_trace(log):
     return {key: match[0] if match else None for key, match in found.items()}
 
 
+def read_run(manifest):
+    """A run manifest without process names, which say what else runs on the machine."""
+    run = json.loads(manifest.read_text())
+    for when in ("system_before", "system_after"):
+        run.get(when, {}).pop("top_processes", None)
+    return run
+
+
 def attempts(tree, phase):
     """The phase directory, then its rerun directories in rerun order."""
     reruns = [(int(m[1]), p) for p in tree.glob(f"{phase}-rerun*") if (m := re.fullmatch(rf"{phase}-rerun(\d+)", p.name))]
@@ -64,7 +72,7 @@ def pack(tree, machine):
             if not manifest.exists():
                 raise ValueError(f"{directory} has no run.json; pack only finished phases")
             row = {"env": env, "machine": machine, "phase": phase, "attempt": root.name, "run_id": directory.name,
-                   "run": json.loads(manifest.read_text()),
+                   "run": read_run(manifest),
                    "episodes": read_jsonl(directory / "episodes.jsonl")}
             if phase == "parity":
                 suite = directory.name.split("-", 1)[0]

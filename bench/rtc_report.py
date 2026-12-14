@@ -165,15 +165,13 @@ def main():
     parser.add_argument("--literature", action="store_true", help="aggregate fixed-handoff probes from dN subdirs")
     parser.add_argument("--trials", type=int, default=2, help="expected trials per task in the literature phases")
     parser.add_argument("--current", action="store_true",
-                        help="the current protocol: fixed and measured phases both on the m5-max tree or records")
+                        help="the current protocol: fixed and measured phases both on m5-max, from packed records")
     parser.add_argument("--out", type=Path, required=True, help="success-rate CSV")
     args = parser.parse_args()
-    if args.current and (args.literature or args.m4_pro):
-        parser.error("--current aggregates one m5-max tree; drop --literature and --m4-pro")
+    if args.current and (args.literature or args.m4_pro or args.m5_max or not args.records):
+        parser.error("--current aggregates packed --records only; rtc_pack.py picks each run's latest attempt")
     if not args.records and not args.current and (not args.m4_pro or not args.m5_max):
         parser.error("supply --records or both --m4-pro and --m5-max")
-    if args.current and not args.records and not args.m5_max:
-        parser.error("--current needs --m5-max or --records")
     records = None
     if args.records:
         records = {}
