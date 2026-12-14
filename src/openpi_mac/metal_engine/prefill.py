@@ -1,9 +1,10 @@
 """Gemma 2B prefix pass (PaliGemma language model) as one Metal program, writing the expert's KV cache.
 
-Follows the tuned BF16 MLX path (`--tuned`): Gemma RMSNorm through the fused rms_affine kernel, q/k/v,
-o, gate, up and down projections routed like MLX's matmul (regular NAX tiles, split-K for k/v and down),
-RoPE at positions 0..P-1, residual adds rounded as MLX's separate adds. Two fusions keep MLX's rounding:
-GELU(gate) * up runs in the gate/up GEMM epilogue and the residual add in the o and down epilogues.
+Follows the tuned BF16 MLX path (`--tuned`): Gemma RMSNorm through the fused rms_affine kernel, o, gate, up
+and down projections routed like MLX's matmul (regular NAX tiles, split-K for down), residual adds rounded as
+MLX's separate adds. Three fusions keep MLX's rounding: q, k and v run as one GEMM that sums the k and v
+columns in split-K's two halves and whose epilogue applies RoPE at positions 0..P-1 and writes the KV cache,
+GELU(gate) * up runs in the gate/up GEMM epilogue, and the residual add in the o and down epilogues.
 
 The one deliberate difference is attention: MLX runs maskless head-dim-256 attention unfused (bf16
 scores, softmax, matmul); the engine uses the fused NAX kernel, which keeps scores in float32 and is
@@ -60,7 +61,10 @@ class PrefixEncoder:
         up = lambda a: ctx.array(np.ascontiguousarray(a))  # noqa: E731
         self.input_norm = [up(a.astype(np.float32)) for a in w.input_norm]
         self.post_norm = [up(a.astype(np.float32)) for a in w.post_norm]
-        self.q, self.k, self.v, self.o = (list(map(up, x)) for x in (w.q, w.k, w.v, w.o))
+        # The last layer only provides keys and values, so it keeps separate k and v projections.
+        self.qkv = [up(ops.pack_qkv(w.q[i].T, w.k[i].T, w.v[i].T, hd).T) for i in range(w.depth - 1)]
+        self.last_k, self.last_v = up(w.k[-1]), up(w.v[-1])
+        self.o = list(map(up, w.o))
         self.gate_up = [up(ops.interleave_gate_up(g.T, u.T).T) for g, u in zip(w.gate, w.up, strict=True)]
         self.down = list(map(up, w.down))
         self.x = ctx.alloc(t * wd * BF16)
@@ -87,24 +91,33 @@ class PrefixEncoder:
         wd, hd, heads = w.width, w.head_dim, w.heads
         prog = ctx.program() if prog is None else prog
         for i in range(w.depth):
+            prog.role = "prefill.norm"
             ops.rms_affine(ctx, prog, self.x, self.input_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)
-            for weight, dest in ((self.k[i], self._k(i)), (self.v[i], self._v(i))):
-                ops.matmul(ctx, prog, self.h, weight, dest, t, hd, wd, transpose_b=False, scratch=self.scratch)
-            ops.rope(ctx, prog, self._k(i), t, 1, hd, base=w.rope_base)
-            if i + 1 == w.depth:
-                break  # The last layer only provides keys and values.
-            ops.matmul(ctx, prog, self.h, self.q[i], self.qb, t, heads * hd, wd, transpose_b=False,
-                       scratch=self.scratch)
-            ops.rope(ctx, prog, self.qb, t, heads, hd, base=w.rope_base)
+            if i + 1 == w.depth:  # The last layer only provides keys and values.
+                for weight, dest in ((self.last_k, self._k(i)), (self.last_v, self._v(i))):
+                    prog.role = "prefill.kv"
+                    ops.matmul(ctx, prog, self.h, weight, dest, t, hd, wd, transpose_b=False, scratch=self.scratch)
+                prog.role = "prefill.rope"
+                ops.rope(ctx, prog, self._k(i), t, 1, hd, base=w.rope_base)
+                break
+            prog.role = "prefill.qkv"
+            ops.gemm(ctx, prog, self.h, self.qkv[i], self.qb, t, (heads + 2) * hd, wd, transpose_b=False,
+                     epilogue=ops.EPI_PREFIX_QKV, heads=(hd, hd), ldd=heads * hd, rope_base=w.rope_base,
+                     caches=(self._k(i), self._v(i)), tile=ops.PREFIX_QKV_TILE)
+            prog.role = "prefill.attention"
             ops.attention(ctx, prog, self.qb, self._k(i), self._v(i), self.att, heads=heads, kv_heads=1, q_len=t,
                           k_len=t, head_dim=hd, scale=hd ** -0.5, q_strides=(0, hd, heads * hd),
                           k_strides=(0, 0, hd), v_strides=(0, 0, hd), o_strides=(0, hd, heads * hd),
                           tiling=(16, 32, 1, 2))  # 16-query blocks instead of 64
+            prog.role = "prefill.o"
             ops.matmul(ctx, prog, self.att, self.o[i], self.x, t, wd, heads * hd, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
+            prog.role = "prefill.norm"
             ops.rms_affine(ctx, prog, self.x, self.post_norm[i], self.h, t, wd, eps=w.eps, adaptive=False)
+            prog.role = "prefill.gate_up"
             ops.matmul(ctx, prog, self.h, self.gate_up[i], self.act, t, 2 * w.mlp_dim, wd, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_GELU_MUL)
+            prog.role = "prefill.down"
             ops.matmul(ctx, prog, self.act, self.down[i], self.x, t, wd, w.mlp_dim, transpose_b=False,
                        scratch=self.scratch, epilogue=ops.EPI_RESIDUAL, c=self.x)
         return prog

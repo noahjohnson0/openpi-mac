@@ -82,7 +82,6 @@ class VisionEncoder:
         self.h = ctx.alloc(rows * wd * BF16)
         self.att = ctx.alloc(rows * wd * BF16)
         self.qkv_pad = ctx.alloc(3 * rows * w.heads * self.PAD * BF16)  # pad columns stay zero
-        self.att_pad = ctx.alloc(rows * w.heads * self.PAD * BF16)
         self.act = ctx.alloc(rows * w.mlp_dim * BF16)
         self.scratch = ctx.alloc(2 * rows * wd * 4)
         self.program = self.record() if own_program else None
@@ -96,6 +95,7 @@ class VisionEncoder:
         ctx, w = self.ctx, self.w
         rows, wd, heads, pad = self.images * self.patches, w.width, w.heads, self.PAD
         prog = ctx.program() if prog is None else prog
+        prog.role = "vision.patch_embed"
         ops.patch_embed(ctx, prog, self.pixels, self.patch_w, self.patch_b, self.pos, self.x, images=self.images,
                         size=w.image_size, patch=w.patch, width=wd)
         block = rows * heads * pad * BF16
@@ -103,22 +103,31 @@ class VisionEncoder:
         strides = (per_image, pad, heads * pad)
         for i in range(w.depth):
             ln1_w, ln1_b, ln2_w, ln2_b = self.ln[i]
+            prog.role = "vision.norm"
             ops.layer_norm(ctx, prog, self.x, ln1_w, ln1_b, self.h, rows, wd, w.eps)
+            prog.role = "vision.qkv"
             ops.matmul(ctx, prog, self.h, self.qkv[i][0], self.qkv_pad, rows, 3 * wd, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_HEADS, bias=self.qkv[i][1], heads=(self.head_dim, pad))
-            ops.attention(ctx, prog, (self.qkv_pad, 0), (self.qkv_pad, block), (self.qkv_pad, 2 * block), self.att_pad,
+            prog.role = "vision.attention"
+            ops.attention(ctx, prog, (self.qkv_pad, 0), (self.qkv_pad, block), (self.qkv_pad, 2 * block), self.att,
                           heads=heads, kv_heads=heads, q_len=self.patches, k_len=self.patches, head_dim=pad,
                           scale=self.head_dim ** -0.5, q_strides=strides, k_strides=strides, v_strides=strides,
-                          o_strides=strides, batch=self.images)
-            ops.unpad_heads(ctx, prog, self.att_pad, self.att, rows, heads, self.head_dim, pad)
+                          o_strides=(self.patches * wd, self.head_dim, wd), batch=self.images,
+                          output_dims=self.head_dim)
+            prog.role = "vision.o"
             ops.matmul(ctx, prog, self.att, self.o[i][0], self.x, rows, wd, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_RESIDUAL, c=self.x, bias=self.o[i][1])
+            prog.role = "vision.norm"
             ops.layer_norm(ctx, prog, self.x, ln2_w, ln2_b, self.h, rows, wd, w.eps)
+            prog.role = "vision.fc1"
             ops.matmul(ctx, prog, self.h, self.fc1[i][0], self.act, rows, w.mlp_dim, wd, transpose_b=True,
                        epilogue=ops.EPI_BIAS_GELU, bias=self.fc1[i][1])
+            prog.role = "vision.fc2"
             ops.matmul(ctx, prog, self.act, self.fc2[i][0], self.x, rows, wd, w.mlp_dim, transpose_b=True,
                        scratch=self.scratch, epilogue=ops.EPI_BIAS_RESIDUAL, c=self.x, bias=self.fc2[i][1])
+        prog.role = "vision.norm"
         ops.layer_norm(ctx, prog, self.x, *self.post, self.h, rows, wd, w.eps)
+        prog.role = "vision.projector"
         ops.matmul(ctx, prog, self.h, self.proj[0], self.out, rows, w.out_width, wd, transpose_b=True,
                    epilogue=ops.EPI_BIAS, bias=self.proj[1])
         return prog

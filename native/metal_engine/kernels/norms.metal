@@ -58,7 +58,8 @@ constant bool OUT_F32 [[function_constant(404)]];
   }
 }
 
-// mx.fast.layer_norm (MLX layer_norm_single_row, 8 reads per thread) with bf16 weight and bias.
+// mx.fast.layer_norm (MLX layer_norm_single_row, 8 reads per thread) with bf16 weight and bias, for rows a
+// multiple of 8 wide: each thread loads and stores its 8 values as two vectors.
 [[kernel]] void pe_layer_norm(const device bf16* x [[buffer(0)]], const device bf16* w [[buffer(1)]],
                               const device bf16* b [[buffer(2)]], device bf16* out [[buffer(3)]],
                               constant float& eps [[buffer(4)]], constant uint& axis_size [[buffer(5)]],
@@ -74,9 +75,14 @@ constant bool OUT_F32 [[function_constant(404)]];
   w += lid * N_READS;
   b += lid * N_READS;
   out += gid * size_t(axis_size) + lid * N_READS;
-  const bool safe = lid * N_READS + N_READS <= axis_size;
-  const int n = max(int(axis_size) - int(lid * N_READS), 0);
-  for (int i = 0; i < (safe ? N_READS : n); i++) thread_x[i] = x[i];
+  const bool inside = lid * N_READS < axis_size;
+  if (inside) {
+    const float4 lo = float4(*(const device bfloat4*)x), hi = float4(*(const device bfloat4*)(x + 4));
+    for (int i = 0; i < 4; i++) {
+      thread_x[i] = lo[i];
+      thread_x[i + 4] = hi[i];
+    }
+  }
 
   auto threadgroup_sum = [&](thread float& v) {
     v = simd_sum(v);
@@ -91,8 +97,8 @@ constant bool OUT_F32 [[function_constant(404)]];
   threadgroup_sum(mean);
   mean /= axis_size;
   float normalizer = 0;
-  if (!safe) {
-    for (int i = n; i < N_READS; i++) thread_x[i] = mean;
+  if (!inside) {
+    for (int i = 0; i < N_READS; i++) thread_x[i] = mean;
   }
   for (int i = 0; i < N_READS; i++) {
     thread_x[i] -= mean;
@@ -100,8 +106,11 @@ constant bool OUT_F32 [[function_constant(404)]];
   }
   threadgroup_sum(normalizer);
   normalizer = metal::precise::rsqrt(normalizer / axis_size + eps);
-  for (int i = 0; i < (safe ? N_READS : n); i++) {
-    thread_x[i] *= normalizer;
-    out[i] = w[i] * bf16(thread_x[i]) + b[i];
+  if (!inside) return;
+  for (int part = 0; part < N_READS; part += 4) {
+    bfloat4 v;
+    for (int i = 0; i < 4; i++) v[i] = bf16(thread_x[part + i] * normalizer);
+    // One expression, as in MLX's scalar loop, so it contracts to the same fused multiply-add.
+    *(device bfloat4*)(out + part) = *(const device bfloat4*)(w + part) * v + *(const device bfloat4*)(b + part);
   }
 }

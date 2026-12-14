@@ -3,8 +3,9 @@
 Per flow step: action_in_proj, 18 Gemma-300M layers with adaptive RMSNorm, action_out_proj and the Euler
 update, all recorded once and replayed each call. Arithmetic follows the tuned MLX path
 (`--tuned --expert-attention split-kv`): fused qkv and gate/up projections on MLX's thin NAX GEMM,
-RoPE at the prefix length, split-KV attention over prefix + suffix keys, and the fused residual + adaRMS
-kernel. The adaRMS modulations depend only on the fixed time grid and are inputs computed at load time.
+RoPE at the prefix length, and the fused residual + adaRMS kernel. Attention over prefix + suffix keys differs
+from MLX's split-KV kernel: a thin GEMM writes float32 scores, then one kernel applies softmax times values, so
+partial sums are added in another order. The adaRMS modulations depend only on the fixed time grid and are inputs computed at load time.
 """
 
 from __future__ import annotations
@@ -82,8 +83,7 @@ class ExpertDenoiser:
         self.att = ctx.alloc(r * heads * hd * BF16)
         self.y = ctx.alloc(r * wd * BF16)
         self.act = ctx.alloc(r * w.mlp_dim * BF16)
-        blocks = 64  # upper bound of the split-KV block count for up to 128 query rows
-        self.scratch = ctx.alloc(h * heads * blocks * (hd + 2) * 4)
+        self.scores = ctx.alloc(-(-h * heads // 16) * 16 * -(-keys // 32) * 32 * 4)
         self.program = self.record() if own_program else None
 
     # ------------------------------------------------------------------ layout helpers
@@ -125,34 +125,44 @@ class ExpertDenoiser:
 
         for s in range(self.steps):
             if want("head"):
+                prog.role = "denoise.action_in"
                 ops.linear_f32_bias(ctx, prog, self.x_t, *self.action_in, self.x, h, wd, self.action_dim)
             if want("norm"):
+                prog.role = "denoise.norm"
                 ops.rms_affine(ctx, prog, self.x, self._mod(s, 0), self.h, h, wd, eps=w.eps, adaptive=True)
             for i in range(w.depth):
                 if want("qkv"):
+                    prog.role = "denoise.qkv"
                     ops.gemm_thin(ctx, prog, self.h, self.qkv[i], self.q, r, (heads + 2) * hd, wd,
                                   epilogue=ops.EPI_QKV_ROPE, k_cache=self._k(i), v_cache=self._v(i),
                                   q_cols=heads * hd, kv_cols=hd, head_dim=hd, position=self.prefix_len,
                                   rope_base=w.rope_base, tile=thin, cache_rows=h)
                 if want("attention"):
-                    ops.attention_split(ctx, prog, self.q, self._k(i), self._v(i), self.att, self.scratch,
-                                        rows=h * heads, k_len=self.cache_rows, head_dim=hd, scale=hd ** -0.5)
+                    prog.role = "denoise.attention"
+                    ops.attention_scores(ctx, prog, self.q, self._k(i), self._v(i), self.att, self.scores,
+                                         rows=h * heads, k_len=self.cache_rows, head_dim=hd, scale=hd ** -0.5)
                 if want("o"):
+                    prog.role = "denoise.o"
                     ops.gemm_thin(ctx, prog, self.att, self.o[i], self.y, r, wd, heads * hd, tile=thin)
                 if want("norm"):
+                    prog.role = "denoise.norm"
                     ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * i + 1), self.h, h, wd, eps=w.eps,
                                    adaptive=True, branch=self.y, previous=self._mod(s, 2 * i), state=self.x)
                 if want("gate_up"):
+                    prog.role = "denoise.gate_up"
                     ops.gemm_thin(ctx, prog, self.h, self.gate_up[i], self.act, r, 2 * w.mlp_dim, wd,
                                   epilogue=ops.EPI_GELU_MUL, tile=thin)
                 if want("down"):
+                    prog.role = "denoise.down"
                     ops.gemm_thin(ctx, prog, self.act, self.down[i], self.y, r, wd, w.mlp_dim, tile=thin)
                 last = i + 1 == w.depth
                 if want("norm"):
+                    prog.role = "denoise.norm"
                     ops.rms_affine(ctx, prog, self.x, self._mod(s, 2 * w.depth if last else 2 * i + 2), self.h, h,
                                    wd, eps=w.eps, adaptive=True, branch=self.y, previous=self._mod(s, 2 * i + 1),
                                    state=self.x, out_f32=self.h_f32 if last else None)
             if want("head"):
+                prog.role = "denoise.action_out"
                 ops.linear_f32_euler(ctx, prog, self.h_f32, *self.action_out, self.x_t, self.partials, h,
                                      self.action_dim, wd, dt)
         return prog

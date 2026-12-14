@@ -16,6 +16,9 @@ from openpi_mac.metal_engine.host import Context, Program, RunStats
 from openpi_mac.metal_engine.prefill import PrefixEncoder
 from openpi_mac.metal_engine.vision import VisionEncoder
 
+# Dispatches in the first command buffer, which the GPU starts on while the host encodes the rest.
+FIRST_COMMIT = 30
+
 
 class Pi05Engine:
     def __init__(self, checkpoint: str | Path, *, cameras: int, horizon: int, steps: int, max_text: int = 200,
@@ -45,6 +48,7 @@ class Pi05Engine:
             self.vision.record(prog, images=cameras)
             self.prefix.record(prog, tokens=prefix, cache_rows=prefix + self.horizon)
             self.expert.record(prog, prefix_len=prefix)
+            prog.split(FIRST_COMMIT)
             self._programs[key] = prog
         return self._programs[key]
 

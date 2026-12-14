@@ -19,6 +19,9 @@ constant bool do_causal [[function_constant(301)]];
 constant bool has_sinks [[function_constant(302)]];
 constant bool save_lse [[function_constant(303)]];
 constant int window_size [[function_constant(304)]];
+// Engine addition: store only the first output_dims columns (heads padded with zero dims); 0 stores all.
+constant int output_dims_c [[function_constant(306)]];
+constant int output_dims = is_function_constant_defined(output_dims_c) ? output_dims_c : 0;
 constant bool has_window = window_size > 0;
 
 template <typename T>
@@ -551,6 +554,8 @@ template <
       return;
 
     Otile.store_rows(O, int(params->O_strides[2]), lim_rows_q);
+  } else if (output_dims > 0) {
+    Otile.store_safe(O, int(params->O_strides[2]), short2(output_dims, decltype(Otile)::kRows));
   } else {
     Otile.store(O, int(params->O_strides[2]));
   }

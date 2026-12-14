@@ -58,9 +58,9 @@ int32_t pe_program_size(PeContext* ctx, int64_t program);
 int32_t pe_dispatch(PeContext* ctx, int64_t program, int64_t pipeline, const PeBinding* bindings, int32_t n_bindings,
                     const PeBytes* bytes, int32_t n_bytes, uint32_t threadgroup_memory, const uint32_t grid[3],
                     const uint32_t threadgroup[3]);
-// End the current command buffer after the last recorded dispatch, so the GPU can start on it while the
-// host encodes the rest.
-void pe_split(PeContext* ctx, int64_t program);
+// End a command buffer after the first `after` recorded dispatches, so the GPU can start on it while the host
+// encodes the rest.
+void pe_split(PeContext* ctx, int64_t program, int32_t after);
 // Concurrent programs let consecutive dispatches overlap unless a barrier separates them; serial programs
 // (the default) order every dispatch after the previous one.
 void pe_program_set_concurrent(PeContext* ctx, int64_t program, int32_t concurrent);

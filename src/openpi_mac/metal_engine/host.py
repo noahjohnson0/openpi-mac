@@ -59,7 +59,7 @@ def _load(path: Path):
         "pe_program_size": (i32, [p, i64]),
         "pe_dispatch": (i32, [p, i64, i64, ctypes.POINTER(_Binding), i32, ctypes.POINTER(_Bytes), i32, u32,
                               ctypes.POINTER(u32), ctypes.POINTER(u32)]),
-        "pe_split": (None, [p, i64]),
+        "pe_split": (None, [p, i64, i32]),
         "pe_program_set_concurrent": (None, [p, i64, i32]),
         "pe_barrier": (None, [p, i64]),
         "pe_run": (ctypes.c_int, [p, i64, i32, i32, i32, ctypes.POINTER(_Stats), err, ctypes.c_size_t]),
@@ -116,6 +116,7 @@ class Context:
         # (activations, KV cache, scratch).
         self.uploaded_bytes = 0
         self.working_bytes = 0
+        self._gelu_table: Buffer | None = None
 
     def device_allocated(self) -> int:
         """MTLDevice.currentAllocatedSize: every Metal allocation of this process, in bytes."""
@@ -155,6 +156,16 @@ class Context:
         self.pipeline_names[handle] = function
         return handle
 
+    def gelu_table(self) -> Buffer:
+        """gelu_approx of every bf16 bit pattern, computed once by the kernels' own gelu_approx_bf16."""
+        if self._gelu_table is None:
+            self._gelu_table = self.alloc(65536 * 2)
+            prog = self.program()
+            prog.dispatch(self.pipeline("pe_gelu_table"), {0: self._gelu_table}, grid=(65536 // 32, 1, 1),
+                          threadgroup=(32, 1, 1))
+            prog.run()
+        return self._gelu_table
+
     def program(self, concurrent: bool = False) -> Program:
         prog = Program(self, self.lib.pe_program(self.ptr))
         if concurrent:
@@ -167,6 +178,8 @@ class Program:
         self.ctx, self.handle = ctx, handle
         self._keep: list = []
         self.labels: list[str] = []  # pipeline function per dispatch, for profiling
+        self.role = ""  # set by recorders before each operation; kept per dispatch in `roles`
+        self.roles: list[str] = []
 
     def __len__(self) -> int:
         return self.ctx.lib.pe_program_size(self.ctx.ptr, self.handle)
@@ -175,6 +188,7 @@ class Program:
         self.ctx.lib.pe_program_clear(self.ctx.ptr, self.handle)
         self._keep.clear()
         self.labels.clear()
+        self.roles.clear()
 
     def dispatch(self, pipeline: int, buffers: dict[int, Buffer | tuple[Buffer, int]], grid, threadgroup,
                  constants: dict[int, bytes | np.ndarray] | None = None, threadgroup_memory: int = 0) -> int:
@@ -197,14 +211,16 @@ class Program:
         if index < 0:
             raise RuntimeError("invalid dispatch")
         self.labels.append(self.ctx.pipeline_names.get(pipeline, "?"))
+        self.roles.append(self.role)
         return index
 
     def barrier(self):
         """Order the next dispatch after every earlier one (concurrent programs)."""
         self.ctx.lib.pe_barrier(self.ctx.ptr, self.handle)
 
-    def split(self):
-        self.ctx.lib.pe_split(self.ctx.ptr, self.handle)
+    def split(self, after: int):
+        """End a command buffer after the first `after` dispatches."""
+        self.ctx.lib.pe_split(self.ctx.ptr, self.handle, after)
 
     def run(self, repeat: int = 1, first: int = 0, last: int = -1) -> RunStats:
         stats = _Stats()

@@ -16,8 +16,12 @@ import shlex
 import statistics
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import harness
+
 from openpi_mac.config import DATA_HOME
 
 LOCK = DATA_HOME / "gpu.lock"
@@ -33,6 +37,12 @@ def run(cmd: list[str], *, lock_held: bool, python: str, env: dict[str, str]) ->
     return p.stdout
 
 
+def wait_quiet(seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and harness.system_snapshot()["contended"]:
+        time.sleep(5)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--max-retries", type=int, default=8)
@@ -41,6 +51,8 @@ def main():
     ap.add_argument("--official", action="store_true", help="retry contended runs until each round is official")
     ap.add_argument("--lock-held", action="store_true", help="use only when the driver itself is running under flock")
     ap.add_argument("--idle-before", type=float, default=3, help="seconds before each official run's system snapshot")
+    ap.add_argument("--wait-quiet", type=float, default=0, metavar="SECONDS",
+                    help="before each run, outside the lock, wait up to this long for an idle CPU and GPU")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--case-python", action="append", default=[], metavar="NAME=PYTHON")
     ap.add_argument("--case-env", action="append", default=[], metavar="NAME=KEY=VALUE")
@@ -80,6 +92,7 @@ def main():
         while pending:
             name, flags = pending.pop(0)
             attempts[name] += 1
+            wait_quiet(args.wait_quiet)
             out = run([str(HERE / "run.py"), "mlx", *flags, *common, "--tag", f"ab-{name}",
                        "--round", str(r + 1), "--attempt", str(attempts[name])],
                       lock_held=args.lock_held, python=pythons[name], env=environments[name])

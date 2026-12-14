@@ -30,7 +30,8 @@ shape=(--cams 2 --horizon 10 --no-discrete-state-input)
 bf16=(--tuned --expert-attention split-kv)
 int8=("${bf16[@]}" --prefill-quant metal-int8 --prefill-calibration "$calibration")
 printf -v common '%q ' --checkpoint "$weights" "${shape[@]}"
-flock "$lock" "$python" -u bench/ab.py --lock-held --official --rounds 3 --max-retries 48 --no-fidelity \
+# Each run takes the GPU lock on its own, after waiting up to WAIT seconds for an idle machine.
+"$python" -u bench/ab.py --official --wait-quiet "${WAIT:-900}" --rounds 3 --max-retries 200 --no-fidelity \
     --idle-before 4 --out "$out/metal_engine_timing.jsonl" \
     "engine=${common}--engine metal" "mlx-bf16=${common}${bf16[*]}" "mlx-int8=${common}${int8[*]}"
 

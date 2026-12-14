@@ -1,4 +1,4 @@
-// Small utility kernels: used by tests and by the host-overhead microbenchmark.
+// Small utility kernels: the GELU table and a scaling kernel for tests and the host-overhead microbenchmark.
 #include "common.h"
 
 // out[i] = in[i] * scale, one thread per element.
@@ -10,9 +10,7 @@
 
 #include "activations.h"
 
-// out[i] = gelu_approx(g[i]) * u[i] with the MLX rounding sequence (activation tests).
-[[kernel]] void pe_gelu_mul(const device bf16* g [[buffer(0)]], const device bf16* u [[buffer(1)]],
-                            device bf16* out [[buffer(2)]], constant uint& n [[buffer(3)]],
-                            uint i [[thread_position_in_grid]]) {
-  if (i < n) out[i] = bf16(gelu_mul_bf16(float(g[i]), float(u[i])));
+// table[bits] = gelu_approx of the bf16 value with those bits (inputs of gelu_lookup).
+[[kernel]] void pe_gelu_table(device bf16* table [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+  table[i] = bf16(gelu_approx_bf16(float(as_type<bf16>(ushort(i)))));
 }

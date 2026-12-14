@@ -220,9 +220,9 @@ void pe_program_set_concurrent(PeContext* ctx, int64_t program, int32_t concurre
 
 void pe_barrier(PeContext* ctx, int64_t program) { ctx->programs.at(program).pending_barrier = true; }
 
-void pe_split(PeContext* ctx, int64_t program) {
+void pe_split(PeContext* ctx, int64_t program, int32_t after) {
   auto& commands = ctx->programs.at(program).commands;
-  if (!commands.empty()) commands.back().split_after = true;
+  if (after > 0 && size_t(after) <= commands.size()) commands[after - 1].split_after = true;
 }
 
 int pe_run(PeContext* ctx, int64_t program, int32_t first, int32_t last, int32_t repeat, PeRunStats* stats,

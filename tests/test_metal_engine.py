@@ -2,7 +2,8 @@
 
 Needs an M5-class GPU (tensor units) and a build from native/metal_engine/build.sh. BF16 kernels that use
 MLX's loops and rounding sequence must match bit for bit; the tolerance in `assert_close` covers the
-documented exceptions (thin GEMM partial sums, prefix attention, the patch convolution).
+documented exceptions (thin GEMM partial sums, prefix attention, the patch convolution). The action expert's
+attention is held to MLX's own error against a float64 reference.
 """
 
 from __future__ import annotations
@@ -203,19 +204,32 @@ def test_layer_norm_matches_mlx(ctx):
 
 
 # ----------------------------------------------------------------------------------------------- attention
-def test_split_attention_matches_mlx(ctx):
-    tokens, heads, hd, keys = 10, 8, 256, 534
+@pytest.mark.parametrize("tokens,keys", [(10, 534), (10, 524), (10, 37), (50, 866)])
+def test_expert_attention_is_as_accurate_as_mlx(ctx, tokens, keys):
+    """The expert's two-phase attention merges its key blocks in another order than MLX's split kernel, so it is
+    held to a float64 reference: no further from it than MLX, up to 2%."""
+    heads, hd = 8, 256
     q, k, v = bf16_bits((tokens, heads * hd)), bf16_bits((keys, hd)), bf16_bits((keys, hd))
-    Q = mlx_bf16(q).reshape(1, tokens * heads, 1, hd)
-    K, V = mlx_bf16(k)[None, None], mlx_bf16(v)[None, None]
-    want = as_np(mx.fast.scaled_dot_product_attention(Q, K, V, scale=hd ** -0.5).reshape(tokens, heads * hd))
-    o = ctx.alloc(tokens * heads * hd * 2)
-    scratch = ctx.alloc(tokens * heads * 64 * (hd + 2) * 4)
+    Q, K, V = mlx_bf16(q).reshape(1, tokens * heads, 1, hd), mlx_bf16(k)[None, None], mlx_bf16(v)[None, None]
+    mlx = as_np(mx.fast.scaled_dot_product_attention(Q, K, V, scale=hd ** -0.5).reshape(tokens, heads * hd))
+    q64, k64, v64 = (as_np(mlx_bf16(x)).astype(np.float64) for x in (q.reshape(-1, hd), k, v))
+    scores = q64 @ k64.T * hd ** -0.5
+    weights = np.exp(scores - scores.max(1, keepdims=True))
+    exact = (weights / weights.sum(1, keepdims=True) @ v64).reshape(tokens, heads * hd)
+    rows = -(-tokens * heads // 16) * 16
+    o = ctx.alloc(rows * hd * 2)
     prog = ctx.program(concurrent=True)
-    ops.attention_split(ctx, prog, ctx.array(q), ctx.array(k), ctx.array(v), o, scratch, rows=tokens * heads,
-                        k_len=keys, head_dim=hd, scale=hd ** -0.5)
+    ops.attention_scores(ctx, prog, ctx.array(q), ctx.array(k), ctx.array(v), o,
+                         ctx.alloc(rows * -(-keys // 32) * 32 * 4), rows=tokens * heads, k_len=keys, head_dim=hd,
+                         scale=hd ** -0.5)
     run(prog)
-    assert_close(read(o, (tokens, heads * hd)), want)
+    got = read(o, (tokens, heads * hd))
+
+    def rel(x):
+        return np.sqrt(np.mean((x - exact) ** 2) / np.mean(exact ** 2))
+
+    print(f"engine vs exact {rel(got):.3e}, MLX vs exact {rel(mlx):.3e}")
+    assert rel(got) <= 1.02 * rel(mlx)
 
 
 @pytest.mark.parametrize("tiling", [(64, 32, 4, 2), (16, 32, 1, 2)])
@@ -257,17 +271,14 @@ def test_vision_attention_matches_mlx(ctx):
     Q, K, V = (mlx_bf16(p_).transpose(0, 2, 1, 3) for p_ in padded)
     want = as_np(mx.fast.scaled_dot_product_attention(Q, K, V, scale=hd ** -0.5).transpose(0, 2, 1, 3))
     qb, kb, vb = (ctx.array(p_) for p_ in padded)
-    o = ctx.alloc(images * tokens * heads * pad * 2)
+    o = ctx.alloc(images * tokens * heads * hd * 2)
     prog = ctx.program()
-    for i in range(images):
-        off = i * tokens * heads * pad * 2
-        ops.attention(ctx, prog, (qb, off), (kb, off), (vb, off), (o, off), heads=heads, kv_heads=heads,
-                      q_len=tokens, k_len=tokens, head_dim=pad, scale=hd ** -0.5, q_strides=(0, pad, heads * pad),
-                      k_strides=(0, pad, heads * pad), v_strides=(0, pad, heads * pad),
-                      o_strides=(0, pad, heads * pad))
+    strides = (tokens * heads * pad, pad, heads * pad)
+    ops.attention(ctx, prog, qb, kb, vb, o, heads=heads, kv_heads=heads, q_len=tokens, k_len=tokens, head_dim=pad,
+                  scale=hd ** -0.5, q_strides=strides, k_strides=strides, v_strides=strides,
+                  o_strides=(tokens * heads * hd, hd, heads * hd), batch=images, output_dims=hd)
     run(prog)
-    got = read(o, (images, tokens, heads, pad))
-    assert_close(got[..., :hd], want[..., :hd])
+    assert_close(read(o, (images, tokens, heads, hd)), want[..., :hd])
 
 
 # ----------------------------------------------------------------------------------------------- action heads
@@ -413,16 +424,6 @@ def test_projector_bias_matches_mlx(ctx):
     assert_close(read(d, (m, n)), want)
 
 
-def test_unpad_heads(ctx):
-    rows, heads, hd, pad = 512, 16, 72, 96
-    x = bf16_bits((rows, heads, pad))
-    out = ctx.alloc(rows * heads * hd * 2)
-    prog = ctx.program()
-    ops.unpad_heads(ctx, prog, ctx.array(x), out, rows, heads, hd, pad)
-    run(prog)
-    np.testing.assert_array_equal(out.view(np.uint16, (rows, heads, hd)), x[..., :hd])
-
-
 def test_patch_embed_is_close_to_mlx(ctx):
     """A float32 convolution summed in another order than MLX's, so close but not bit for bit."""
     images, size, patch, width = 2, 224, 14, 1152
@@ -447,3 +448,61 @@ def test_context_accounts_memory(ctx):
     assert ctx.uploaded_bytes - uploaded == 1 << 20
     assert ctx.working_bytes - working == 3 << 20
     assert ctx.device_allocated() - device >= 4 << 20
+
+
+# ----------------------------------------------------------------------------------------------- engine shortcuts
+def test_gelu_table_matches_the_kernels_formula_and_mlx(ctx):
+    """Every finite bf16 input: the table must hold MLX's bf16 gelu_approx."""
+    table = ctx.gelu_table().view(np.uint16, (65536,)).copy()
+    bits = np.arange(65536, dtype=np.uint16)
+    finite = (bits & 0x7F80) != 0x7F80
+    want = as_np(nn.gelu_approx(mlx_bf16(bits)))
+    assert np.array_equal(as_np(mlx_bf16(table))[finite], want[finite])
+
+
+@pytest.mark.parametrize("m", [524, 512, 560, 513])
+@pytest.mark.parametrize("group", [1, 3, 9])
+def test_tile_groups_and_short_tails_match_mlx(ctx, m, group):
+    """Last tiles of 1, 12, 16 and more rows, launched in groups of any size, with and without split-K."""
+    n, k = 2048, 2048
+    a, b = bf16_bits((m, k)), bf16_bits((k, n), 0.02)
+    want = as_np(mlx_bf16(a) @ mlx_bf16(b))
+    d = ctx.alloc(m * n * 2)
+    prog = ctx.program()
+    ops.gemm(ctx, prog, ctx.array(a), ctx.array(b), d, m, n, k, transpose_b=False,
+             tile=ops.GemmTile(64, 64, 256, 2, 2, group=group))
+    run(prog)
+    assert_close(read(d, (m, n)), want)
+    k = 16384
+    a, b, c = bf16_bits((m, k)), bf16_bits((k, n), 0.02), bf16_bits((m, n))
+    want = as_np(mlx_bf16(c) + mlx_bf16(a) @ mlx_bf16(b))
+    tile, partition = ops.splitk_plan(m, n, k)
+    cb = ctx.array(c)
+    prog = ctx.program()
+    ops.gemm_splitk(ctx, prog, ctx.array(a), ctx.array(b), cb, ctx.alloc(-(-k // partition) * m * n * 4), m, n, k,
+                    transpose_b=False, partition=partition, epilogue=ops.EPI_RESIDUAL, c=cb,
+                    tile=ops.GemmTile(64, 64, 256, 2, 2, group=group))
+    run(prog)
+    assert_close(read(cb, (m, n)), want)
+
+
+@pytest.mark.parametrize("m", [524, 530])
+def test_prefix_qkv_matches_separate_projections(ctx, m):
+    """One q | k | v GEMM with the RoPE epilogue against the three projections and rope kernels MLX would run."""
+    wd, hd, heads = 2048, 256, 8
+    h = ctx.array(bf16_bits((m, wd)))
+    q, k, v = (bf16_bits((wd, n), 0.02) for n in (heads * hd, hd, hd))
+    scratch = ctx.alloc(4 * m * heads * hd * 4)
+    separate = [ctx.alloc(m * n * 2) for n in (heads * hd, hd, hd)]
+    fused = [ctx.alloc(m * n * 2) for n in (heads * hd, hd, hd)]
+    prog = ctx.program()
+    for weight, out, n in zip((q, k, v), separate, (heads * hd, hd, hd), strict=True):
+        ops.matmul(ctx, prog, h, ctx.array(weight), out, m, n, wd, transpose_b=False, scratch=scratch)
+    ops.rope(ctx, prog, separate[0], m, heads, hd)
+    ops.rope(ctx, prog, separate[1], m, 1, hd)
+    packed = ctx.array(np.ascontiguousarray(ops.pack_qkv(q.T, k.T, v.T, hd).T))
+    ops.gemm(ctx, prog, h, packed, fused[0], m, (heads + 2) * hd, wd, transpose_b=False, epilogue=ops.EPI_PREFIX_QKV,
+             heads=(hd, hd), ldd=heads * hd, caches=(fused[1], fused[2]), tile=ops.PREFIX_QKV_TILE)
+    run(prog)
+    for a, b, n in zip(fused, separate, (heads * hd, hd, hd), strict=True):
+        assert np.array_equal(a.view(np.uint16, (m, n)), b.view(np.uint16, (m, n)))

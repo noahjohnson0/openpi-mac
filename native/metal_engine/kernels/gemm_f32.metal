@@ -15,7 +15,7 @@ struct GemmParams {
   int M, N, K;
   int lda, ldb, ldd, ldc;
   int tiles_m, tiles_n;
-  int swizzle_log;
+  int group;
   int k_iterations;
 };
 
@@ -28,8 +28,8 @@ template <int BM, int BN, int BK, int WM, int WN, bool TB>
     const device float* A [[buffer(0)]], const device float* B [[buffer(1)]], const device float* bias [[buffer(2)]],
     device bf16* D [[buffer(3)]], constant GemmParams& p [[buffer(4)]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]], uint3 tid [[threadgroup_position_in_grid]]) {
-  const int tid_y = (int(tid.y) << p.swizzle_log) + (int(tid.x) & ((1 << p.swizzle_log) - 1));
-  const int tid_x = int(tid.x) >> p.swizzle_log;
+  const int tid_y = int(tid.y) * p.group + int(tid.x) % p.group;
+  const int tid_x = int(tid.x) / p.group;
   if (p.tiles_n <= tid_x || p.tiles_m <= tid_y) return;
   const int c_row = tid_y * BM, c_col = tid_x * BN;
   A += size_t(c_row) * p.lda;
@@ -76,13 +76,13 @@ template <int BM, int BN, int BK, int WM, int WN, bool TB>
     const device float* A [[buffer(0)]], const device float* B [[buffer(1)]], device float* P [[buffer(2)]],
     constant GemmParams& p [[buffer(4)]], constant int& partition [[buffer(5)]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]], uint3 tid [[threadgroup_position_in_grid]]) {
-  const int tn_swizzled = p.tiles_n << p.swizzle_log;
-  const int tm_swizzled = (p.tiles_m + (1 << p.swizzle_log) - 1) >> p.swizzle_log;
-  const int per_partition = tn_swizzled * tm_swizzled;
+  const int grid_n = p.tiles_n * p.group;
+  const int grid_m = (p.tiles_m + p.group - 1) / p.group;
+  const int per_partition = grid_n * grid_m;
   const int z = int(tid.x) / per_partition, flat = int(tid.x) % per_partition;
-  const int gx = flat % tn_swizzled, gy = flat / tn_swizzled;
-  const int tid_y = (gy << p.swizzle_log) + (gx & ((1 << p.swizzle_log) - 1));
-  const int tid_x = gx >> p.swizzle_log;
+  const int gx = flat % grid_n, gy = flat / grid_n;
+  const int tid_y = gy * p.group + gx % p.group;
+  const int tid_x = gx / p.group;
   if (p.tiles_n <= tid_x || p.tiles_m <= tid_y) return;
   const int c_row = tid_y * BM, c_col = tid_x * BN;
   const int k_start = partition * z, k_size = min(partition, p.K - k_start);
