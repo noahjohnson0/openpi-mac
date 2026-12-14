@@ -228,6 +228,8 @@ def test_rtc_current_records_are_official_and_replay_the_summary(tmp_path, monke
         assert row["run"]["measurement_status"] == "official", (row["phase"], row["run_id"])
         assert row["run"]["system_before"]["gpu_util_pct"] == 0 and not row["env"]["git_dirty"]
         assert row["run"]["returncode"] == 0
+    for path in current.glob("*.jsonl"):
+        assert "/Users/" not in path.read_text(), path.name
     assert all(r["parity"]["match"] for r in runs if r["phase"] == "parity")
     assert timing["measurement_status"] == "official"
     stats = summarize_timing(timing)

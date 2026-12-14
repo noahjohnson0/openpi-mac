@@ -6,6 +6,8 @@
 Writes realtime_runs.jsonl (one row per evaluated condition, with its run manifest, system snapshots
 and every episode row), realtime_inference.jsonl (the paired timing phase) and
 realtime_environment.jsonl (one row per phase attempt). Each row carries the phase environment as `env`.
+The home directory and login name are stripped from every row, so pack on a machine that shares them
+with the one that ran.
 
 A run repeated with `bench/rtc_eval.py <phase> --runs RUN_ID ...` goes in the tree as `<phase>-rerun<N>/`.
 The highest N holding a run id is its record; every earlier attempt of that run id is kept in
@@ -18,6 +20,8 @@ import argparse
 import json
 from pathlib import Path
 import re
+
+import harness
 
 PHASES = ("parity", "smoke", "fixed", "real")
 
@@ -85,7 +89,7 @@ def main():
     for name, rows in (("realtime_environment", environments), ("realtime_runs", runs),
                        ("realtime_inference", inference), ("realtime_runs_superseded", superseded)):
         with (args.out / f"{name}.jsonl").open("w") as out:
-            out.writelines(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
+            out.writelines(harness.redact(json.dumps(row, separators=(",", ":"))) + "\n" for row in rows)
     print(f"packed {len(runs)} runs, {sum(len(r['episodes']) for r in runs)} episodes, "
           f"{len(inference)} timing record(s), {len(superseded)} superseded attempt(s) into {args.out}")
 

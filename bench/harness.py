@@ -56,7 +56,13 @@ def redact(text: str) -> str:
     return re.sub(rf"\b{re.escape(user)}\b", "user", text) if user else text
 
 
-def system_snapshot() -> dict:
+def process_name(comm: str) -> str:
+    """A process's executable name, without its path, arguments or login name."""
+    return redact(os.path.basename(comm.split(": ", 1)[0]))
+
+
+def system_snapshot(names: bool = False) -> dict:
+    """With names, also record which executables use the CPU, to say what contended a run."""
     me = os.getpid()
     ps = _sh("ps -Ao pid,ppid,pcpu,pmem,comm -r" if MAC else "ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu")
     rows = []
@@ -66,17 +72,20 @@ def system_snapshot() -> dict:
             continue
         pid, ppid, cpu, mem, comm = int(parts[0]), int(parts[1]), float(parts[2]), float(parts[3]), parts[4]
         # Executable name only: full paths would publish the machine's home layout and installed apps.
-        rows.append({"pid": pid, "ppid": ppid, "cpu": cpu, "mem": mem, "comm": os.path.basename(comm)})
+        rows.append({"pid": pid, "ppid": ppid, "cpu": cpu, "mem": mem, "comm": os.path.basename(comm),
+                     "name": process_name(comm)})
     others = [r for r in rows if r["pid"] != me and r["ppid"] != me and r["comm"] not in ("ps", "sh")]
     other_cpu = sum(r["cpu"] for r in others)
     snap = {
         "time": dt.datetime.now().isoformat(timespec="seconds"),
-        # CPU share of the busiest other processes, without names (names would publish what else runs on
-        # the machine); the label decision below uses only the totals.
+        # CPU share of the busiest other processes. Names are opt-in (they publish what else runs on the
+        # machine); the label decision below uses only the totals.
         "top_cpu_pct": [r["cpu"] for r in others[:10]],
         "other_cpu_pct": round(other_cpu, 1) if rows else None,
         "gpu_util_pct": gpu_utilization(),
     }
+    if names:
+        snap["top_processes"] = [{"name": r["name"], "cpu": r["cpu"]} for r in others[:5] if r["cpu"] >= 1]
     if MAC:
         pmset = _sh("pmset -g")
         power_mode = re.search(r"^\s*(?:lowpowermode|powermode)\s+([012])\s*$", pmset, re.MULTILINE)

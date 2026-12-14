@@ -99,6 +99,21 @@ def test_benchmark_requires_known_status_and_sample_counts(tmp_path, monkeypatch
     assert harness.system_snapshot()["contended"]
 
 
+def test_process_names_are_opt_in_and_carry_no_paths_or_login(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "bench"))
+    import harness
+
+    user = harness.getpass.getuser()
+    ps = ("PID PPID %CPU %MEM COMM\n"
+          "1 0 99.0 1.0 /opt/ci runner/bin/Runner.Worker\n"
+          f"2 0 5.0 0.1 sshd-session: {user} [postauth]\n"
+          "3 0 0.1 0.1 idle\n")
+    monkeypatch.setattr(harness, "_sh", lambda cmd: ps if cmd.startswith("ps") else "")
+    assert "top_processes" not in harness.system_snapshot()
+    assert harness.system_snapshot(names=True)["top_processes"] == [
+        {"name": "Runner.Worker", "cpu": 99.0}, {"name": "sshd-session", "cpu": 5.0}]
+
+
 def test_torch_resize_preserves_batch_of_one():
     torch = pytest.importorskip("torch")
     from openpi_mac.image_tools import resize_with_pad_torch

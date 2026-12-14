@@ -164,7 +164,7 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
             cmd += ["--max-tasks", str(1 if parity else args.max_tasks)]
 
     print(f"starting {tag}", flush=True)
-    before = harness.system_snapshot()
+    before = harness.system_snapshot(names=True)
     result = {"suite": suite, "strategy": strategy, "delay": delay, "server_cmd": server_cmd, "client_cmd": cmd,
               "system_before": before, "client_seed": 7, "server_seed": 0,
               "timing_boundary": "client monotonic clock, request dispatch through fully decoded reply"}
@@ -189,7 +189,7 @@ def evaluate(args, suite, strategy, delay, *, upstream=False, parity=False):
                     server.kill()
                     server.wait()
     result["wall_s"] = time.monotonic() - started
-    after = harness.system_snapshot()
+    after = harness.system_snapshot(names=True)
     result.update(system_after=after, measurement_status=measurement_status(before, after, args.environment))
     (directory / "run.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"finished {tag}: {result.get('returncode')} in {result['wall_s']:.1f}s", flush=True)
